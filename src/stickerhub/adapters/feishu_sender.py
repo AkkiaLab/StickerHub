@@ -34,40 +34,83 @@ class FeishuAPIError(RuntimeError):
         super().__init__(" ".join(parts))
 
 
-def _summarize_body(response: httpx.Response) -> str:
+# 表示「响应体不是合法 JSON」的哨兵值，与合法但非对象的 JSON（如数组、null）区分
+_NOT_JSON = object()
+# 从 URL 路径中视为潜在密钥并在摘要中遮蔽的最短片段长度
+_SECRET_SEGMENT_MIN_LENGTH = 8
+SECRET_MASK = "<redacted>"
+
+
+def _summarize_body(
+    response: httpx.Response,
+    *,
+    redact_content: bool = False,
+    secrets: tuple[str, ...] = (),
+) -> str:
+    """生成响应体摘要。
+
+    redact_content=True 时只输出类型与长度，不包含任何正文（用于可能携带凭据的接口）；
+    secrets 中的字符串会在摘要中被遮蔽（如 webhook 路径中的 hook 密钥）。
+    """
     text = response.text.strip()
     if not text:
         return "<empty>"
+    if redact_content:
+        content_type = response.headers.get("content-type", "unknown")
+        return f"<redacted content-type={content_type} length={len(text)}>"
+    for secret in secrets:
+        if secret:
+            text = text.replace(secret, SECRET_MASK)
     if len(text) > RESPONSE_BODY_SUMMARY_LIMIT:
         return f"{text[:RESPONSE_BODY_SUMMARY_LIMIT]}...(truncated, {len(text)} chars)"
     return text
+
+
+def _url_secrets(url: str) -> tuple[str, ...]:
+    """提取 URL 中可能是密钥的片段（完整 URL 及较长的路径段），用于遮蔽回显。"""
+    try:
+        path = httpx.URL(url).path
+    except (httpx.InvalidURL, TypeError, ValueError):
+        path = ""
+    segments = [seg for seg in path.split("/") if len(seg) >= _SECRET_SEGMENT_MIN_LENGTH]
+    # 先替换长串，避免短串替换后长串无法匹配
+    return tuple(sorted({url, path, *segments} - {"", "/"}, key=len, reverse=True))
 
 
 def _trace_headers(response: httpx.Response) -> dict[str, str]:
     return {key: response.headers[key] for key in TRACE_HEADERS if response.headers.get(key)}
 
 
-def _try_parse_json(response: httpx.Response) -> dict[str, object] | None:
+def _decode_json(response: httpx.Response) -> object:
+    """解析响应 JSON；非合法 JSON 时返回 _NOT_JSON 哨兵。"""
     try:
-        payload = response.json()
+        return response.json()
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return None
-    return payload if isinstance(payload, dict) else None
+        return _NOT_JSON
 
 
-def _parse_openapi_response(response: httpx.Response, action: str) -> dict[str, object]:
-    """解析飞书开放平台接口响应，非 200 / 非 JSON / code 非 0 时抛出 FeishuAPIError。"""
-    payload = _try_parse_json(response)
+def _parse_openapi_response(
+    response: httpx.Response,
+    action: str,
+    *,
+    redact_body: bool = False,
+) -> dict[str, object]:
+    """解析飞书开放平台接口响应，非 200 / 非 JSON 对象 / code 非 0 时抛出 FeishuAPIError。
+
+    redact_body=True 时错误信息不包含响应正文（如令牌接口，截断的响应可能含令牌原文）。
+    """
     trace = _trace_headers(response)
+    body = _summarize_body(response, redact_content=redact_body)
     if response.status_code != 200:
-        raise FeishuAPIError(
-            action, response.status_code, f"body={_summarize_body(response)}", trace
-        )
-    if payload is None:
+        raise FeishuAPIError(action, response.status_code, f"body={body}", trace)
+    payload = _decode_json(response)
+    if payload is _NOT_JSON:
+        raise FeishuAPIError(action, response.status_code, f"响应体不是 JSON: body={body}", trace)
+    if not isinstance(payload, dict):
         raise FeishuAPIError(
             action,
             response.status_code,
-            f"响应体不是 JSON 对象: body={_summarize_body(response)}",
+            f"响应 JSON 不是对象: type={type(payload).__name__}",
             trace,
         )
     if payload.get("code") != 0:
@@ -163,7 +206,9 @@ class FeishuSender:
                 "app_secret": self._app_secret,
             },
         )
-        payload = _parse_openapi_response(response, "获取飞书 tenant_access_token")
+        payload = _parse_openapi_response(
+            response, "获取飞书 tenant_access_token", redact_body=True
+        )
         token = payload.get("tenant_access_token")
         if not token:
             raise RuntimeError("飞书 tenant_access_token 为空")
@@ -246,16 +291,23 @@ class FeishuSender:
             json=message,
         )
         action = "发送飞书 webhook 消息"
+        trace = _trace_headers(response)
         if response.status_code != 200:
+            body = _summarize_body(response, secrets=_url_secrets(webhook_url))
+            raise FeishuAPIError(action, response.status_code, f"body={body}", trace)
+
+        decoded = _decode_json(response)
+        if decoded is _NOT_JSON:
+            # 与此前行为保持一致：HTTP 200 且响应体不是 JSON 时视为发送成功
+            return
+        if not isinstance(decoded, dict):
             raise FeishuAPIError(
                 action,
                 response.status_code,
-                f"body={_summarize_body(response)}",
-                _trace_headers(response),
+                f"响应 JSON 不是对象: type={type(decoded).__name__}",
+                trace,
             )
-
-        # 与此前行为保持一致：HTTP 200 且响应体非 JSON 时视为发送成功
-        payload = _try_parse_json(response) or {}
+        payload = decoded
         status_code = payload.get("StatusCode")
         code = payload.get("code")
         status_ok = status_code in (None, 0, "0")
@@ -265,5 +317,5 @@ class FeishuSender:
                 action,
                 response.status_code,
                 f"StatusCode={status_code} code={code} msg={payload.get('msg')}",
-                _trace_headers(response),
+                trace,
             )
