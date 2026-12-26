@@ -73,6 +73,7 @@ LOG_LEVEL=INFO
   - 不设置：使用默认白名单 `["open.feishu.cn", "open.larksuite.com"]`
   - 设为 `[]`：禁用白名单校验（允许任意域名，**请谨慎使用**）
   - 设为自定义列表：如 `["open.feishu.cn", "custom.domain.com"]`
+- `LOG_LEVEL`：日志级别，默认 `INFO`。`httpx` / `httpcore` 的请求日志固定为 `WARNING` 及以上（其 `INFO` 日志会输出含 Bot Token 的请求 URL），日志输出中的 Telegram Bot Token 会被统一替换为 `<telegram_bot_token>`
 - 飞书需在应用后台开启机器人收发消息权限(im:message)以及获取与上传图片或文件资源权限(im:resource) ![lark_permission.png](docs/lark_permission.png)
 - 飞书事件添加接收消息(im.message.receive_v1)并启用长连接事件能力。 ![lark_event.png](docs/lark_event.png)
 

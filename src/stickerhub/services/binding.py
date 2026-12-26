@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
+from stickerhub.core.errors import UserFacingError
 from stickerhub.utils.url_masking import mask_url
 
 logger = logging.getLogger(__name__)
@@ -200,7 +201,7 @@ class BindingStore:
                     except sqlite3.IntegrityError:
                         continue
 
-        raise RuntimeError("生成魔法字符串失败，请重试")
+        raise UserFacingError("生成魔法字符串失败，请重试")
 
     async def consume_magic_code(self, code: str) -> tuple[bool, str | None, str]:
         normalized = code.strip().upper()
