@@ -9,6 +9,76 @@ from stickerhub.utils.url_masking import mask_url
 
 logger = logging.getLogger(__name__)
 
+# 错误信息中保留的响应体摘要最大长度，避免日志/异常信息过长
+RESPONSE_BODY_SUMMARY_LIMIT = 200
+# 飞书开放平台用于排查请求的响应头
+TRACE_HEADERS = ("x-tt-logid", "x-request-id")
+
+
+class FeishuAPIError(RuntimeError):
+    """飞书接口返回非预期结果（HTTP 非 200、响应体非 JSON 或业务 code 非 0）。"""
+
+    def __init__(
+        self,
+        action: str,
+        status_code: int,
+        detail: str,
+        trace: dict[str, str] | None = None,
+    ) -> None:
+        self.action = action
+        self.status_code = status_code
+        self.detail = detail
+        self.trace = trace or {}
+        parts = [f"{action}失败: status={status_code}", detail]
+        parts.extend(f"{key}={value}" for key, value in self.trace.items())
+        super().__init__(" ".join(parts))
+
+
+def _summarize_body(response: httpx.Response) -> str:
+    text = response.text.strip()
+    if not text:
+        return "<empty>"
+    if len(text) > RESPONSE_BODY_SUMMARY_LIMIT:
+        return f"{text[:RESPONSE_BODY_SUMMARY_LIMIT]}...(truncated, {len(text)} chars)"
+    return text
+
+
+def _trace_headers(response: httpx.Response) -> dict[str, str]:
+    return {key: response.headers[key] for key in TRACE_HEADERS if response.headers.get(key)}
+
+
+def _try_parse_json(response: httpx.Response) -> dict[str, object] | None:
+    try:
+        payload = response.json()
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _parse_openapi_response(response: httpx.Response, action: str) -> dict[str, object]:
+    """解析飞书开放平台接口响应，非 200 / 非 JSON / code 非 0 时抛出 FeishuAPIError。"""
+    payload = _try_parse_json(response)
+    trace = _trace_headers(response)
+    if response.status_code != 200:
+        raise FeishuAPIError(
+            action, response.status_code, f"body={_summarize_body(response)}", trace
+        )
+    if payload is None:
+        raise FeishuAPIError(
+            action,
+            response.status_code,
+            f"响应体不是 JSON 对象: body={_summarize_body(response)}",
+            trace,
+        )
+    if payload.get("code") != 0:
+        raise FeishuAPIError(
+            action,
+            response.status_code,
+            f"code={payload.get('code')} msg={payload.get('msg')}",
+            trace,
+        )
+    return payload
+
 
 class FeishuSender:
     def __init__(
@@ -70,9 +140,7 @@ class FeishuSender:
                     "content": json.dumps({"text": text}),
                 },
             )
-            payload = response.json()
-            if response.status_code != 200 or payload.get("code") != 0:
-                raise RuntimeError(f"发送飞书文本消息失败: {payload}")
+            _parse_openapi_response(response, "发送飞书文本消息")
             logger.info("飞书文本消息已发送: receive_id=%s", receive_id)
 
     async def send_webhook_text(self, text: str, webhook_url: str) -> None:
@@ -95,9 +163,7 @@ class FeishuSender:
                 "app_secret": self._app_secret,
             },
         )
-        payload = response.json()
-        if response.status_code != 200 or payload.get("code") != 0:
-            raise RuntimeError(f"获取飞书 tenant_access_token 失败: {payload}")
+        payload = _parse_openapi_response(response, "获取飞书 tenant_access_token")
         token = payload.get("tenant_access_token")
         if not token:
             raise RuntimeError("飞书 tenant_access_token 为空")
@@ -119,11 +185,10 @@ class FeishuSender:
             },
         )
 
-        payload = response.json()
-        if response.status_code != 200 or payload.get("code") != 0:
-            raise RuntimeError(f"上传飞书图片失败: {payload}")
+        payload = _parse_openapi_response(response, "上传飞书图片")
 
-        image_key = (payload.get("data") or {}).get("image_key")
+        data = payload.get("data")
+        image_key = data.get("image_key") if isinstance(data, dict) else None
         if not image_key:
             raise RuntimeError("飞书 image_key 为空")
         logger.debug("飞书图片上传成功: image_key=%s", image_key)
@@ -149,9 +214,7 @@ class FeishuSender:
                 "content": json.dumps({"image_key": image_key}),
             },
         )
-        payload = response.json()
-        if response.status_code != 200 or payload.get("code") != 0:
-            raise RuntimeError(f"发送飞书消息失败: {payload}")
+        _parse_openapi_response(response, "发送飞书消息")
 
         logger.info("素材已发送到飞书: receive_id=%s", receive_id)
 
@@ -182,19 +245,25 @@ class FeishuSender:
             headers={"Content-Type": "application/json"},
             json=message,
         )
-        try:
-            payload = response.json()
-        except json.JSONDecodeError:
-            payload = {"raw_body": response.text}
-
+        action = "发送飞书 webhook 消息"
         if response.status_code != 200:
-            raise RuntimeError(
-                "发送飞书 webhook 消息失败: " f"status={response.status_code} payload={payload}"
+            raise FeishuAPIError(
+                action,
+                response.status_code,
+                f"body={_summarize_body(response)}",
+                _trace_headers(response),
             )
 
+        # 与此前行为保持一致：HTTP 200 且响应体非 JSON 时视为发送成功
+        payload = _try_parse_json(response) or {}
         status_code = payload.get("StatusCode")
         code = payload.get("code")
         status_ok = status_code in (None, 0, "0")
         code_ok = code in (None, 0, "0")
         if not status_ok or not code_ok:
-            raise RuntimeError(f"发送飞书 webhook 消息失败: {payload}")
+            raise FeishuAPIError(
+                action,
+                response.status_code,
+                f"StatusCode={status_code} code={code} msg={payload.get('msg')}",
+                _trace_headers(response),
+            )
