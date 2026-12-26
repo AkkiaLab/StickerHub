@@ -28,6 +28,7 @@ from telegram.ext import (
     filters,
 )
 
+from stickerhub.core.errors import format_user_error
 from stickerhub.core.models import StickerAsset
 
 logger = logging.getLogger(__name__)
@@ -143,7 +144,7 @@ def build_telegram_application(
             )
         except Exception as exc:  # noqa: BLE001
             logger.exception("处理 Telegram /bind 失败")
-            await update.message.reply_text(f"绑定失败: {exc}")
+            await update.message.reply_text(format_user_error("绑定失败", exc))
 
     async def handle_bind_mode_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
@@ -234,7 +235,7 @@ def build_telegram_application(
                 )
         except Exception as exc:  # noqa: BLE001
             logger.exception("处理 Telegram 消息失败")
-            await update.message.reply_text(f"处理失败: {exc}")
+            await update.message.reply_text(format_user_error("处理失败", exc))
 
     async def handle_send_pack_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -401,7 +402,7 @@ def build_telegram_application(
                     await update.message.reply_text(reply)
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("处理 Telegram webhook 绑定失败")
-                    await update.message.reply_text(f"绑定失败: {exc}")
+                    await update.message.reply_text(format_user_error("绑定失败", exc))
                 return
 
         await update.message.reply_text(
@@ -564,7 +565,7 @@ async def _run_sticker_pack_task(
         await _edit_task_message(
             bot=bot,
             running_task=running_task,
-            text=f"发送整个表情包失败: {exc}",
+            text=format_user_error("发送整个表情包失败", exc),
             reply_markup=None,
         )
     finally:
@@ -1127,7 +1128,7 @@ async def _run_sticker_pack_task_zip(
         await _edit_task_message(
             bot=bot,
             running_task=running_task,
-            text=f"打包整个表情包失败: {exc}",
+            text=format_user_error("打包整个表情包失败", exc),
             reply_markup=None,
         )
     finally:
@@ -1245,7 +1246,7 @@ async def _run_sticker_pack_task_photos(
         await _edit_task_message(
             bot=bot,
             running_task=running_task,
-            text=f"发送图片组失败: {exc}",
+            text=format_user_error("发送图片组失败", exc),
             reply_markup=None,
         )
     finally:

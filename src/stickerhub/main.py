@@ -10,6 +10,7 @@ from stickerhub.adapters.telegram_source import (
     get_telegram_bot_commands,
 )
 from stickerhub.config import Settings
+from stickerhub.core.errors import UserFacingError
 from stickerhub.services.binding import BindingService, BindingStore
 from stickerhub.services.media_converter import FfmpegMediaNormalizer
 from stickerhub.services.relay import RelayStickerUseCase
@@ -62,7 +63,7 @@ async def async_main() -> None:
                 source_user_id=source_user_id,
             )
             if not target:
-                raise RuntimeError("当前 Telegram 账号未绑定飞书。请先执行 /bind 完成跨平台绑定")
+                raise UserFacingError("当前 Telegram 账号未绑定飞书。请先执行 /bind 完成跨平台绑定")
 
             assert feishu_sender is not None  # narrowing for type checker
             marker_text = (

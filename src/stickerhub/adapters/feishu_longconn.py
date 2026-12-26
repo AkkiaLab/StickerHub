@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 import lark_oapi as lark
 
 from stickerhub.adapters.feishu_sender import FeishuSender
+from stickerhub.core.errors import format_user_error
 
 logger = logging.getLogger(__name__)
 
@@ -99,7 +100,7 @@ class FeishuLongConnectionReceiver:
                 reply = await self._on_bind(str(open_id), bind_arg)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("处理飞书 /bind 失败")
-                reply = f"绑定失败: {exc}"
+                reply = format_user_error("绑定失败", exc)
 
             # 优先回发到原会话，保证群聊与私聊场景都能看到回复。
             if chat_id:
