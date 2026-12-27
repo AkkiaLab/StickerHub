@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import Literal
 
 from stickerhub.core.models import (
+    MediaFile,
+    PackDetail,
     PackSummary,
     PackSyncProgress,
     PackSyncResult,
@@ -17,7 +19,7 @@ from stickerhub.core.models import (
     RemoteStickerPack,
     StickerAsset,
 )
-from stickerhub.core.ports import ImageUploader, MediaNormalizer
+from stickerhub.core.ports import ImageUploader, MediaNormalizer, RemotePackSource
 from stickerhub.services.binding import BindingService
 from stickerhub.services.pack_store import PackItemRecord, PackStore
 from stickerhub.utils.image_size import detect_image_size
@@ -75,6 +77,21 @@ class PackLibraryService:
         should_cancel: Callable[[], bool] | None = None,
     ) -> PackSyncResult:
         user_id = await self._binding_service.get_user_id(source_platform, source_user_id)
+        logger.info(
+            "开始同步贴纸包: platform=%s user=%s set=%s",
+            source_platform,
+            source_user_id,
+            remote.set_name,
+        )
+        return await self.sync_pack_for_user(user_id, remote, on_progress, should_cancel)
+
+    async def sync_pack_for_user(
+        self,
+        user_id: int,
+        remote: RemoteStickerPack,
+        on_progress: Callable[[PackSyncProgress], Awaitable[None]] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> PackSyncResult:
         pack_id, created = await self._store.upsert_pack(user_id, remote.set_name, remote.title)
         existing = await self._store.get_items(pack_id)
 
@@ -88,9 +105,8 @@ class PackLibraryService:
         )
         total_batches = ceil(total / self._batch_size) if total else 0
         logger.info(
-            "开始同步贴纸包: platform=%s user=%s set=%s pack_id=%s created=%s total=%s",
-            source_platform,
-            source_user_id,
+            "贴纸包同步任务: user_id=%s set=%s pack_id=%s created=%s total=%s",
+            user_id,
             remote.set_name,
             pack_id,
             created,
@@ -183,6 +199,77 @@ class PackLibraryService:
         if user_id is None:
             return None
         return await self._store.find_pack_by_set_name(user_id, set_name)
+
+    # ---- Web 控制台管理（按 users.id 隔离） ----
+
+    async def list_user_packs(self, user_id: int) -> list[PackSummary]:
+        return await self._store.list_packs(user_id)
+
+    async def get_user_pack_detail(self, user_id: int, pack_id: int) -> PackDetail | None:
+        return await self._store.get_pack_detail(user_id, pack_id)
+
+    async def list_sync_packs(self, user_id: int) -> list[PackDetail]:
+        return await self._store.list_enabled_pack_details(user_id)
+
+    async def update_pack(
+        self,
+        user_id: int,
+        pack_id: int,
+        is_enabled: bool | None = None,
+        display_name: str | None = None,
+        clear_display_name: bool = False,
+    ) -> bool:
+        return await self._store.update_pack(
+            user_id, pack_id, is_enabled, display_name, clear_display_name
+        )
+
+    async def reorder_packs(self, user_id: int, pack_ids: list[int]) -> bool:
+        return await self._store.reorder_packs(user_id, pack_ids)
+
+    async def set_item_disabled(
+        self, user_id: int, pack_id: int, item_id: int, is_disabled: bool
+    ) -> bool:
+        return await self._store.set_item_disabled(user_id, pack_id, item_id, is_disabled)
+
+    async def delete_pack(self, user_id: int, pack_id: int) -> bool:
+        paths = await self._store.delete_pack(user_id, pack_id)
+        if paths is None:
+            return False
+        for relative_path in paths:
+            await asyncio.to_thread(self._remove_file, relative_path)
+        logger.info("已删除贴纸包: user_id=%s pack_id=%s files=%s", user_id, pack_id, len(paths))
+        return True
+
+    async def resolve_media(self, user_id: int, item_id: int) -> tuple[Path, str] | None:
+        """返回账号名下条目的本地素材绝对路径与 MIME 类型；文件缺失或越界时返回 None。"""
+        media: MediaFile | None = await self._store.get_item_media(user_id, item_id)
+        if media is None:
+            return None
+        try:
+            path = self._resolve(media.path)
+        except ValueError:
+            logger.warning("素材路径越界，拒绝访问: item_id=%s", item_id)
+            return None
+        if not path.is_file():
+            return None
+        return path, media.mime_type
+
+    async def resync_pack_for_user(
+        self, user_id: int, pack_id: int, source: RemotePackSource
+    ) -> PackSyncResult | None:
+        """Web 控制台触发的重新同步；包不属于该账号时返回 None。"""
+        pack = await self._store.get_pack(user_id, pack_id)
+        if pack is None:
+            return None
+        try:
+            remote = await source.fetch_pack(pack.set_name)
+        except Exception:
+            await self._store.finish_sync(pack_id, "failed")
+            raise
+        return await self.sync_pack_for_user(user_id, remote)
+
+    async def mark_sync_running(self, user_id: int, pack_id: int) -> None:
+        await self._store.set_sync_status(user_id, pack_id, "running")
 
     async def _sync_item(
         self,

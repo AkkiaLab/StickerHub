@@ -7,7 +7,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from stickerhub.core.models import PackSummary
+from stickerhub.core.models import MediaFile, PackDetail, PackItemView, PackSummary
 from stickerhub.services.database import connect, initialize_database
 
 
@@ -36,6 +36,13 @@ class PackStore:
     async def ensure_initialized(self) -> None:
         async with self._lock:
             initialize_database(self._db_path)
+            with self._connect() as conn:
+                # 进程重启会中断进行中的 Web 重新同步任务，避免状态永远停在 running
+                conn.execute(
+                    "UPDATE packs SET last_sync_status = 'interrupted' "
+                    "WHERE last_sync_status = 'running'"
+                )
+                conn.commit()
 
     async def upsert_pack(self, user_id: int, set_name: str, title: str) -> tuple[int, bool]:
         """登记贴纸包（已存在时只刷新来源标题），返回 (pack_id, 是否新建)。"""
@@ -195,6 +202,154 @@ class PackStore:
                 ).fetchone()
         return _row_to_summary(row) if row else None
 
+    async def get_pack_detail(
+        self, user_id: int, pack_id: int, include_disabled: bool = True
+    ) -> PackDetail | None:
+        """获取包详情与条目（不含来源包已移除的条目），不属于该账号时返回 None。"""
+        summary = await self.get_pack(user_id, pack_id)
+        if summary is None:
+            return None
+        items = await self._list_item_views(pack_id, include_disabled)
+        return PackDetail(summary=summary, items=items)
+
+    async def list_enabled_pack_details(self, user_id: int) -> list[PackDetail]:
+        """飞书侧边栏同步用：启用的包及其未屏蔽、未移除且有本地素材的条目。"""
+        details: list[PackDetail] = []
+        for summary in await self.list_packs(user_id):
+            if not summary.is_enabled:
+                continue
+            items = await self._list_item_views(summary.pack_id, include_disabled=False)
+            details.append(PackDetail(summary=summary, items=[i for i in items if i.has_file]))
+        return details
+
+    async def update_pack(
+        self,
+        user_id: int,
+        pack_id: int,
+        is_enabled: bool | None = None,
+        display_name: str | None = None,
+        clear_display_name: bool = False,
+    ) -> bool:
+        assignments: list[str] = []
+        params: list[object] = []
+        if is_enabled is not None:
+            assignments.append("is_enabled = ?")
+            params.append(int(is_enabled))
+        if clear_display_name:
+            assignments.append("display_name = NULL")
+        elif display_name is not None:
+            assignments.append("display_name = ?")
+            params.append(display_name)
+        now = int(time.time())
+        assignments.append("updated_at = ?")
+        params.append(now)
+        async with self._lock:
+            with self._connect() as conn:
+                cursor = conn.execute(
+                    f"UPDATE packs SET {', '.join(assignments)} WHERE id = ? AND user_id = ?",
+                    (*params, pack_id, user_id),
+                )
+                conn.commit()
+        return cursor.rowcount > 0
+
+    async def reorder_packs(self, user_id: int, pack_ids: list[int]) -> bool:
+        """按给定顺序重排账号的全部贴纸包；列表须恰好包含账号名下全部包，否则不改动。"""
+        now = int(time.time())
+        async with self._lock:
+            with self._connect() as conn:
+                owned = {
+                    int(row["id"])
+                    for row in conn.execute(
+                        "SELECT id FROM packs WHERE user_id = ?", (user_id,)
+                    ).fetchall()
+                }
+                if len(pack_ids) != len(owned) or set(pack_ids) != owned:
+                    return False
+                conn.executemany(
+                    "UPDATE packs SET sort_order = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                    [(index, now, pack_id, user_id) for index, pack_id in enumerate(pack_ids)],
+                )
+                conn.commit()
+        return True
+
+    async def delete_pack(self, user_id: int, pack_id: int) -> list[str] | None:
+        """删除贴纸包及条目，返回需清理的本地素材相对路径；不属于该账号时返回 None。"""
+        async with self._lock:
+            with self._connect() as conn:
+                owned = conn.execute(
+                    "SELECT 1 FROM packs WHERE id = ? AND user_id = ?", (pack_id, user_id)
+                ).fetchone()
+                if not owned:
+                    return None
+                paths = [
+                    str(row["file_path"])
+                    for row in conn.execute(
+                        "SELECT file_path FROM pack_items WHERE pack_id = ? "
+                        "AND file_path IS NOT NULL",
+                        (pack_id,),
+                    ).fetchall()
+                ]
+                conn.execute("DELETE FROM pack_items WHERE pack_id = ?", (pack_id,))
+                conn.execute("DELETE FROM packs WHERE id = ? AND user_id = ?", (pack_id, user_id))
+                conn.commit()
+        return paths
+
+    async def set_item_disabled(
+        self, user_id: int, pack_id: int, item_id: int, is_disabled: bool
+    ) -> bool:
+        now = int(time.time())
+        async with self._lock:
+            with self._connect() as conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE pack_items SET is_disabled = ?, updated_at = ?
+                    WHERE id = ? AND pack_id = ?
+                        AND pack_id IN (SELECT id FROM packs WHERE user_id = ?)
+                    """,
+                    (int(is_disabled), now, item_id, pack_id, user_id),
+                )
+                conn.commit()
+        return cursor.rowcount > 0
+
+    async def get_item_media(self, user_id: int, item_id: int) -> MediaFile | None:
+        """返回账号名下条目的本地素材（来源包已移除的条目不提供）。"""
+        async with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT i.file_path, i.mime_type FROM pack_items AS i
+                    JOIN packs AS p ON p.id = i.pack_id
+                    WHERE i.id = ? AND p.user_id = ? AND i.is_removed = 0
+                        AND i.file_path IS NOT NULL
+                    """,
+                    (item_id, user_id),
+                ).fetchone()
+        if not row:
+            return None
+        return MediaFile(
+            path=str(row["file_path"]),
+            mime_type=str(row["mime_type"] or "application/octet-stream"),
+        )
+
+    async def set_sync_status(self, user_id: int, pack_id: int, status: str) -> None:
+        async with self._lock:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE packs SET last_sync_status = ? WHERE id = ? AND user_id = ?",
+                    (status, pack_id, user_id),
+                )
+                conn.commit()
+
+    async def _list_item_views(self, pack_id: int, include_disabled: bool) -> list[PackItemView]:
+        query = "SELECT * FROM pack_items WHERE pack_id = ? AND is_removed = 0"
+        if not include_disabled:
+            query += " AND is_disabled = 0"
+        query += " ORDER BY position, id"
+        async with self._lock:
+            with self._connect() as conn:
+                rows = conn.execute(query, (pack_id,)).fetchall()
+        return [_row_to_item_view(row) for row in rows]
+
     def _connect(self) -> sqlite3.Connection:
         return connect(self._db_path)
 
@@ -202,8 +357,14 @@ class PackStore:
 _SUMMARY_SELECT = """
 SELECT
     p.id, p.tg_set_name, p.tg_title, p.display_name, p.is_enabled,
-    p.last_sync_status, p.last_synced_at,
-    COUNT(i.id) AS item_count
+    p.last_sync_status, p.last_synced_at, p.sort_order,
+    COUNT(i.id) AS item_count,
+    (
+        SELECT c.id FROM pack_items AS c
+        WHERE c.pack_id = p.id AND c.is_removed = 0 AND c.is_disabled = 0
+            AND c.file_path IS NOT NULL
+        ORDER BY c.position, c.id LIMIT 1
+    ) AS cover_item_id
 FROM packs AS p
 LEFT JOIN pack_items AS i ON i.pack_id = p.id AND i.is_removed = 0
 """
@@ -219,6 +380,23 @@ def _row_to_summary(row: sqlite3.Row) -> PackSummary:
         is_enabled=bool(row["is_enabled"]),
         last_sync_status=row["last_sync_status"],
         last_synced_at=row["last_synced_at"],
+        sort_order=int(row["sort_order"]),
+        cover_item_id=row["cover_item_id"],
+    )
+
+
+def _row_to_item_view(row: sqlite3.Row) -> PackItemView:
+    return PackItemView(
+        item_id=int(row["id"]),
+        emoji=str(row["emoji"]),
+        position=int(row["position"]),
+        mime_type=row["mime_type"],
+        width=row["width"],
+        height=row["height"],
+        is_animated=bool(row["is_animated"]),
+        feishu_image_key=row["feishu_image_key"],
+        is_disabled=bool(row["is_disabled"]),
+        has_file=bool(row["file_path"]),
     )
 
 
