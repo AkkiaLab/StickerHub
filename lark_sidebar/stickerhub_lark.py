@@ -562,6 +562,35 @@ def _read(path: str) -> bytes:
         return f.read()
 
 
+def full_restore_backup(home: Home, lark: LarkApp, data: bytes) -> tuple[bytes | None, str]:
+    """整包还原判定（status 与 restore 共用）：可整包还原时返回 (备份字节, "")，否则 (None, 原因)。
+
+    必须同时满足：当前包含侧边栏标记；备份文件存在且 sha256 与记录一致；
+    最近一次注入前的基线与备份一致（baselineMatchesBackup 为 true 且 installedSha256 非空）；
+    当前包与那次写入结果逐字节一致；当前包去掉侧边栏后与备份内容指纹一致。
+    """
+    js = injected_js(data) or b""
+    if MARKER_START not in js:
+        return None, "当前 lark-api.asar 不含侧边栏标记"
+    bak = home.backup_file(lark.key)
+    if not os.path.isfile(bak):
+        return None, "找不到对应版本的原版备份"
+    backup = _read(bak)
+    meta = home.backup_meta(lark.key)
+    if not meta.get("sha256") or meta["sha256"] != sha256_bytes(backup):
+        return None, "备份 sha256 与记录不一致"
+    if meta.get("baselineMatchesBackup") is not True or not meta.get("installedSha256"):
+        return None, "无法确认安装前的基线与备份一致"
+    if meta["installedSha256"] != sha256_bytes(data):
+        return None, "当前 lark-api.asar 在安装侧边栏后又被改动"
+    try:
+        if asar_fingerprint(stripped_baseline(data)) != asar_fingerprint(backup):
+            return None, "当前包去掉侧边栏后与备份内容不一致"
+    except (CliError, ValueError, KeyError, struct.error):
+        return None, "备份或当前包无法解析"
+    return backup, ""
+
+
 def cmd_status(opts: Options) -> dict:
     lark = locate(opts.app)
     home = Home(opts.home)
@@ -584,8 +613,7 @@ def cmd_status(opts: Options) -> dict:
             home.backup_file(lark.key) if os.path.isfile(home.backup_file(lark.key)) else None
         ),
         "needsReinject": bool(state.get("installed")) and not patched,
-        "fullRestoreAvailable": bool(home.backup_meta(lark.key).get("installedSha256"))
-        and sha256_bytes(data) == home.backup_meta(lark.key).get("installedSha256"),
+        "fullRestoreAvailable": full_restore_backup(home, lark, data)[0] is not None,
         "codesignValid": codesign_ok(lark.app),
         "quarantine": [p for p in gatekeeper_paths(lark) if has_quarantine(p)],
     }
@@ -695,23 +723,12 @@ def cmd_restore(opts: Options) -> str:
         return "noop"
     out = None
     how = ""
-    bak = home.backup_file(lark.key)
-    if os.path.isfile(bak):
-        backup = _read(bak)
-        meta = home.backup_meta(lark.key)
-        if meta.get("sha256") != sha256_bytes(backup):
-            print("备份 sha256 与记录不一致，改用剥离标记方式。")
-        elif not meta.get("installedSha256") or meta.get("baselineMatchesBackup") is not True:
-            print("无法确认安装前的基线与备份一致，为避免删除其他改动，只剥离侧边栏标记块。")
-        elif meta["installedSha256"] != sha256_bytes(data):
-            print(
-                "当前 lark-api.asar 在安装侧边栏后又被改动，为避免覆盖这些改动，只剥离侧边栏标记块。"
-            )
-        elif asar_fingerprint(stripped_baseline(data)) != asar_fingerprint(backup):
-            print("当前包去掉侧边栏后与备份内容不一致，只剥离侧边栏标记块。")
-        else:
-            out = backup
-            how = f"按字节还原备份 {bak}"
+    backup, reason = full_restore_backup(home, lark, data)
+    if backup is not None:
+        out = backup
+        how = f"按字节还原备份 {home.backup_file(lark.key)}"
+    else:
+        print(f"{reason}，只剥离侧边栏标记块。")
     if out is None:
         out = replace_injected_js(data, strip_own(js))
         how = "剥离侧边栏标记块并重建 asar"

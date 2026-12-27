@@ -471,3 +471,76 @@ def test_asar_fingerprint_ignores_layout_but_not_content() -> None:
     rebuilt = lark.replace_injected_js(a, b"x")
     assert lark.asar_fingerprint(a) == lark.asar_fingerprint(rebuilt)
     assert lark.asar_fingerprint(a) != lark.asar_fingerprint(lark.replace_injected_js(a, b"y"))
+
+
+# ---- status 与 restore 共用整包还原判定，口径一致 ----
+
+
+def _backup_paths(app: Path, home: Path) -> tuple[Path, Path]:
+    directory = Path(lark.Home(str(home)).backup_dir(lark.locate(str(app)).key))
+    return directory / "lark-api.asar", directory / "meta.json"
+
+
+def _break_missing_backup(app: Path, home: Path) -> None:
+    _backup_paths(app, home)[0].unlink()  # 保留 meta
+
+
+def _break_corrupt_backup(app: Path, home: Path) -> None:
+    bak, _ = _backup_paths(app, home)
+    bak.write_bytes(bak.read_bytes() + b"tampered")
+
+
+def _break_legacy_meta(app: Path, home: Path) -> None:
+    _, meta_path = _backup_paths(app, home)
+    meta = json.loads(meta_path.read_text())
+    meta.pop("baselineMatchesBackup")
+    meta_path.write_text(json.dumps(meta))
+
+
+def _break_installed_fingerprint(app: Path, home: Path) -> None:
+    del home
+    _append_unknown_plugin(asar_path(app))
+
+
+def _break_baseline_fingerprint(app: Path, home: Path) -> None:
+    # 安装指纹仍匹配当前包，但基线与备份内容不同（例如备份被替换为另一份合法 asar）
+    bak, meta_path = _backup_paths(app, home)
+    other = make_asar({"lark-api-injected.js": b"other", "readme.txt": b"x"})
+    bak.write_bytes(other)
+    meta = json.loads(meta_path.read_text())
+    meta["sha256"] = hashlib.sha256(other).hexdigest()
+    meta_path.write_text(json.dumps(meta))
+
+
+@pytest.mark.parametrize(
+    "breaker",
+    [
+        _break_missing_backup,
+        _break_corrupt_backup,
+        _break_legacy_meta,
+        _break_installed_fingerprint,
+        _break_baseline_fingerprint,
+    ],
+)
+def test_status_and_restore_agree_when_full_restore_unavailable(env, breaker, capsys) -> None:
+    app, home = env
+    lark.cmd_install(opts(app, home))
+    assert lark.cmd_status(opts(app, home))["fullRestoreAvailable"] is True
+    breaker(app, home)
+    before = asar_path(app).read_bytes()
+    status = lark.cmd_status(opts(app, home))
+    assert status["fullRestoreAvailable"] is False
+    capsys.readouterr()
+
+    lark.cmd_restore(opts(app, home))
+    assert "只剥离侧边栏标记块" in capsys.readouterr().out
+    after = lark.injected_js(asar_path(app).read_bytes())
+    assert after == lark.strip_own(lark.injected_js(before))
+    assert lark.MARKER_START not in after
+
+
+def test_status_full_restore_false_when_not_patched(env) -> None:
+    app, home = env
+    lark.cmd_install(opts(app, home))
+    lark.cmd_restore(opts(app, home))
+    assert lark.cmd_status(opts(app, home))["fullRestoreAvailable"] is False
