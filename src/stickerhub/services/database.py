@@ -5,6 +5,8 @@ schema 版本记录在 ``PRAGMA user_version``：
 - 版本 0：仅有绑定相关表（``platform_bindings`` / ``magic_codes`` / ``feishu_webhook_bindings``）。
 - 版本 1：新增多账号 ``users`` 表、``platform_bindings.user_id`` 关联列，
   以及贴纸包 ``packs`` 与贴纸条目 ``pack_items`` 表。
+- 版本 2：新增 Web 会话 ``web_sessions``、个人同步令牌 ``sync_tokens``、
+  Web 账号绑定 Telegram 的一次性绑定码 ``web_bind_codes`` 与服务端密钥 ``app_secrets``。
 
 迁移只增不删：旧表与旧列保持原样，已有绑定数据在迁移中补齐 ``user_id``。
 """
@@ -17,7 +19,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS platform_bindings (
@@ -102,6 +104,39 @@ CREATE TABLE IF NOT EXISTS pack_items (
 CREATE INDEX IF NOT EXISTS idx_pack_items_pack_position ON pack_items (pack_id, position);
 """
 
+_V2_TABLES = """
+CREATE TABLE IF NOT EXISTS web_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_web_sessions_user ON web_sessions (user_id);
+
+CREATE TABLE IF NOT EXISTS sync_tokens (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_hint TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS web_bind_codes (
+    code_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS app_secrets (
+    name TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+"""
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30.0)
@@ -129,6 +164,8 @@ def initialize_database(db_path: Path) -> None:
         conn.executescript(_BASE_SCHEMA)
         if version < 1:
             _migrate_to_v1(conn)
+        if version < 2:
+            _migrate_to_v2(conn)
         conn.commit()
 
 
@@ -202,5 +239,11 @@ def _migrate_to_v1(conn: sqlite3.Connection) -> None:
         WHERE user_id IS NULL
         """
     )
-    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    conn.execute("PRAGMA user_version = 1")
     logger.info("数据库已迁移到 schema v1: migrated_hubs=%s", len(hub_rows))
+
+
+def _migrate_to_v2(conn: sqlite3.Connection) -> None:
+    conn.executescript(_V2_TABLES)
+    conn.execute("PRAGMA user_version = 2")
+    logger.info("数据库已迁移到 schema v2")

@@ -11,6 +11,9 @@ dependencies = [
   "pydantic-settings>=2.7.1,<3",
   "lottie>=0.7.2,<0.8",
   "lark-oapi>=1.4.18,<2",
+  "fastapi>=0.115,<1",
+  "uvicorn>=0.32,<1",
+  "argon2-cffi>=23.1,<26",
 ]
 
 [project.scripts]
