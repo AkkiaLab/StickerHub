@@ -11,3 +11,6 @@ data/stickerhub.db
 data/bindings.json
 data/stickerhub.db.bak-*
 data/stickers/
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
