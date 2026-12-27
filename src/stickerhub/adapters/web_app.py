@@ -329,7 +329,9 @@ def create_web_app(
         detail = await packs.get_user_pack_detail(user.user_id, pack_id)
         if detail is None:
             raise _pack_not_found()
-        if pack_id in running_resyncs or packs.is_pack_busy(user.user_id, detail.summary.set_name):
+        if pack_id in running_resyncs or packs.is_pack_busy(
+            user.user_id, detail.summary.set_name, pack_id
+        ):
             raise HTTPException(status_code=409, detail="该贴纸包正在重新同步")
         _enforce(limits.sensitive_user, f"resync:{user.user_id}")
 

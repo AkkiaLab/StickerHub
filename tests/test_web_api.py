@@ -447,12 +447,14 @@ def test_delete_during_telegram_sync_returns_409(tmp_path: Path) -> None:
         future = env.client.portal.start_task_soon(
             env.library.sync_pack, "telegram", "tg_fake_1", remote
         )
-        assert second_batch_started.wait(5)
-        [pack] = env.client.get("/api/packs").json()["packs"]
-        resp = env.client.delete(f"/api/packs/{pack['id']}")
-        assert resp.status_code == 409 and "正在同步" in resp.json()["detail"]
-        assert env.client.post(f"/api/packs/{pack['id']}/resync").status_code == 409
-        release.set()
+        try:
+            assert second_batch_started.wait(5)
+            [pack] = env.client.get("/api/packs").json()["packs"]
+            resp = env.client.delete(f"/api/packs/{pack['id']}")
+            assert resp.status_code == 409 and "正在同步" in resp.json()["detail"]
+            assert env.client.post(f"/api/packs/{pack['id']}/resync").status_code == 409
+        finally:
+            release.set()
         result = future.result(timeout=5)
 
         assert result.status == "ok" and result.added == 3
@@ -463,6 +465,58 @@ def test_delete_during_telegram_sync_returns_409(tmp_path: Path) -> None:
         assert conn.execute("SELECT COUNT(*) FROM pack_items").fetchone()[0] == 0
     assert not list(env.storage.rglob("*.png"))
     assert user_id > 0
+
+
+def test_identity_merge_during_sync_keeps_delete_and_resync_busy(tmp_path: Path) -> None:
+    """未绑定 Web 的 TG 账号同步途中完成 Web 绑定（包转给新 user_id，pack_id 不变），
+    控制台删除与重新同步仍返回 409；同步结束后删除无残留。"""
+    env = _build(tmp_path, batch_size=2)
+    _register(env.client)
+
+    third_started = threading.Event()
+    release = threading.Event()
+
+    def _sticker(index: int) -> RemoteSticker:
+        async def _fetch() -> StickerAsset:
+            if index == 2:
+                third_started.set()
+                while not release.is_set():
+                    await asyncio.sleep(0.01)
+            return StickerAsset("telegram", "tg_fake_2", "image", "image/png", "a.png", _png(8, 8))
+
+        return RemoteSticker(f"m{index}", f"mf{index}", "😀", 8, 8, False, _fetch)
+
+    remote = RemoteStickerPack("merge_pack", "Merge Pack", [_sticker(i) for i in range(3)])
+    with env.client:
+        future = env.client.portal.start_task_soon(
+            env.library.sync_pack, "telegram", "tg_fake_2", remote
+        )
+        try:
+            assert third_started.wait(5)
+            _bind_and_assert_busy(env)
+        finally:
+            # 断言失败时也放行下载，避免后台同步任务挂起测试
+            release.set()
+        result = future.result(timeout=5)
+        assert result.status == "ok" and result.added == 3
+        [pack] = env.client.get("/api/packs").json()["packs"]
+        assert env.client.delete(f"/api/packs/{pack['id']}").status_code == 204
+    with sqlite3.connect(env.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM pack_items").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM packs").fetchone()[0] == 0
+    assert not list(env.storage.rglob("*.png"))
+
+
+def _bind_and_assert_busy(env: Env) -> None:
+    code = env.client.post("/api/telegram/bind-code").json()["code"]
+    binding = BindingService(store=BindingStore(str(env.db_path)))
+    reply = asyncio.run(binding.handle_bind_command("telegram", "tg_fake_2", code))
+    assert reply.startswith("绑定成功"), reply
+
+    [pack] = env.client.get("/api/packs").json()["packs"]
+    deleted = env.client.delete(f"/api/packs/{pack['id']}")
+    assert deleted.status_code == 409 and "正在同步" in deleted.json()["detail"]
+    assert env.client.post(f"/api/packs/{pack['id']}/resync").status_code == 409
 
 
 def test_relogin_during_real_delete_cleanup_is_refused(

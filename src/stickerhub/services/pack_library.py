@@ -7,7 +7,7 @@ import re
 from collections.abc import Awaitable, Callable
 from math import ceil
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
 from stickerhub.core.errors import PackBusyError
 from stickerhub.core.models import (
@@ -33,6 +33,7 @@ FEISHU_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 
 ItemOutcome = Literal["added", "updated", "unchanged", "failed"]
 PackKey = tuple[int, str]
+_K = TypeVar("_K")
 
 _MIME_EXTENSIONS = {
     "image/png": ".png",
@@ -70,6 +71,9 @@ class PackLibraryService:
         # 但素材路径相同，必须等旧包的文件清理结束后才允许再次同步。
         self._syncing_packs: dict[PackKey, int] = {}
         self._deleting_packs: set[PackKey] = set()
+        # 同步途中账号合并会把包转给另一 user_id（pack_id 不变），逻辑键查不到旧任务，
+        # 因此另按稳定的 pack_id 跟踪进行中的同步；任一命中即判定为忙
+        self._syncing_pack_ids: dict[int, int] = {}
 
     async def initialize(self) -> None:
         await self._store.ensure_initialized()
@@ -103,23 +107,32 @@ class PackLibraryService:
         # 在 upsert_pack 之前完成检查与登记；两者之间没有 await，与 delete_pack 在事件循环内互斥
         if key in self._deleting_packs:
             raise PackBusyError("该表情包正在删除，请稍后再试")
-        self._syncing_packs[key] = self._syncing_packs.get(key, 0) + 1
+        _acquire(self._syncing_packs, key)
+        pack_id: int | None = None
         try:
             pack_id, created = await self._store.upsert_pack(user_id, remote.set_name, remote.title)
+            # 拿到 pack_id 后立即登记（其间无 await）
+            _acquire(self._syncing_pack_ids, pack_id)
             return await self._sync_pack_items(
                 user_id, pack_id, created, remote, on_progress, should_cancel
             )
         finally:
-            remaining = self._syncing_packs.get(key, 1) - 1
-            if remaining > 0:
-                self._syncing_packs[key] = remaining
-            else:
-                self._syncing_packs.pop(key, None)
+            _release(self._syncing_packs, key)
+            if pack_id is not None:
+                _release(self._syncing_pack_ids, pack_id)
 
-    def is_pack_busy(self, user_id: int, set_name: str) -> bool:
-        """是否有任一入口（Telegram 或 Web）正在同步或删除该账号的同名包。"""
+    def is_pack_busy(self, user_id: int, set_name: str, pack_id: int | None = None) -> bool:
+        """是否有任一入口（Telegram 或 Web）正在同步或删除该包。
+
+        账号 + 包名或 pack_id 任一命中即为忙：前者覆盖删除清理期间重新登记（pack_id 会变），
+        后者覆盖同步途中账号合并（user_id 会变）。
+        """
         key = _pack_key(user_id, set_name)
-        return key in self._syncing_packs or key in self._deleting_packs
+        return (
+            key in self._syncing_packs
+            or key in self._deleting_packs
+            or (pack_id is not None and pack_id in self._syncing_pack_ids)
+        )
 
     async def _sync_pack_items(
         self,
@@ -275,7 +288,7 @@ class PackLibraryService:
             return False
         key = _pack_key(user_id, pack.set_name)
         # 检查与登记之间没有 await；删除态保持到文件清理结束
-        if key in self._syncing_packs:
+        if key in self._syncing_packs or pack_id in self._syncing_pack_ids:
             raise PackBusyError("该表情包正在同步，请等待完成或停止后再删除")
         if key in self._deleting_packs:
             raise PackBusyError("该表情包正在删除")
@@ -470,6 +483,18 @@ class PackLibraryService:
             self._resolve(relative_path).unlink(missing_ok=True)
         except (OSError, ValueError):
             logger.exception("清理旧素材失败: path=%s", relative_path)
+
+
+def _acquire(counter: dict[_K, int], key: _K) -> None:
+    counter[key] = counter.get(key, 0) + 1
+
+
+def _release(counter: dict[_K, int], key: _K) -> None:
+    remaining = counter.get(key, 1) - 1
+    if remaining > 0:
+        counter[key] = remaining
+    else:
+        counter.pop(key, None)
 
 
 def _pack_key(user_id: int, set_name: str) -> PackKey:
