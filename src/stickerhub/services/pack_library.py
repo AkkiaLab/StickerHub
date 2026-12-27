@@ -32,6 +32,7 @@ PACK_SYNC_BATCH_SIZE = 10
 FEISHU_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 
 ItemOutcome = Literal["added", "updated", "unchanged", "failed"]
+PackKey = tuple[int, str]
 
 _MIME_EXTENSIONS = {
     "image/png": ".png",
@@ -64,9 +65,11 @@ class PackLibraryService:
         self._uploader = uploader
         self._batch_size = batch_size
         self._max_upload_bytes = max_upload_bytes
-        # 进程内同步/删除协调：Telegram 与 Web 两个入口共用同一个服务实例
-        self._syncing_packs: dict[int, int] = {}
-        self._deleting_packs: set[int] = set()
+        # 进程内同步/删除协调：Telegram 与 Web 两个入口共用同一个服务实例。
+        # 以逻辑键（账号 + 来源包名）而非 pack_id 互斥：删除提交后重新登记会生成新 pack_id，
+        # 但素材路径相同，必须等旧包的文件清理结束后才允许再次同步。
+        self._syncing_packs: dict[PackKey, int] = {}
+        self._deleting_packs: set[PackKey] = set()
 
     async def initialize(self) -> None:
         await self._store.ensure_initialized()
@@ -96,25 +99,27 @@ class PackLibraryService:
         on_progress: Callable[[PackSyncProgress], Awaitable[None]] | None = None,
         should_cancel: Callable[[], bool] | None = None,
     ) -> PackSyncResult:
-        pack_id, created = await self._store.upsert_pack(user_id, remote.set_name, remote.title)
-        # 检查与登记之间没有 await，与 delete_pack 的检查在事件循环内互斥
-        if pack_id in self._deleting_packs:
+        key = _pack_key(user_id, remote.set_name)
+        # 在 upsert_pack 之前完成检查与登记；两者之间没有 await，与 delete_pack 在事件循环内互斥
+        if key in self._deleting_packs:
             raise PackBusyError("该表情包正在删除，请稍后再试")
-        self._syncing_packs[pack_id] = self._syncing_packs.get(pack_id, 0) + 1
+        self._syncing_packs[key] = self._syncing_packs.get(key, 0) + 1
         try:
+            pack_id, created = await self._store.upsert_pack(user_id, remote.set_name, remote.title)
             return await self._sync_pack_items(
                 user_id, pack_id, created, remote, on_progress, should_cancel
             )
         finally:
-            remaining = self._syncing_packs.get(pack_id, 1) - 1
+            remaining = self._syncing_packs.get(key, 1) - 1
             if remaining > 0:
-                self._syncing_packs[pack_id] = remaining
+                self._syncing_packs[key] = remaining
             else:
-                self._syncing_packs.pop(pack_id, None)
+                self._syncing_packs.pop(key, None)
 
-    def is_pack_syncing(self, pack_id: int) -> bool:
-        """是否有任一入口（Telegram 或 Web）正在同步该包。"""
-        return pack_id in self._syncing_packs
+    def is_pack_busy(self, user_id: int, set_name: str) -> bool:
+        """是否有任一入口（Telegram 或 Web）正在同步或删除该账号的同名包。"""
+        key = _pack_key(user_id, set_name)
+        return key in self._syncing_packs or key in self._deleting_packs
 
     async def _sync_pack_items(
         self,
@@ -265,13 +270,16 @@ class PackLibraryService:
 
     async def delete_pack(self, user_id: int, pack_id: int) -> bool:
         """删除贴纸包；同步进行中（任一入口）时抛出 PackBusyError，不做任何改动。"""
-        if await self._store.get_pack(user_id, pack_id) is None:
+        pack = await self._store.get_pack(user_id, pack_id)
+        if pack is None:
             return False
-        if self.is_pack_syncing(pack_id):
+        key = _pack_key(user_id, pack.set_name)
+        # 检查与登记之间没有 await；删除态保持到文件清理结束
+        if key in self._syncing_packs:
             raise PackBusyError("该表情包正在同步，请等待完成或停止后再删除")
-        if pack_id in self._deleting_packs:
+        if key in self._deleting_packs:
             raise PackBusyError("该表情包正在删除")
-        self._deleting_packs.add(pack_id)
+        self._deleting_packs.add(key)
         try:
             paths = await self._store.delete_pack(user_id, pack_id)
             if paths is None:
@@ -279,7 +287,7 @@ class PackLibraryService:
             for relative_path in paths:
                 await asyncio.to_thread(self._remove_file, relative_path)
         finally:
-            self._deleting_packs.discard(pack_id)
+            self._deleting_packs.discard(key)
         logger.info("已删除贴纸包: user_id=%s pack_id=%s files=%s", user_id, pack_id, len(paths))
         return True
 
@@ -462,6 +470,11 @@ class PackLibraryService:
             self._resolve(relative_path).unlink(missing_ok=True)
         except (OSError, ValueError):
             logger.exception("清理旧素材失败: path=%s", relative_path)
+
+
+def _pack_key(user_id: int, set_name: str) -> PackKey:
+    """同步/删除互斥键：账号 + 来源包名（Telegram set_name 不区分大小写）。"""
+    return user_id, set_name.casefold()
 
 
 def _safe_component(value: str) -> str:

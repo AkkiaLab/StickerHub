@@ -326,9 +326,10 @@ def create_web_app(
     async def resync_pack(pack_id: int, user: UserDep) -> dict[str, Any]:
         if pack_source is None:
             raise HTTPException(status_code=503, detail="当前未启用 Telegram，无法重新同步")
-        if await packs.get_user_pack_detail(user.user_id, pack_id) is None:
+        detail = await packs.get_user_pack_detail(user.user_id, pack_id)
+        if detail is None:
             raise _pack_not_found()
-        if pack_id in running_resyncs or packs.is_pack_syncing(pack_id):
+        if pack_id in running_resyncs or packs.is_pack_busy(user.user_id, detail.summary.set_name):
             raise HTTPException(status_code=409, detail="该贴纸包正在重新同步")
         _enforce(limits.sensitive_user, f"resync:{user.user_id}")
 

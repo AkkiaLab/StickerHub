@@ -465,13 +465,66 @@ def test_delete_during_telegram_sync_returns_409(tmp_path: Path) -> None:
     assert user_id > 0
 
 
-def test_sync_refused_while_pack_is_being_deleted(tmp_path: Path) -> None:
+def test_relogin_during_real_delete_cleanup_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真实删除流程：DB 已删、文件清理未完成时，同账号同名包从 Telegram 重登被拒；
+    清理完成后重登成功，素材完整可读。"""
     env = _build(tmp_path)
     user_id = _register(env.client)
-    pack_id, _ = _seed(env, user_id, "pack_a")
-    env.library._deleting_packs.add(pack_id)  # pylint: disable=protected-access
-    remote = asyncio.run(env.source.fetch_pack("pack_a"))
-    with pytest.raises(PackBusyError, match="正在删除"):
-        asyncio.run(env.library.sync_pack_for_user(user_id, remote))
-    env.library._deleting_packs.discard(pack_id)  # pylint: disable=protected-access
-    assert not env.library.is_pack_syncing(pack_id)
+    code = env.client.post("/api/telegram/bind-code").json()["code"]
+    binding = BindingService(store=BindingStore(str(env.db_path)))
+    assert asyncio.run(binding.handle_bind_command("telegram", "tg_fake_1", code)).startswith(
+        "绑定成功"
+    )
+
+    def _remote() -> RemoteStickerPack:
+        def _sticker(index: int) -> RemoteSticker:
+            async def _fetch() -> StickerAsset:
+                content = _png(8 + index, 8)
+                return StickerAsset("telegram", "tg_fake_1", "image", "image/png", "a.png", content)
+
+            return RemoteSticker(f"u{index}", f"f{index}", "😀", 8, 8, False, _fetch)
+
+        return RemoteStickerPack("tg_pack", "TG Pack", [_sticker(i) for i in range(3)])
+
+    cleanup_started = threading.Event()
+    release_cleanup = threading.Event()
+    original_remove = env.library._remove_file  # pylint: disable=protected-access
+
+    def _paused_remove(relative_path: str) -> None:
+        # 在 to_thread 的工作线程中执行，阻塞不会卡住事件循环
+        cleanup_started.set()
+        assert release_cleanup.wait(5)
+        original_remove(relative_path)
+
+    async def _flow() -> None:
+        first = await env.library.sync_pack("telegram", "tg_fake_1", _remote())
+        assert first.status == "ok" and first.added == 3
+
+        monkeypatch.setattr(env.library, "_remove_file", _paused_remove)
+        delete_task = asyncio.create_task(env.library.delete_pack(user_id, first.pack_id))
+        assert await asyncio.to_thread(cleanup_started.wait, 5)
+        # 此时包记录已提交删除，若按 pack_id 互斥，新登记会拿到新 ID 绕过
+        assert await env.library.get_user_pack_detail(user_id, first.pack_id) is None
+        with pytest.raises(PackBusyError, match="正在删除"):
+            await env.library.sync_pack("telegram", "tg_fake_1", _remote())
+        assert env.library.is_pack_busy(user_id, "TG_PACK")
+
+        release_cleanup.set()
+        assert await delete_task is True
+        assert not env.library.is_pack_busy(user_id, "tg_pack")
+        monkeypatch.setattr(env.library, "_remove_file", original_remove)
+
+        second = await env.library.sync_pack("telegram", "tg_fake_1", _remote())
+        assert second.status == "ok" and second.added == 3 and second.pack_id != first.pack_id
+
+    asyncio.run(_flow())
+
+    detail = env.client.get("/api/packs").json()["packs"][0]
+    assert detail["item_count"] == 3
+    items = env.client.get(f"/api/packs/{detail['id']}").json()["pack"]["items"]
+    for index, item in enumerate(items):
+        media = env.client.get(item["url"].removeprefix(BASE_URL))
+        assert media.status_code == 200 and media.content == _png(8 + index, 8)
+    assert len(list(env.storage.rglob("*.png"))) == 3
