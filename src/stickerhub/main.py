@@ -13,6 +13,8 @@ from stickerhub.config import Settings
 from stickerhub.core.errors import UserFacingError
 from stickerhub.services.binding import BindingService, BindingStore
 from stickerhub.services.media_converter import FfmpegMediaNormalizer
+from stickerhub.services.pack_library import PackLibraryService, default_sticker_storage_dir
+from stickerhub.services.pack_store import PackStore
 from stickerhub.services.relay import RelayStickerUseCase
 from stickerhub.utils.logging import setup_logging
 
@@ -39,6 +41,15 @@ async def async_main() -> None:
             app_id=settings.feishu_app_id,
             app_secret=settings.feishu_app_secret,
         )
+
+    pack_library = PackLibraryService(
+        store=PackStore(settings.binding_db_path),
+        binding_service=binding_service,
+        normalizer=normalizer,
+        storage_dir=default_sticker_storage_dir(settings.binding_db_path),
+        uploader=feishu_sender,
+    )
+    await pack_library.initialize()
 
     relay_use_case = RelayStickerUseCase(
         normalizer=normalizer,
@@ -94,9 +105,10 @@ async def async_main() -> None:
         on_pack_batch_marker=on_pack_batch_marker,
         on_normalize=normalizer.normalize,
         feishu_enabled=feishu_enabled,
+        pack_library=pack_library,
     )
 
-    tasks: list[Any] = [_run_telegram_polling(telegram_app, feishu_enabled)]
+    tasks: list[Any] = [_run_telegram_polling(telegram_app, feishu_enabled, packs_enabled=True)]
 
     if feishu_enabled:
         feishu_receiver = FeishuLongConnectionReceiver(
@@ -122,10 +134,14 @@ def main() -> None:
         logging.getLogger(__name__).info("收到中断信号，StickerHub 正在退出")
 
 
-async def _run_telegram_polling(application: Any, feishu_enabled: bool = True) -> None:
+async def _run_telegram_polling(
+    application: Any,
+    feishu_enabled: bool = True,
+    packs_enabled: bool = False,
+) -> None:
     await application.initialize()
     await application.start()
-    await _register_telegram_commands(application, feishu_enabled)
+    await _register_telegram_commands(application, feishu_enabled, packs_enabled)
     await application.updater.start_polling(drop_pending_updates=True)
 
     try:
@@ -139,10 +155,11 @@ async def _run_telegram_polling(application: Any, feishu_enabled: bool = True) -
 async def _register_telegram_commands(
     application: Any,
     feishu_enabled: bool = True,
+    packs_enabled: bool = False,
 ) -> None:
     logger = logging.getLogger(__name__)
     try:
-        commands = get_telegram_bot_commands(feishu_enabled)
+        commands = get_telegram_bot_commands(feishu_enabled, packs_enabled)
         await application.bot.set_my_commands(commands)
         cmd_names = ", ".join(f"/{c.command}" for c in commands)
         logger.info("Telegram 命令已注册: %s", cmd_names)

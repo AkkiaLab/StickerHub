@@ -17,6 +17,7 @@ from telegram import (
     InputMediaPhoto,
     Message,
     Sticker,
+    StickerSet,
     Update,
 )
 from telegram.ext import (
@@ -29,7 +30,15 @@ from telegram.ext import (
 )
 
 from stickerhub.core.errors import format_user_error
-from stickerhub.core.models import StickerAsset
+from stickerhub.core.models import (
+    PackSummary,
+    PackSyncProgress,
+    PackSyncResult,
+    RemoteSticker,
+    RemoteStickerPack,
+    StickerAsset,
+)
+from stickerhub.core.ports import PackLibrary
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +51,9 @@ NormalizeHandler = Callable[[StickerAsset], Awaitable[StickerAsset]]
 PACK_CALLBACK_PREFIX = "send_pack:"
 STOP_PACK_CALLBACK_PREFIX = "stop_pack:"
 BIND_MODE_CALLBACK_PREFIX = "bind_mode:"
+RESYNC_PACK_CALLBACK_PREFIX = "resync_pack:"
+PACK_MODES = frozenset({"feishu", "zip", "photos", "collect"})
+PACKS_LIST_LIMIT = 30
 PACK_REQUEST_TTL_SECONDS = 15 * 60
 WEBHOOK_BIND_REQUEST_TTL_SECONDS = 10 * 60
 PACK_BATCH_SIZE = 10
@@ -74,14 +86,16 @@ class PendingWebhookBindRequest:
     created_at: int
 
 
-def build_telegram_usage_text(feishu_enabled: bool = True) -> str:
+def build_telegram_usage_text(feishu_enabled: bool = True, packs_enabled: bool = False) -> str:
     lines = [
         "StickerHub 使用说明：",
         "1. 发送贴纸/图片/GIF/视频，机器人会回复原始图片",
         "2. 发送单个贴纸后，可点击按钮下载 ZIP 或获取图片组",
     ]
+    if packs_enabled:
+        lines.append("3. 发送单个贴纸后，可登记整个表情包；用 /packs 查看与重新同步已登记的包")
     if feishu_enabled:
-        lines.append("3. 配置飞书后，可使用 /bind 绑定账号，贴纸会同时转发到飞书")
+        lines.append(f"{len(lines)}. 配置飞书后，可使用 /bind 绑定账号，贴纸会同时转发到飞书")
     lines.extend(
         [
             "",
@@ -90,16 +104,22 @@ def build_telegram_usage_text(feishu_enabled: bool = True) -> str:
             "/start",
         ]
     )
+    if packs_enabled:
+        lines.append("/packs（查看与重新同步已登记的表情包）")
     if feishu_enabled:
         lines.append("/bind（选择飞书机器人或 webhook 绑定）")
     return "\n".join(lines)
 
 
-def get_telegram_bot_commands(feishu_enabled: bool = True) -> list[BotCommand]:
+def get_telegram_bot_commands(
+    feishu_enabled: bool = True, packs_enabled: bool = False
+) -> list[BotCommand]:
     commands = [
         BotCommand("help", "查看使用说明"),
         BotCommand("start", "开始使用并查看说明"),
     ]
+    if packs_enabled:
+        commands.insert(0, BotCommand("packs", "查看与重新同步已登记的表情包"))
     if feishu_enabled:
         commands.insert(0, BotCommand("bind", "绑定飞书：/bind 或 /bind <code>"))
     return commands
@@ -113,8 +133,10 @@ def build_telegram_application(
     on_pack_batch_marker: PackBatchMarkerHandler | None = None,
     on_normalize: NormalizeHandler | None = None,
     feishu_enabled: bool = True,
+    pack_library: PackLibrary | None = None,
 ) -> Application:
     application = Application.builder().token(token).build()
+    packs_enabled = pack_library is not None
     pending_pack_requests: dict[str, PendingStickerPackRequest] = {}
     running_pack_tasks: dict[str, RunningStickerPackTask] = {}
     pending_webhook_requests: dict[str, PendingWebhookBindRequest] = {}
@@ -192,7 +214,7 @@ def build_telegram_application(
         del context
         if not update.message:
             return
-        await update.message.reply_text(build_telegram_usage_text(feishu_enabled))
+        await update.message.reply_text(build_telegram_usage_text(feishu_enabled, packs_enabled))
 
     async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
@@ -232,6 +254,7 @@ def build_telegram_application(
                     effective_user_id=str(update.effective_user.id),
                     pending_pack_requests=pending_pack_requests,
                     feishu_enabled=feishu_enabled,
+                    pack_library=pack_library,
                 )
         except Exception as exc:  # noqa: BLE001
             logger.exception("处理 Telegram 消息失败")
@@ -294,7 +317,12 @@ def build_telegram_application(
         )
         running_pack_tasks[task_id] = running_task
 
-        mode_labels = {"feishu": "发送到飞书", "zip": "打包 ZIP", "photos": "发送图片组"}
+        mode_labels = {
+            "feishu": "发送到飞书",
+            "zip": "打包 ZIP",
+            "photos": "发送图片组",
+            "collect": "登记",
+        }
         mode_label = mode_labels.get(mode, mode)
 
         await query.edit_message_text(
@@ -339,6 +367,87 @@ def build_telegram_application(
                     running_pack_tasks=running_pack_tasks,
                 )
             )
+        elif mode == "collect" and pack_library is not None:
+            context.application.create_task(
+                _run_pack_collect_task(
+                    context=context,
+                    running_task=running_task,
+                    pack_library=pack_library,
+                    running_pack_tasks=running_pack_tasks,
+                )
+            )
+        else:
+            running_pack_tasks.pop(task_id, None)
+            await query.edit_message_text("当前未启用表情包登记功能。")
+
+    async def handle_packs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+        del context
+        if not update.message or not update.effective_user or pack_library is None:
+            return
+        try:
+            packs = await pack_library.list_packs("telegram", str(update.effective_user.id))
+            text, keyboard = _build_packs_overview(packs)
+            await update.message.reply_text(text, reply_markup=keyboard)
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("处理 Telegram /packs 失败: user=%s", update.effective_user.id)
+            await update.message.reply_text(format_user_error("查询表情包失败", exc))
+
+    async def handle_resync_pack_callback(
+        update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        query = update.callback_query
+        if not query or pack_library is None:
+            return
+        pack_id = _parse_resync_callback_data(query.data or "")
+        effective_user = update.effective_user
+        if pack_id is None or not effective_user:
+            await query.answer()
+            return
+
+        telegram_user_id = str(effective_user.id)
+        pack = await pack_library.get_pack("telegram", telegram_user_id, pack_id)
+        if pack is None:
+            await query.answer("该表情包不存在或不属于你", show_alert=True)
+            return
+
+        if _has_running_task_for_user(running_pack_tasks, telegram_user_id):
+            await query.answer(
+                "你当前已有一个整包任务在运行，请先停止或等待完成",
+                show_alert=True,
+            )
+            return
+
+        effective_chat = update.effective_chat
+        if not effective_chat or not isinstance(query.message, Message):
+            await query.answer("消息已不可访问，请重新执行 /packs", show_alert=True)
+            return
+
+        await query.answer()
+        task_id = secrets.token_hex(6)
+        running_task = RunningStickerPackTask(
+            task_id=task_id,
+            telegram_user_id=telegram_user_id,
+            source_user_id=telegram_user_id,
+            set_name=pack.set_name,
+            origin_chat_id=effective_chat.id,
+            origin_message_id=query.message.message_id,
+        )
+        running_pack_tasks[task_id] = running_task
+        await query.edit_message_text(
+            text=(
+                f"开始重新同步：表情包《{pack.title or pack.set_name}》...\n"
+                "可随时点击下方按钮停止任务。"
+            ),
+            reply_markup=_build_stop_keyboard(task_id),
+        )
+        context.application.create_task(
+            _run_pack_collect_task(
+                context=context,
+                running_task=running_task,
+                pack_library=pack_library,
+                running_pack_tasks=running_pack_tasks,
+            )
+        )
 
     async def handle_stop_pack_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
@@ -369,9 +478,8 @@ def build_telegram_application(
         del context
         if not update.message or not update.message.text:
             return
-        await update.message.reply_text(
-            f"不支持的命令：{update.message.text}\n\n{build_telegram_usage_text(feishu_enabled)}"
-        )
+        usage = build_telegram_usage_text(feishu_enabled, packs_enabled)
+        await update.message.reply_text(f"不支持的命令：{update.message.text}\n\n{usage}")
 
     async def handle_unsupported_message(
         update: Update,
@@ -406,7 +514,7 @@ def build_telegram_application(
                 return
 
         await update.message.reply_text(
-            "暂不支持该消息类型。\n\n" + build_telegram_usage_text(feishu_enabled)
+            "暂不支持该消息类型。\n\n" + build_telegram_usage_text(feishu_enabled, packs_enabled)
         )
 
     message_filter = (
@@ -426,6 +534,14 @@ def build_telegram_application(
             CallbackQueryHandler(
                 handle_bind_mode_callback,
                 pattern=rf"^{BIND_MODE_CALLBACK_PREFIX}",
+            )
+        )
+    if pack_library is not None:
+        application.add_handler(CommandHandler("packs", handle_packs))
+        application.add_handler(
+            CallbackQueryHandler(
+                handle_resync_pack_callback,
+                pattern=rf"^{RESYNC_PACK_CALLBACK_PREFIX}",
             )
         )
     application.add_handler(CommandHandler("help", handle_help))
@@ -662,6 +778,7 @@ async def _offer_send_pack_button(
     effective_user_id: str,
     pending_pack_requests: dict[str, PendingStickerPackRequest],
     feishu_enabled: bool = True,
+    pack_library: PackLibrary | None = None,
 ) -> None:
     sticker = message.sticker
     if not sticker:
@@ -680,7 +797,8 @@ async def _offer_send_pack_button(
 
     total = len(sticker_set.stickers)
     remaining = max(total - 1, 0)
-    if remaining == 0:
+    # 单张贴纸的包没有「剩余」可发，但仍可登记
+    if remaining == 0 and pack_library is None:
         return
 
     token = secrets.token_hex(6)
@@ -707,7 +825,28 @@ async def _offer_send_pack_button(
             )
         ],
     ]
-    if feishu_enabled:
+    if pack_library is not None:
+        registered: PackSummary | None = None
+        try:
+            registered = await pack_library.find_pack_by_set_name(
+                "telegram", effective_user_id, set_name
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("查询已登记表情包失败: user=%s set=%s", effective_user_id, set_name)
+        collect_label = (
+            f"🔄 重新同步已登记的表情包（全部 {total} 个）"
+            if registered
+            else f"⭐ 登记整个表情包（全部 {total} 个）"
+        )
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=collect_label,
+                    callback_data=f"{PACK_CALLBACK_PREFIX}collect:{token}",
+                )
+            ]
+        )
+    if feishu_enabled and remaining > 0:
         buttons.append(
             [
                 InlineKeyboardButton(
@@ -942,9 +1081,167 @@ def _parse_pack_callback_data(data: str) -> tuple[str, str] | None:
     if len(parts) != 2:
         return None
     mode, token = parts
-    if mode not in {"feishu", "zip", "photos"}:
+    if mode not in PACK_MODES:
         return None
     return mode, token
+
+
+def _parse_resync_callback_data(data: str) -> int | None:
+    if not data.startswith(RESYNC_PACK_CALLBACK_PREFIX):
+        return None
+    raw = data[len(RESYNC_PACK_CALLBACK_PREFIX) :]
+    if not raw.isdigit():
+        return None
+    return int(raw)
+
+
+def _build_packs_overview(
+    packs: list[PackSummary],
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    if not packs:
+        return "你还没有登记任何表情包。发送一个贴纸后点击「登记整个表情包」即可登记。", None
+
+    status_labels = {
+        "ok": "已同步",
+        "partial": "部分失败",
+        "cancelled": "已中断",
+    }
+    lines = [f"已登记 {len(packs)} 个表情包："]
+    buttons: list[list[InlineKeyboardButton]] = []
+    for index, pack in enumerate(packs[:PACKS_LIST_LIMIT], start=1):
+        name = pack.display_name or pack.title or pack.set_name
+        status = status_labels.get(pack.last_sync_status or "", "未同步")
+        enabled = "" if pack.is_enabled else "（已停用）"
+        lines.append(f"{index}. {name}：{pack.item_count} 个，{status}{enabled}")
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🔄 重新同步 {name}"[:60],
+                    callback_data=f"{RESYNC_PACK_CALLBACK_PREFIX}{pack.pack_id}",
+                )
+            ]
+        )
+    if len(packs) > PACKS_LIST_LIMIT:
+        lines.append(f"……仅显示前 {PACKS_LIST_LIMIT} 个")
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+def _build_remote_pack(sticker_set: StickerSet, bot: Bot, source_user_id: str) -> RemoteStickerPack:
+    set_name = sticker_set.name
+    file_prefix = f"pack_{_safe_pack_name(set_name)}"
+
+    def _fetcher(sticker: Sticker) -> Callable[[], Awaitable[StickerAsset]]:
+        async def _fetch() -> StickerAsset:
+            return await _build_sticker_asset(
+                sticker=sticker,
+                bot=bot,
+                source_user_id=source_user_id,
+                file_prefix=file_prefix,
+            )
+
+        return _fetch
+
+    stickers = [
+        RemoteSticker(
+            file_unique_id=sticker.file_unique_id,
+            file_id=sticker.file_id,
+            emoji=sticker.emoji or "",
+            width=int(sticker.width),
+            height=int(sticker.height),
+            is_animated=bool(sticker.is_animated or sticker.is_video),
+            fetch=_fetcher(sticker),
+        )
+        for sticker in sticker_set.stickers
+    ]
+    return RemoteStickerPack(
+        set_name=set_name,
+        title=sticker_set.title or set_name,
+        stickers=stickers,
+    )
+
+
+def _format_collect_result(result: PackSyncResult) -> str:
+    action = "登记" if result.created else "重新同步"
+    head = (
+        f"已停止{action}表情包《{result.title}》"
+        if result.cancelled
+        else f"表情包《{result.title}》{action}完成"
+    )
+    lines = [
+        head,
+        (
+            f"新增 {result.added}，更新 {result.updated}，未变化 {result.unchanged}，"
+            f"移除 {result.removed}，失败 {result.failed}，总计 {result.total}"
+        ),
+    ]
+    if result.upload_failed:
+        lines.append(f"飞书图片缓存失败 {result.upload_failed} 个，可稍后通过 /packs 重新同步补传")
+    return "\n".join(lines)
+
+
+async def _run_pack_collect_task(
+    context: ContextTypes.DEFAULT_TYPE,
+    running_task: RunningStickerPackTask,
+    pack_library: PackLibrary,
+    running_pack_tasks: dict[str, RunningStickerPackTask],
+) -> None:
+    """整包登记/重新同步任务：拉取贴纸包，交由 PackLibrary 落盘与入库。"""
+    bot = context.bot
+
+    async def _on_progress(progress: PackSyncProgress) -> None:
+        await _edit_task_message(
+            bot=bot,
+            running_task=running_task,
+            text=(
+                f"正在登记表情包《{running_task.set_name}》\n"
+                f"批次: {progress.batch_no}/{progress.total_batches}\n"
+                f"进度: {progress.processed}/{progress.total}"
+            ),
+            reply_markup=(
+                None
+                if running_task.cancel_requested
+                else _build_stop_keyboard(running_task.task_id)
+            ),
+        )
+
+    try:
+        sticker_set = await bot.get_sticker_set(running_task.set_name)
+        remote = _build_remote_pack(sticker_set, bot, running_task.source_user_id)
+        logger.info(
+            "开始整包登记任务: task=%s user=%s set=%s total=%s",
+            running_task.task_id,
+            running_task.telegram_user_id,
+            running_task.set_name,
+            len(remote.stickers),
+        )
+        result = await pack_library.sync_pack(
+            "telegram",
+            running_task.source_user_id,
+            remote,
+            on_progress=_on_progress,
+            should_cancel=lambda: running_task.cancel_requested,
+        )
+        await _edit_task_message(
+            bot=bot,
+            running_task=running_task,
+            text=_format_collect_result(result),
+            reply_markup=None,
+        )
+        logger.info(
+            "整包登记任务结束: task=%s status=%s",
+            running_task.task_id,
+            result.status,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("登记整个表情包失败: task=%s", running_task.task_id)
+        await _edit_task_message(
+            bot=bot,
+            running_task=running_task,
+            text=format_user_error("登记整个表情包失败", exc),
+            reply_markup=None,
+        )
+    finally:
+        running_pack_tasks.pop(running_task.task_id, None)
 
 
 def _parse_bind_mode_callback_data(data: str) -> tuple[str, str] | None:

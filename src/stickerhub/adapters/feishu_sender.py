@@ -157,6 +157,12 @@ class FeishuSender:
                 return
             raise RuntimeError(f"不支持的飞书目标类型: {target_mode}")
 
+    async def upload_image(self, asset: StickerAsset) -> str:
+        """仅上传图片并返回飞书 image_key（用于整包登记时缓存，不发送消息）。"""
+        async with httpx.AsyncClient(timeout=30.0) as client:
+            token = await self._get_tenant_token(client)
+            return await self._upload_image(client, token, asset)
+
     async def send_text(
         self,
         text: str,

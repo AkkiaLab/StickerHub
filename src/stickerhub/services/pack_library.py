@@ -1,0 +1,334 @@
+"""整包登记与重新同步：拉取来源贴纸包 -> 转码 -> 素材落盘 -> 上传飞书 -> 元数据入库。"""
+
+import asyncio
+import logging
+import os
+import re
+from collections.abc import Awaitable, Callable
+from math import ceil
+from pathlib import Path
+from typing import Literal
+
+from stickerhub.core.models import (
+    PackSummary,
+    PackSyncProgress,
+    PackSyncResult,
+    RemoteSticker,
+    RemoteStickerPack,
+    StickerAsset,
+)
+from stickerhub.core.ports import ImageUploader, MediaNormalizer
+from stickerhub.services.binding import BindingService
+from stickerhub.services.pack_store import PackItemRecord, PackStore
+from stickerhub.utils.image_size import detect_image_size
+
+logger = logging.getLogger(__name__)
+
+PACK_SYNC_BATCH_SIZE = 10
+# 飞书开放平台上传图片（im/v1/images）的体积上限
+FEISHU_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+
+ItemOutcome = Literal["added", "updated", "unchanged", "failed"]
+
+_MIME_EXTENSIONS = {
+    "image/png": ".png",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/jpeg": ".jpg",
+}
+
+
+def default_sticker_storage_dir(db_path: str) -> Path:
+    """素材目录与 SQLite 库同级：默认 data/stickerhub.db -> data/stickers/。"""
+    return Path(db_path).parent / "stickers"
+
+
+class PackLibraryService:
+    def __init__(
+        self,
+        store: PackStore,
+        binding_service: BindingService,
+        normalizer: MediaNormalizer,
+        storage_dir: Path,
+        uploader: ImageUploader | None = None,
+        batch_size: int = PACK_SYNC_BATCH_SIZE,
+        max_upload_bytes: int = FEISHU_IMAGE_MAX_BYTES,
+    ) -> None:
+        self._store = store
+        self._binding_service = binding_service
+        self._normalizer = normalizer
+        self._storage_dir = storage_dir
+        self._uploader = uploader
+        self._batch_size = batch_size
+        self._max_upload_bytes = max_upload_bytes
+
+    async def initialize(self) -> None:
+        await self._store.ensure_initialized()
+        self._storage_dir.mkdir(parents=True, exist_ok=True)
+
+    async def sync_pack(
+        self,
+        source_platform: str,
+        source_user_id: str,
+        remote: RemoteStickerPack,
+        on_progress: Callable[[PackSyncProgress], Awaitable[None]] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> PackSyncResult:
+        user_id = await self._binding_service.get_user_id(source_platform, source_user_id)
+        pack_id, created = await self._store.upsert_pack(user_id, remote.set_name, remote.title)
+        existing = await self._store.get_items(pack_id)
+
+        total = len(remote.stickers)
+        result = PackSyncResult(
+            pack_id=pack_id,
+            set_name=remote.set_name,
+            title=remote.title,
+            created=created,
+            total=total,
+        )
+        total_batches = ceil(total / self._batch_size) if total else 0
+        logger.info(
+            "开始同步贴纸包: platform=%s user=%s set=%s pack_id=%s created=%s total=%s",
+            source_platform,
+            source_user_id,
+            remote.set_name,
+            pack_id,
+            created,
+            total,
+        )
+
+        processed = 0
+        for batch_index in range(total_batches):
+            if should_cancel and should_cancel():
+                result.cancelled = True
+                break
+
+            start = batch_index * self._batch_size
+            batch = remote.stickers[start : start + self._batch_size]
+            outcomes = await asyncio.gather(
+                *[
+                    self._sync_item(
+                        user_id=user_id,
+                        pack_id=pack_id,
+                        set_name=remote.set_name,
+                        sticker=sticker,
+                        position=start + offset,
+                        existing=existing.get(sticker.file_unique_id),
+                    )
+                    for offset, sticker in enumerate(batch)
+                ]
+            )
+            for outcome, upload_failed in outcomes:
+                setattr(result, outcome, getattr(result, outcome) + 1)
+                if upload_failed:
+                    result.upload_failed += 1
+            processed += len(batch)
+
+            if on_progress:
+                await on_progress(
+                    PackSyncProgress(
+                        processed=processed,
+                        total=total,
+                        batch_no=batch_index + 1,
+                        total_batches=total_batches,
+                    )
+                )
+
+        if not result.cancelled:
+            # 只有完整遍历过来源包后才能判定哪些贴纸已从来源包移除
+            result.removed = await self._store.mark_removed_except(
+                pack_id, (sticker.file_unique_id for sticker in remote.stickers)
+            )
+
+        await self._store.finish_sync(pack_id, result.status)
+        logger.info(
+            (
+                "贴纸包同步结束: set=%s pack_id=%s status=%s added=%s updated=%s "
+                "unchanged=%s removed=%s failed=%s upload_failed=%s"
+            ),
+            remote.set_name,
+            pack_id,
+            result.status,
+            result.added,
+            result.updated,
+            result.unchanged,
+            result.removed,
+            result.failed,
+            result.upload_failed,
+        )
+        return result
+
+    async def list_packs(self, source_platform: str, source_user_id: str) -> list[PackSummary]:
+        user_id = await self._binding_service.find_user_id(source_platform, source_user_id)
+        if user_id is None:
+            return []
+        return await self._store.list_packs(user_id)
+
+    async def get_pack(
+        self, source_platform: str, source_user_id: str, pack_id: int
+    ) -> PackSummary | None:
+        user_id = await self._binding_service.find_user_id(source_platform, source_user_id)
+        if user_id is None:
+            return None
+        return await self._store.get_pack(user_id, pack_id)
+
+    async def find_pack_by_set_name(
+        self, source_platform: str, source_user_id: str, set_name: str
+    ) -> PackSummary | None:
+        user_id = await self._binding_service.find_user_id(source_platform, source_user_id)
+        if user_id is None:
+            return None
+        return await self._store.find_pack_by_set_name(user_id, set_name)
+
+    async def _sync_item(
+        self,
+        user_id: int,
+        pack_id: int,
+        set_name: str,
+        sticker: RemoteSticker,
+        position: int,
+        existing: PackItemRecord | None,
+    ) -> tuple[ItemOutcome, bool]:
+        """同步单张贴纸，返回 (结果类型, 是否飞书上传失败)。"""
+        try:
+            if existing and existing.file_path and self._resolve(existing.file_path).is_file():
+                return await self._refresh_existing(pack_id, sticker, position, existing)
+            return await self._download_item(
+                user_id, pack_id, set_name, sticker, position, existing
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "同步贴纸失败: set=%s pack_id=%s sticker=%s",
+                set_name,
+                pack_id,
+                sticker.file_unique_id,
+            )
+            return "failed", False
+
+    async def _refresh_existing(
+        self,
+        pack_id: int,
+        sticker: RemoteSticker,
+        position: int,
+        existing: PackItemRecord,
+    ) -> tuple[ItemOutcome, bool]:
+        """本地素材已存在：只刷新元数据，缺 image_key 时用本地素材补传。"""
+        changed = (
+            existing.is_removed
+            or existing.position != position
+            or existing.emoji != sticker.emoji
+            or existing.tg_file_id != sticker.file_id
+        )
+        upload_failed = False
+        image_key = existing.feishu_image_key
+        if self._uploader and not image_key and existing.file_path:
+            content = await asyncio.to_thread(self._resolve(existing.file_path).read_bytes)
+            asset = StickerAsset(
+                source_platform="telegram",
+                source_user_id="",
+                media_kind="gif" if existing.is_animated else "image",
+                mime_type=existing.mime_type or "application/octet-stream",
+                file_name=Path(existing.file_path).name,
+                content=content,
+                is_animated=existing.is_animated,
+            )
+            image_key = await self._try_upload(asset, sticker.file_unique_id)
+            upload_failed = image_key is None
+            changed = changed or image_key is not None
+
+        if not changed:
+            return "unchanged", upload_failed
+
+        existing.tg_file_id = sticker.file_id
+        existing.emoji = sticker.emoji
+        existing.position = position
+        existing.is_removed = False
+        existing.feishu_image_key = image_key
+        await self._store.upsert_item(pack_id, existing)
+        return "updated", upload_failed
+
+    async def _download_item(
+        self,
+        user_id: int,
+        pack_id: int,
+        set_name: str,
+        sticker: RemoteSticker,
+        position: int,
+        existing: PackItemRecord | None,
+    ) -> tuple[ItemOutcome, bool]:
+        asset = await sticker.fetch()
+        normalized = await self._normalizer.normalize(asset)
+
+        extension = _MIME_EXTENSIONS.get(normalized.mime_type.lower(), ".bin")
+        relative_path = (
+            f"{user_id}/{_safe_component(set_name)}/"
+            f"{_safe_component(sticker.file_unique_id)}{extension}"
+        )
+        await asyncio.to_thread(self._write_file, relative_path, normalized.content)
+        if existing and existing.file_path and existing.file_path != relative_path:
+            await asyncio.to_thread(self._remove_file, existing.file_path)
+
+        size = detect_image_size(normalized.content) or (sticker.width, sticker.height)
+        image_key = await self._try_upload(normalized, sticker.file_unique_id)
+        upload_failed = self._uploader is not None and image_key is None
+
+        await self._store.upsert_item(
+            pack_id,
+            PackItemRecord(
+                tg_file_unique_id=sticker.file_unique_id,
+                tg_file_id=sticker.file_id,
+                emoji=sticker.emoji,
+                position=position,
+                file_path=relative_path,
+                mime_type=normalized.mime_type,
+                file_size=len(normalized.content),
+                width=size[0],
+                height=size[1],
+                is_animated=normalized.is_animated,
+                feishu_image_key=image_key,
+                is_disabled=existing.is_disabled if existing else False,
+                is_removed=False,
+            ),
+        )
+        return ("updated" if existing else "added"), upload_failed
+
+    async def _try_upload(self, asset: StickerAsset, unique_id: str) -> str | None:
+        if not self._uploader:
+            return None
+        if len(asset.content) > self._max_upload_bytes:
+            logger.warning(
+                "素材超过飞书图片体积上限，跳过上传: sticker=%s size=%s limit=%s",
+                unique_id,
+                len(asset.content),
+                self._max_upload_bytes,
+            )
+            return None
+        try:
+            return await self._uploader.upload_image(asset)
+        except Exception:  # noqa: BLE001
+            logger.exception("上传飞书图片失败: sticker=%s", unique_id)
+            return None
+
+    def _resolve(self, relative_path: str) -> Path:
+        root = self._storage_dir.resolve()
+        path = (root / relative_path).resolve()
+        if not path.is_relative_to(root):
+            raise ValueError(f"素材路径越界: {relative_path}")
+        return path
+
+    def _write_file(self, relative_path: str, content: bytes) -> None:
+        path = self._resolve(relative_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = path.with_name(f".{path.name}.tmp")
+        tmp_path.write_bytes(content)
+        os.replace(tmp_path, path)
+
+    def _remove_file(self, relative_path: str) -> None:
+        try:
+            self._resolve(relative_path).unlink(missing_ok=True)
+        except (OSError, ValueError):
+            logger.exception("清理旧素材失败: path=%s", relative_path)
+
+
+def _safe_component(value: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_-]", "_", value) or "_"
