@@ -48,9 +48,7 @@ def test_fresh_telegram_account_binds_to_web_user(tmp_path: Path) -> None:
         reply = await binding.handle_bind_command("telegram", "tg_1", code.lower())
         assert reply.startswith("绑定成功")
         assert await binding.find_user_id("telegram", "tg_1") == web.user_id
-        assert await binding.get_platform_user_id_for_user(
-            web.user_id, "telegram"
-        ) == "tg_1"
+        assert await binding.get_platform_user_id_for_user(web.user_id, "telegram") == "tg_1"
 
         # 绑定码一次性
         reply = await binding.handle_bind_command("telegram", "tg_2", code)
@@ -127,13 +125,9 @@ def test_bind_code_rejections_leave_data_untouched(tmp_path: Path) -> None:
         assert await binding.find_user_id("telegram", "tg_1") == alice.user_id
 
         alice_code, _ = await auth.create_web_bind_code(alice.user_id)
-        assert "已绑定其他账号" in await binding.handle_bind_command(
-            "telegram", "tg_2", alice_code
-        )
+        assert "已绑定其他账号" in await binding.handle_bind_command("telegram", "tg_2", alice_code)
         # 失败的绑定码未被消费，解绑后仍可使用
-        assert await binding.unbind_platform_for_user(
-            alice.user_id, "telegram"
-        )
+        assert await binding.unbind_platform_for_user(alice.user_id, "telegram")
         assert (await binding.handle_bind_command("telegram", "tg_2", alice_code)).startswith(
             "绑定成功"
         )

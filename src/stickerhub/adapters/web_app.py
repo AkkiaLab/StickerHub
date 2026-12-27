@@ -21,7 +21,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
-from stickerhub.core.errors import UserFacingError
+from stickerhub.core.errors import PackBusyError, UserFacingError
 from stickerhub.core.models import PackDetail, PackItemView, PackSummary, SyncTokenInfo, WebUser
 from stickerhub.core.ports import RemotePackSource
 from stickerhub.services.auth import PASSWORD_MAX_LENGTH, AuthService
@@ -314,7 +314,11 @@ def create_web_app(
     async def delete_pack(pack_id: int, user: UserDep) -> Response:
         if pack_id in running_resyncs:
             raise HTTPException(status_code=409, detail="该贴纸包正在重新同步，请稍后再删除")
-        if not await packs.delete_pack(user.user_id, pack_id):
+        try:
+            deleted = await packs.delete_pack(user.user_id, pack_id)
+        except PackBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if not deleted:
             raise _pack_not_found()
         return Response(status_code=204)
 
@@ -324,7 +328,7 @@ def create_web_app(
             raise HTTPException(status_code=503, detail="当前未启用 Telegram，无法重新同步")
         if await packs.get_user_pack_detail(user.user_id, pack_id) is None:
             raise _pack_not_found()
-        if pack_id in running_resyncs:
+        if pack_id in running_resyncs or packs.is_pack_syncing(pack_id):
             raise HTTPException(status_code=409, detail="该贴纸包正在重新同步")
         _enforce(limits.sensitive_user, f"resync:{user.user_id}")
 

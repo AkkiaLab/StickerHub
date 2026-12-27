@@ -1,6 +1,7 @@
 import asyncio
 import sqlite3
 import struct
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 
 from stickerhub.adapters.web_app import RateLimits, WebConfig, create_web_app
+from stickerhub.core.errors import PackBusyError
 from stickerhub.core.models import RemoteSticker, RemoteStickerPack, StickerAsset
 from stickerhub.services.auth import AuthService
 from stickerhub.services.binding import BindingService, BindingStore
@@ -101,7 +103,12 @@ async def _add_pack(
     return pack_id, ids
 
 
-def _build(tmp_path: Path, registration: bool = True, limits: RateLimits | None = None) -> Env:
+def _build(
+    tmp_path: Path,
+    registration: bool = True,
+    limits: RateLimits | None = None,
+    batch_size: int = 10,
+) -> Env:
     db_path = tmp_path / "data" / "stickerhub.db"
     storage = default_sticker_storage_dir(str(db_path))
     auth = AuthService(
@@ -113,6 +120,7 @@ def _build(tmp_path: Path, registration: bool = True, limits: RateLimits | None 
         binding_service=binding,
         normalizer=IdentityNormalizer(),
         storage_dir=storage,
+        batch_size=batch_size,
     )
     source = FakePackSource()
 
@@ -409,3 +417,61 @@ def test_interrupted_resync_status_reset_on_startup(tmp_path: Path) -> None:
     asyncio.run(PackStore(str(env.db_path)).ensure_initialized())
     status = env.client.get(f"/api/packs/{pack_id}").json()["pack"]["last_sync_status"]
     assert status == "interrupted"
+
+
+def test_delete_during_telegram_sync_returns_409(tmp_path: Path) -> None:
+    """Telegram 入口同步途中，Web 删除同一包应返回 409，同步完成后数据与磁盘一致。"""
+    env = _build(tmp_path, batch_size=2)
+    user_id = _register(env.client)
+    code = env.client.post("/api/telegram/bind-code").json()["code"]
+    binding = BindingService(store=BindingStore(str(env.db_path)))
+    assert asyncio.run(binding.handle_bind_command("telegram", "tg_fake_1", code)).startswith(
+        "绑定成功"
+    )
+
+    second_batch_started = threading.Event()
+    release = threading.Event()
+
+    def _sticker(index: int) -> RemoteSticker:
+        async def _fetch() -> StickerAsset:
+            if index >= 2:
+                second_batch_started.set()
+                while not release.is_set():
+                    await asyncio.sleep(0.01)
+            return StickerAsset("telegram", "tg_fake_1", "image", "image/png", "a.png", _png(8, 8))
+
+        return RemoteSticker(f"u{index}", f"f{index}", "😀", 8, 8, False, _fetch)
+
+    remote = RemoteStickerPack("tg_pack", "TG Pack", [_sticker(i) for i in range(3)])
+    with env.client:
+        future = env.client.portal.start_task_soon(
+            env.library.sync_pack, "telegram", "tg_fake_1", remote
+        )
+        assert second_batch_started.wait(5)
+        [pack] = env.client.get("/api/packs").json()["packs"]
+        resp = env.client.delete(f"/api/packs/{pack['id']}")
+        assert resp.status_code == 409 and "正在同步" in resp.json()["detail"]
+        assert env.client.post(f"/api/packs/{pack['id']}/resync").status_code == 409
+        release.set()
+        result = future.result(timeout=5)
+
+        assert result.status == "ok" and result.added == 3
+        assert env.client.get(f"/api/packs/{pack['id']}").json()["pack"]["item_count"] == 3
+        # 同步结束后删除成功，数据库与磁盘均不残留
+        assert env.client.delete(f"/api/packs/{pack['id']}").status_code == 204
+    with sqlite3.connect(env.db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM pack_items").fetchone()[0] == 0
+    assert not list(env.storage.rglob("*.png"))
+    assert user_id > 0
+
+
+def test_sync_refused_while_pack_is_being_deleted(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    user_id = _register(env.client)
+    pack_id, _ = _seed(env, user_id, "pack_a")
+    env.library._deleting_packs.add(pack_id)  # pylint: disable=protected-access
+    remote = asyncio.run(env.source.fetch_pack("pack_a"))
+    with pytest.raises(PackBusyError, match="正在删除"):
+        asyncio.run(env.library.sync_pack_for_user(user_id, remote))
+    env.library._deleting_packs.discard(pack_id)  # pylint: disable=protected-access
+    assert not env.library.is_pack_syncing(pack_id)

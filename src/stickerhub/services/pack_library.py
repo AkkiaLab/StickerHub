@@ -9,6 +9,7 @@ from math import ceil
 from pathlib import Path
 from typing import Literal
 
+from stickerhub.core.errors import PackBusyError
 from stickerhub.core.models import (
     MediaFile,
     PackDetail,
@@ -63,6 +64,9 @@ class PackLibraryService:
         self._uploader = uploader
         self._batch_size = batch_size
         self._max_upload_bytes = max_upload_bytes
+        # 进程内同步/删除协调：Telegram 与 Web 两个入口共用同一个服务实例
+        self._syncing_packs: dict[int, int] = {}
+        self._deleting_packs: set[int] = set()
 
     async def initialize(self) -> None:
         await self._store.ensure_initialized()
@@ -93,6 +97,34 @@ class PackLibraryService:
         should_cancel: Callable[[], bool] | None = None,
     ) -> PackSyncResult:
         pack_id, created = await self._store.upsert_pack(user_id, remote.set_name, remote.title)
+        # 检查与登记之间没有 await，与 delete_pack 的检查在事件循环内互斥
+        if pack_id in self._deleting_packs:
+            raise PackBusyError("该表情包正在删除，请稍后再试")
+        self._syncing_packs[pack_id] = self._syncing_packs.get(pack_id, 0) + 1
+        try:
+            return await self._sync_pack_items(
+                user_id, pack_id, created, remote, on_progress, should_cancel
+            )
+        finally:
+            remaining = self._syncing_packs.get(pack_id, 1) - 1
+            if remaining > 0:
+                self._syncing_packs[pack_id] = remaining
+            else:
+                self._syncing_packs.pop(pack_id, None)
+
+    def is_pack_syncing(self, pack_id: int) -> bool:
+        """是否有任一入口（Telegram 或 Web）正在同步该包。"""
+        return pack_id in self._syncing_packs
+
+    async def _sync_pack_items(
+        self,
+        user_id: int,
+        pack_id: int,
+        created: bool,
+        remote: RemoteStickerPack,
+        on_progress: Callable[[PackSyncProgress], Awaitable[None]] | None,
+        should_cancel: Callable[[], bool] | None,
+    ) -> PackSyncResult:
         existing = await self._store.get_items(pack_id)
 
         total = len(remote.stickers)
@@ -232,11 +264,22 @@ class PackLibraryService:
         return await self._store.set_item_disabled(user_id, pack_id, item_id, is_disabled)
 
     async def delete_pack(self, user_id: int, pack_id: int) -> bool:
-        paths = await self._store.delete_pack(user_id, pack_id)
-        if paths is None:
+        """删除贴纸包；同步进行中（任一入口）时抛出 PackBusyError，不做任何改动。"""
+        if await self._store.get_pack(user_id, pack_id) is None:
             return False
-        for relative_path in paths:
-            await asyncio.to_thread(self._remove_file, relative_path)
+        if self.is_pack_syncing(pack_id):
+            raise PackBusyError("该表情包正在同步，请等待完成或停止后再删除")
+        if pack_id in self._deleting_packs:
+            raise PackBusyError("该表情包正在删除")
+        self._deleting_packs.add(pack_id)
+        try:
+            paths = await self._store.delete_pack(user_id, pack_id)
+            if paths is None:
+                return False
+            for relative_path in paths:
+                await asyncio.to_thread(self._remove_file, relative_path)
+        finally:
+            self._deleting_packs.discard(pack_id)
         logger.info("已删除贴纸包: user_id=%s pack_id=%s files=%s", user_id, pack_id, len(paths))
         return True
 

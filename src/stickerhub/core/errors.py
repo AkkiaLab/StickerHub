@@ -11,6 +11,10 @@ class UserFacingError(Exception):
     """
 
 
+class PackBusyError(UserFacingError):
+    """贴纸包正在同步或删除，当前操作需稍后重试。"""
+
+
 def format_user_error(prefix: str, exc: BaseException) -> str:
     """把异常转换为可安全回复给终端用户的文案。"""
     if isinstance(exc, UserFacingError) and str(exc):
