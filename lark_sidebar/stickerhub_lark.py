@@ -44,7 +44,7 @@ MARKER_START = b"/* STICKERHUB_LARK_START */"
 MARKER_END = b"/* STICKERHUB_LARK_END */\n"
 SEPARATOR = b"\n;\n"
 CONFIG_PLACEHOLDER = "/*__STICKERHUB_LARK_CONFIG__*/null"
-# 其他插件的标记：还原时若它们是在本工具之后注入的，改为只剥离本工具的标记块
+# 已知的其他插件标记：仅用于 status 展示；还原时是否整包回滚只看 asar 是否仍是本工具写入的结果
 OTHER_MARKERS = {
     "lark-inline-emoji": b"/* LARK_INLINE_EMOJI_START */",
     "lark-emoji-kit": b"/* LARK_EMOJI_KIT_START */",
@@ -160,14 +160,19 @@ def replace_injected_js(asar_bytes: bytes, new_js: bytes) -> bytes:
 
 
 def strip_own(content: bytes) -> bytes:
-    """剥离本工具的全部标记块（含前置分隔符），其他内容保持不变。"""
+    """剥离本工具的全部标记块（含前置分隔符），其他内容保持不变。
+
+    标记不成对（只有开始或结束标记、或结束标记先出现）时无法确定边界，抛出 CliError 中止。
+    """
     while True:
         start = content.find(MARKER_START)
         if start == -1:
+            if MARKER_END in content:
+                raise CliError("lark-api-injected.js 中侧边栏标记不完整（缺少开始标记），已中止")
             return content
         end = content.find(MARKER_END, start)
-        if end == -1:
-            return content
+        if end == -1 or MARKER_END in content[:start]:
+            raise CliError("lark-api-injected.js 中侧边栏标记不完整，无法安全剥离，已中止")
         cut = start - len(SEPARATOR) if content[:start].endswith(SEPARATOR) else start
         content = content[:cut] + content[end + len(MARKER_END) :]
 
@@ -390,14 +395,23 @@ def codesign_ok(app: str) -> bool | None:
 # ---------------------------------------------------------------- backups & state
 
 RESTORE_SH = r"""#!/bin/sh
-# StickerHub：不依赖 Python，按字节还原原版 lark-api.asar
+# StickerHub：不依赖 Python，按字节还原原版 lark-api.asar。
+# 仅当当前 asar 与本工具上次写入的结果完全一致时才整包回滚，避免覆盖之后的其他改动。
 set -e
 APP=%(app)s
 ASAR=%(asar)s
 BAK=%(bak)s
 SHA=%(sha)s
+INSTALLED=%(installed)s
 got=$(shasum -a 256 "$BAK" | cut -d' ' -f1)
 [ "$got" = "$SHA" ] || { echo "备份校验失败（$got != $SHA），已中止"; exit 1; }
+cur=$(shasum -a 256 "$ASAR" | cut -d' ' -f1)
+if [ "$cur" = "$SHA" ]; then echo "当前已是原版 lark-api.asar，无需还原"; exit 0; fi
+if [ "$cur" != "$INSTALLED" ]; then
+  echo "当前 lark-api.asar 在安装侧边栏后又被改动（其他插件或飞书更新），已中止。"
+  echo "请改用 python3 stickerhub_lark.py restore，只移除侧边栏。"
+  exit 1
+fi
 osascript -e 'tell application id "com.electron.lark" to quit' >/dev/null 2>&1 || true
 pkill -x Feishu >/dev/null 2>&1 || true; pkill -x Lark >/dev/null 2>&1 || true
 sleep 2
@@ -460,21 +474,33 @@ class Home:
             "sha256": sha,
             "createdAt": datetime.datetime.now().isoformat(timespec="seconds"),
         }
-        with open(os.path.join(directory, "meta.json"), "w", encoding="utf-8") as f:
+        self._write_meta(lark.key, meta)
+        return sha
+
+    def _write_meta(self, key: str, meta: dict) -> None:
+        with open(os.path.join(self.backup_dir(key), "meta.json"), "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
-        script = os.path.join(directory, "restore.sh")
+
+    def record_install(self, lark: LarkApp, installed: bytes) -> None:
+        """记录本工具写入后的 asar 指纹，并据此生成 restore.sh（没有备份时跳过）。"""
+        meta = self.backup_meta(lark.key)
+        if not meta.get("sha256") or not os.path.isfile(self.backup_file(lark.key)):
+            return
+        meta["installedSha256"] = sha256_bytes(installed)
+        self._write_meta(lark.key, meta)
+        script = os.path.join(self.backup_dir(lark.key), "restore.sh")
         with open(script, "w", encoding="utf-8") as f:
             f.write(
                 RESTORE_SH
                 % {
                     "app": shell_quote(lark.app),
                     "asar": shell_quote(lark.asar),
-                    "bak": shell_quote(bak),
-                    "sha": shell_quote(sha),
+                    "bak": shell_quote(self.backup_file(lark.key)),
+                    "sha": shell_quote(meta["sha256"]),
+                    "installed": shell_quote(meta["installedSha256"]),
                 }
             )
         os.chmod(script, 0o755)
-        return sha
 
     def backup_meta(self, key: str) -> dict:
         try:
@@ -569,6 +595,7 @@ def _do_inject(opts: Options, server: str) -> str:
     if not opts.no_restart:
         quit_lark()
     atomic_write(lark.asar, out)
+    home.record_install(lark, out)
     state = home.load_state()
     state.update(
         {
@@ -627,12 +654,12 @@ def cmd_restore(opts: Options) -> str:
     if os.path.isfile(bak):
         backup = _read(bak)
         meta = home.backup_meta(lark.key)
-        backup_js = injected_js(backup) or b""
-        newer = [n for n, m in OTHER_MARKERS.items() if m in js and m not in backup_js]
-        if meta.get("sha256") and meta["sha256"] != sha256_bytes(backup):
+        if meta.get("sha256") != sha256_bytes(backup):
             print("备份 sha256 与记录不一致，改用剥离标记方式。")
-        elif newer:
-            print(f"侧边栏之后又注入了其他插件 {newer}，为避免一并删除，改用剥离标记方式。")
+        elif meta.get("installedSha256") != sha256_bytes(data):
+            print(
+                "当前 lark-api.asar 在安装侧边栏后又被改动，为避免覆盖这些改动，只剥离侧边栏标记块。"
+            )
         else:
             out = backup
             how = f"按字节还原备份 {bak}"

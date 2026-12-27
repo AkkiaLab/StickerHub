@@ -137,17 +137,98 @@ def test_restore_is_byte_exact(env) -> None:
     assert lark.cmd_restore(opts(app, home)) == "noop"
 
 
-def test_restore_strips_only_own_block_when_other_plugin_added_later(env) -> None:
+@pytest.mark.parametrize(
+    "plugin",
+    [
+        b"\n;\n/* LARK_INLINE_EMOJI_START */\nvar other=1;\n/* LARK_INLINE_EMOJI_END */\n",
+        # 不在已知标记表中的第三方改动同样必须保留
+        b"\n;\nwindow.__unknown_plugin = 1;\n",
+    ],
+)
+def test_restore_keeps_changes_made_after_install(env, plugin: bytes) -> None:
     app, home = env
     lark.cmd_install(opts(app, home))
     path = asar_path(app)
     js = lark.injected_js(path.read_bytes())
-    other = b"\n;\n/* LARK_INLINE_EMOJI_START */\nvar other=1;\n/* LARK_INLINE_EMOJI_END */\n"
-    path.write_bytes(lark.replace_injected_js(path.read_bytes(), js + other))
+    path.write_bytes(lark.replace_injected_js(path.read_bytes(), js + plugin))
     lark.cmd_restore(opts(app, home))
     restored = lark.injected_js(path.read_bytes())
     assert lark.MARKER_START not in restored
-    assert restored == ORIGINAL_JS + other
+    assert restored == ORIGINAL_JS + plugin
+
+
+def test_restore_keeps_other_asar_files_changed_after_install(env) -> None:
+    app, home = env
+    lark.cmd_install(opts(app, home))
+    path = asar_path(app)
+    header, entries, files = lark.read_asar(path.read_bytes())
+    files = dict(files)
+    files[("readme.txt",)] = b"changed by someone else"
+    path.write_bytes(lark.build_asar(header, entries, files))
+    lark.cmd_restore(opts(app, home))
+    _, _, after = lark.read_asar(path.read_bytes())
+    assert after[("readme.txt",)] == b"changed by someone else"
+    assert after[("lark-api-injected.js",)] == ORIGINAL_JS
+
+
+def test_restore_aborts_on_incomplete_marker(tmp_path: Path) -> None:
+    app = make_app(tmp_path, js=ORIGINAL_JS + b"/* STICKERHUB_LARK_START */\nvar half = 1;\n")
+    before = asar_path(app).read_bytes()
+    with pytest.raises(lark.CliError, match="标记不完整"):
+        lark.cmd_restore(opts(app, tmp_path / "home"))
+    assert asar_path(app).read_bytes() == before
+
+
+def test_install_aborts_on_orphan_end_marker(tmp_path: Path) -> None:
+    app = make_app(tmp_path, js=ORIGINAL_JS + b"/* STICKERHUB_LARK_END */\n")
+    before = asar_path(app).read_bytes()
+    with pytest.raises(lark.CliError, match="标记不完整"):
+        lark.cmd_install(opts(app, tmp_path / "home"))
+    assert asar_path(app).read_bytes() == before
+
+
+def _restore_sh_env(tmp_path: Path) -> dict:
+    stubs = tmp_path / "stubs"
+    stubs.mkdir()
+    for name in ("osascript", "pkill", "open", "sleep"):
+        stub = stubs / name
+        stub.write_text("#!/bin/sh\nexit 0\n")
+        stub.chmod(0o755)
+    return {"PATH": f"{stubs}:/usr/bin:/bin"}
+
+
+@pytest.mark.skipif(shutil.which("shasum") is None, reason="需要 shasum")
+def test_restore_sh_restores_only_unmodified_install(env, tmp_path: Path) -> None:
+    app, home = env
+    original = asar_path(app).read_bytes()
+    lark.cmd_install(opts(app, home))
+    key = lark.locate(str(app)).key
+    script = Path(lark.Home(str(home)).backup_dir(key)) / "restore.sh"
+    meta = json.loads((script.parent / "meta.json").read_text())
+    assert meta["installedSha256"] == hashlib.sha256(asar_path(app).read_bytes()).hexdigest()
+
+    env_vars = _restore_sh_env(tmp_path)
+    path = asar_path(app)
+    js = lark.injected_js(path.read_bytes())
+    path.write_bytes(lark.replace_injected_js(path.read_bytes(), js + b"\n;\nvar later=1;\n"))
+    modified = path.read_bytes()
+    result = subprocess.run(
+        ["sh", str(script)], capture_output=True, text=True, env=env_vars, check=False
+    )
+    assert result.returncode == 1
+    assert "又被改动" in result.stdout
+    assert path.read_bytes() == modified
+
+    lark.cmd_restore(opts(app, home))  # 剥离标记，保留 later
+    baseline = path.read_bytes()
+    assert b"var later=1;" in lark.injected_js(baseline)
+    lark.cmd_install(opts(app, home))  # 重新安装：以当前包为新的原版备份并更新安装指纹
+    result = subprocess.run(
+        ["sh", str(script)], capture_output=True, text=True, env=env_vars, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert path.read_bytes() == baseline
+    assert baseline != original
 
 
 def test_restore_without_backup_strips_block(env) -> None:
