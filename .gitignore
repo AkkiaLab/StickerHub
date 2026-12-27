@@ -9,3 +9,5 @@ __pycache__/
 tmp/
 data/stickerhub.db
 data/bindings.json
+data/stickerhub.db.bak-*
+data/stickers/

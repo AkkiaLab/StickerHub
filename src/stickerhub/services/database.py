@@ -1,0 +1,206 @@
+"""SQLite 连接与 schema 版本迁移。
+
+schema 版本记录在 ``PRAGMA user_version``：
+
+- 版本 0：仅有绑定相关表（``platform_bindings`` / ``magic_codes`` / ``feishu_webhook_bindings``）。
+- 版本 1：新增多账号 ``users`` 表、``platform_bindings.user_id`` 关联列，
+  以及贴纸包 ``packs`` 与贴纸条目 ``pack_items`` 表。
+
+迁移只增不删：旧表与旧列保持原样，已有绑定数据在迁移中补齐 ``user_id``。
+"""
+
+import logging
+import sqlite3
+import time
+import uuid
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 1
+
+_BASE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS platform_bindings (
+    platform TEXT NOT NULL,
+    platform_user_id TEXT NOT NULL,
+    hub_id TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (platform, platform_user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_platform_bindings_hub
+ON platform_bindings (platform, hub_id);
+
+CREATE TABLE IF NOT EXISTS magic_codes (
+    code TEXT PRIMARY KEY,
+    hub_id TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    used_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS feishu_webhook_bindings (
+    hub_id TEXT PRIMARY KEY,
+    webhook_url TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+"""
+
+_V1_TABLES = """
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hub_id TEXT NOT NULL UNIQUE,
+    username TEXT UNIQUE,
+    password_hash TEXT,
+    role TEXT NOT NULL DEFAULT 'user',
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS packs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    tg_set_name TEXT NOT NULL,
+    tg_title TEXT NOT NULL DEFAULT '',
+    display_name TEXT,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    last_sync_status TEXT,
+    last_synced_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (user_id, tg_set_name)
+);
+
+CREATE INDEX IF NOT EXISTS idx_packs_user_sort ON packs (user_id, sort_order);
+
+CREATE TABLE IF NOT EXISTS pack_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pack_id INTEGER NOT NULL REFERENCES packs(id) ON DELETE CASCADE,
+    tg_file_unique_id TEXT NOT NULL,
+    tg_file_id TEXT NOT NULL DEFAULT '',
+    emoji TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL DEFAULT 0,
+    file_path TEXT,
+    mime_type TEXT,
+    file_size INTEGER,
+    width INTEGER,
+    height INTEGER,
+    is_animated INTEGER NOT NULL DEFAULT 0,
+    feishu_image_key TEXT,
+    is_disabled INTEGER NOT NULL DEFAULT 0,
+    is_removed INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (pack_id, tg_file_unique_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_pack_items_pack_position ON pack_items (pack_id, position);
+"""
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(db_path, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def get_schema_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def initialize_database(db_path: Path) -> None:
+    """创建或升级数据库到最新 schema 版本（幂等）。"""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with connect(db_path) as conn:
+        version = get_schema_version(conn)
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"数据库 schema 版本 {version} 高于当前程序支持的 {SCHEMA_VERSION}，请升级程序"
+            )
+        if version < 1 and _has_legacy_data(conn):
+            _backup_before_migration(conn, db_path, version)
+
+        conn.executescript(_BASE_SCHEMA)
+        if version < 1:
+            _migrate_to_v1(conn)
+        conn.commit()
+
+
+def ensure_user_for_hub(conn: sqlite3.Connection, hub_id: str, now: int | None = None) -> int:
+    """返回 hub_id 对应的 users.id，不存在时创建（调用方负责提交事务）。"""
+    ts = int(time.time()) if now is None else now
+    conn.execute(
+        """
+        INSERT INTO users (hub_id, created_at, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(hub_id) DO NOTHING
+        """,
+        (hub_id, ts, ts),
+    )
+    row = conn.execute("SELECT id FROM users WHERE hub_id = ?", (hub_id,)).fetchone()
+    return int(row["id"])
+
+
+def new_hub_id() -> str:
+    return uuid.uuid4().hex
+
+
+def _has_legacy_data(conn: sqlite3.Connection) -> bool:
+    row = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'platform_bindings'"
+    ).fetchone()
+    if not row:
+        return False
+    return conn.execute("SELECT 1 FROM platform_bindings LIMIT 1").fetchone() is not None
+
+
+def _backup_before_migration(conn: sqlite3.Connection, db_path: Path, version: int) -> None:
+    backup_path = db_path.with_name(f"{db_path.name}.bak-v{version}-{int(time.time())}")
+    with sqlite3.connect(backup_path) as backup_conn:
+        conn.backup(backup_conn)
+    logger.info("迁移前已备份数据库: version=%s backup=%s", version, backup_path)
+
+
+def _column_exists(conn: sqlite3.Connection, table: str, column: str) -> bool:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return any(str(row["name"]) == column for row in rows)
+
+
+def _migrate_to_v1(conn: sqlite3.Connection) -> None:
+    conn.executescript(_V1_TABLES)
+
+    if not _column_exists(conn, "platform_bindings", "user_id"):
+        conn.execute(
+            "ALTER TABLE platform_bindings ADD COLUMN user_id INTEGER REFERENCES users(id)"
+        )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_platform_bindings_user ON platform_bindings (user_id)"
+    )
+
+    # 已有身份（hub_id）逐一建立 users 记录并回填绑定的 user_id
+    now = int(time.time())
+    hub_rows = conn.execute(
+        """
+        SELECT hub_id FROM platform_bindings
+        UNION
+        SELECT hub_id FROM feishu_webhook_bindings
+        """
+    ).fetchall()
+    for row in hub_rows:
+        ensure_user_for_hub(conn, str(row["hub_id"]), now)
+
+    conn.execute(
+        """
+        UPDATE platform_bindings
+        SET user_id = (SELECT users.id FROM users WHERE users.hub_id = platform_bindings.hub_id)
+        WHERE user_id IS NULL
+        """
+    )
+    conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    logger.info("数据库已迁移到 schema v1: migrated_hubs=%s", len(hub_rows))

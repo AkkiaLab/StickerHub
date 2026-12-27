@@ -10,6 +10,12 @@ from typing import Literal
 from urllib.parse import urlparse
 
 from stickerhub.core.errors import UserFacingError
+from stickerhub.services.database import (
+    connect,
+    ensure_user_for_hub,
+    initialize_database,
+    new_hub_id,
+)
 from stickerhub.utils.url_masking import mask_url
 
 logger = logging.getLogger(__name__)
@@ -28,40 +34,7 @@ class BindingStore:
 
     async def ensure_initialized(self) -> None:
         async with self._lock:
-            self._db_path.parent.mkdir(parents=True, exist_ok=True)
-            with self._connect() as conn:
-                conn.executescript(
-                    """
-                    CREATE TABLE IF NOT EXISTS platform_bindings (
-                        platform TEXT NOT NULL,
-                        platform_user_id TEXT NOT NULL,
-                        hub_id TEXT NOT NULL,
-                        created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL,
-                        PRIMARY KEY (platform, platform_user_id)
-                    );
-
-                    CREATE INDEX IF NOT EXISTS idx_platform_bindings_hub
-                    ON platform_bindings (platform, hub_id);
-
-                    CREATE TABLE IF NOT EXISTS magic_codes (
-                        code TEXT PRIMARY KEY,
-                        hub_id TEXT NOT NULL,
-                        expires_at INTEGER NOT NULL,
-                        used INTEGER NOT NULL DEFAULT 0,
-                        created_at INTEGER NOT NULL,
-                        used_at INTEGER
-                    );
-
-                    CREATE TABLE IF NOT EXISTS feishu_webhook_bindings (
-                        hub_id TEXT PRIMARY KEY,
-                        webhook_url TEXT NOT NULL,
-                        created_at INTEGER NOT NULL,
-                        updated_at INTEGER NOT NULL
-                    );
-                    """
-                )
-                conn.commit()
+            initialize_database(self._db_path)
 
             logger.info("绑定数据库已初始化: %s", self._db_path)
 
@@ -88,18 +61,20 @@ class BindingStore:
         now = int(time.time())
         async with self._lock:
             with self._connect() as conn:
+                user_id = ensure_user_for_hub(conn, hub_id, now)
                 conn.execute(
                     """
                     INSERT INTO platform_bindings(
-                        platform, platform_user_id, hub_id, created_at, updated_at
+                        platform, platform_user_id, hub_id, user_id, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(platform, platform_user_id)
                     DO UPDATE SET
                         hub_id = excluded.hub_id,
+                        user_id = excluded.user_id,
                         updated_at = excluded.updated_at
                     """,
-                    (platform, platform_user_id, hub_id, now, now),
+                    (platform, platform_user_id, hub_id, user_id, now, now),
                 )
                 conn.commit()
 
@@ -129,6 +104,11 @@ class BindingStore:
                 ).fetchone()
                 previous_hub_id = str(current_row["hub_id"]) if current_row else None
 
+                # 事务内再次检查，避免检查与写入之间出现新的同名包
+                conflicts = _find_pack_conflicts(conn, platform, platform_user_id, hub_id)
+                if conflicts:
+                    raise UserFacingError(_pack_conflict_reason(conflicts))
+
                 replaced_row = conn.execute(
                     """
                     SELECT platform_user_id
@@ -148,21 +128,32 @@ class BindingStore:
                     (platform, hub_id, platform_user_id),
                 )
 
+                user_id = ensure_user_for_hub(conn, hub_id, now)
                 conn.execute(
                     """
                     INSERT INTO platform_bindings(
-                        platform, platform_user_id, hub_id, created_at, updated_at
+                        platform, platform_user_id, hub_id, user_id, created_at, updated_at
                     )
-                    VALUES (?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     ON CONFLICT(platform, platform_user_id)
                     DO UPDATE SET
                         hub_id = excluded.hub_id,
+                        user_id = excluded.user_id,
                         updated_at = excluded.updated_at
                     """,
-                    (platform, platform_user_id, hub_id, now, now),
+                    (platform, platform_user_id, hub_id, user_id, now, now),
                 )
+                moved_packs = 0
+                if platform == "telegram" and previous_hub_id and previous_hub_id != hub_id:
+                    moved_packs = _move_packs_between_hubs(conn, previous_hub_id, user_id, now)
                 conn.commit()
 
+        if moved_packs:
+            logger.info(
+                "Telegram 身份迁移，已登记贴纸包随账号转移: user=%s moved_packs=%s",
+                platform_user_id,
+                moved_packs,
+            )
         logger.info(
             "强制绑定完成: platform=%s user=%s previous_hub=%s replaced_user=%s",
             platform,
@@ -203,7 +194,17 @@ class BindingStore:
 
         raise UserFacingError("生成魔法字符串失败，请重试")
 
-    async def consume_magic_code(self, code: str) -> tuple[bool, str | None, str]:
+    async def consume_magic_code(
+        self,
+        code: str,
+        platform: str | None = None,
+        platform_user_id: str | None = None,
+    ) -> tuple[bool, str | None, str]:
+        """校验并消费魔法字符串。
+
+        传入 platform/platform_user_id 时，会在消费前检查换绑是否会造成同名贴纸包冲突；
+        冲突时不消费魔法字符串、不改动任何绑定，返回失败原因。
+        """
         normalized = code.strip().upper()
         now = int(time.time())
 
@@ -227,6 +228,13 @@ class BindingStore:
                 if int(row["expires_at"]) < now:
                     return False, None, "魔法字符串已过期"
 
+                if platform and platform_user_id:
+                    conflicts = _find_pack_conflicts(
+                        conn, platform, platform_user_id, str(row["hub_id"])
+                    )
+                    if conflicts:
+                        return False, None, _pack_conflict_reason(conflicts)
+
                 conn.execute(
                     """
                     UPDATE magic_codes
@@ -239,6 +247,53 @@ class BindingStore:
 
         logger.info("消费魔法字符串成功: code=%s", normalized)
         return True, str(row["hub_id"]), "ok"
+
+    async def find_user_id(self, platform: str, platform_user_id: str) -> int | None:
+        async with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT user_id
+                    FROM platform_bindings
+                    WHERE platform = ? AND platform_user_id = ?
+                    """,
+                    (platform, platform_user_id),
+                ).fetchone()
+        return int(row["user_id"]) if row and row["user_id"] is not None else None
+
+    async def get_or_create_user_id(self, platform: str, platform_user_id: str) -> int:
+        """返回平台账号对应的 users.id；账号尚无身份时创建新身份并绑定。"""
+        now = int(time.time())
+        async with self._lock:
+            with self._connect() as conn:
+                row = conn.execute(
+                    """
+                    SELECT hub_id, user_id
+                    FROM platform_bindings
+                    WHERE platform = ? AND platform_user_id = ?
+                    """,
+                    (platform, platform_user_id),
+                ).fetchone()
+                if row and row["user_id"] is not None:
+                    return int(row["user_id"])
+
+                hub_id = str(row["hub_id"]) if row else new_hub_id()
+                user_id = ensure_user_for_hub(conn, hub_id, now)
+                conn.execute(
+                    """
+                    INSERT INTO platform_bindings(
+                        platform, platform_user_id, hub_id, user_id, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(platform, platform_user_id)
+                    DO UPDATE SET
+                        user_id = excluded.user_id,
+                        updated_at = excluded.updated_at
+                    """,
+                    (platform, platform_user_id, hub_id, user_id, now, now),
+                )
+                conn.commit()
+        return user_id
 
     async def get_platform_user_id(self, platform: str, hub_id: str) -> str | None:
         async with self._lock:
@@ -341,9 +396,7 @@ class BindingStore:
         return str(row["webhook_url"]) if row else None
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self._db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+        return connect(self._db_path)
 
 
 class BindingService:
@@ -388,7 +441,9 @@ class BindingService:
                 f"有效期: {self._magic_ttl_seconds // 60} 分钟"
             )
 
-        ok, hub_id, reason = await self._store.consume_magic_code(normalized_arg)
+        ok, hub_id, reason = await self._store.consume_magic_code(
+            normalized_arg, platform=platform, platform_user_id=platform_user_id
+        )
         if not ok or not hub_id:
             logger.warning(
                 "绑定失败: platform=%s user=%s code=%s reason=%s",
@@ -456,6 +511,14 @@ class BindingService:
         )
         return "绑定成功，已切换为飞书 Webhook 转发模式"
 
+    async def get_user_id(self, platform: str, platform_user_id: str) -> int:
+        """返回平台账号对应的多账号 user_id，不存在身份时自动创建。"""
+        return await self._store.get_or_create_user_id(platform, platform_user_id)
+
+    async def find_user_id(self, platform: str, platform_user_id: str) -> int | None:
+        """只查询不创建：平台账号尚无身份时返回 None。"""
+        return await self._store.find_user_id(platform, platform_user_id)
+
     async def get_target_user_id(
         self,
         source_platform: str,
@@ -504,6 +567,67 @@ class BindingService:
             return FeishuTarget(mode="bot", target=open_id)
 
         return None
+
+
+def _find_pack_conflicts(
+    conn: sqlite3.Connection,
+    platform: str,
+    platform_user_id: str,
+    target_hub_id: str,
+) -> list[str]:
+    """Telegram 账号换绑到其他身份时，返回两边都已登记的同名贴纸包。"""
+    if platform != "telegram":
+        return []
+    rows = conn.execute(
+        """
+        SELECT old_pack.tg_set_name
+        FROM platform_bindings AS binding
+        JOIN users AS old_user ON old_user.hub_id = binding.hub_id
+        JOIN users AS target_user ON target_user.hub_id = ?
+        JOIN packs AS old_pack ON old_pack.user_id = old_user.id
+        JOIN packs AS target_pack
+            ON target_pack.user_id = target_user.id
+            AND target_pack.tg_set_name = old_pack.tg_set_name
+        WHERE binding.platform = ? AND binding.platform_user_id = ?
+            AND binding.hub_id != ?
+        ORDER BY old_pack.tg_set_name
+        """,
+        (target_hub_id, platform, platform_user_id, target_hub_id),
+    ).fetchall()
+    return [str(row["tg_set_name"]) for row in rows]
+
+
+def _pack_conflict_reason(conflicts: list[str]) -> str:
+    names = "、".join(conflicts[:5]) + ("等" if len(conflicts) > 5 else "")
+    return (
+        f"当前 Telegram 账号与目标账号都登记了同名表情包（{names}），"
+        "暂不支持合并。为避免数据丢失，已保留原绑定与两边的表情包，未做任何改动"
+    )
+
+
+def _move_packs_between_hubs(
+    conn: sqlite3.Connection,
+    previous_hub_id: str,
+    target_user_id: int,
+    now: int,
+) -> int:
+    """把旧身份下登记的贴纸包转移到新身份。
+
+    调用前已用 _find_pack_conflicts 排除同名包；若仍冲突会触发唯一约束异常并整体回滚，
+    不会静默留下无法访问的旧包。
+    """
+    row = conn.execute("SELECT id FROM users WHERE hub_id = ?", (previous_hub_id,)).fetchone()
+    if not row or int(row["id"]) == target_user_id:
+        return 0
+    cursor = conn.execute(
+        """
+        UPDATE packs
+        SET user_id = ?, updated_at = ?
+        WHERE user_id = ?
+        """,
+        (target_user_id, now, int(row["id"])),
+    )
+    return cursor.rowcount
 
 
 def _normalize_feishu_webhook_url(url: str, allowed_hosts: list[str] | None) -> str | None:

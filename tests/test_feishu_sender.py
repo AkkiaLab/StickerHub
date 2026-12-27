@@ -345,3 +345,25 @@ def test_webhook_200_json_null_raises() -> None:
     err = _expect_api_error(lambda: _send_webhook(handler))
 
     assert "type=NoneType" in str(err)
+
+
+def test_upload_image_public_returns_key_without_sending(monkeypatch) -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path.endswith("/tenant_access_token/internal"):
+            return httpx.Response(200, json={"code": 0, "tenant_access_token": "t-fake"})
+        return httpx.Response(200, json={"code": 0, "data": {"image_key": "img_fake_key"}})
+
+    original_client = httpx.AsyncClient
+
+    def _client_factory(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(handler)
+        return original_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", _client_factory)
+
+    assert asyncio.run(_sender().upload_image(_asset())) == "img_fake_key"
+    assert paths[-1].endswith("/im/v1/images")
+    assert not any(path.endswith("/im/v1/messages") for path in paths)

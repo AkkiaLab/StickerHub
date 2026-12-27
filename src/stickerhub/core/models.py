@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 
@@ -14,3 +15,69 @@ class StickerAsset:
     file_name: str
     content: bytes
     is_animated: bool = False
+
+
+@dataclass(slots=True)
+class RemoteSticker:
+    """来源平台贴纸包中的单张贴纸（元数据 + 按需下载）。"""
+
+    file_unique_id: str
+    file_id: str
+    emoji: str
+    width: int
+    height: int
+    is_animated: bool
+    fetch: Callable[[], Awaitable[StickerAsset]]
+
+
+@dataclass(slots=True)
+class RemoteStickerPack:
+    """来源平台的完整贴纸包快照。"""
+
+    set_name: str
+    title: str
+    stickers: list[RemoteSticker]
+
+
+@dataclass(slots=True)
+class PackSummary:
+    pack_id: int
+    set_name: str
+    title: str
+    display_name: str | None
+    item_count: int
+    is_enabled: bool
+    last_sync_status: str | None
+    last_synced_at: int | None
+
+
+@dataclass(slots=True)
+class PackSyncProgress:
+    processed: int
+    total: int
+    batch_no: int
+    total_batches: int
+
+
+@dataclass(slots=True)
+class PackSyncResult:
+    pack_id: int
+    set_name: str
+    title: str
+    created: bool
+    total: int
+    added: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    removed: int = 0
+    failed: int = 0
+    upload_failed: int = 0
+    cancelled: bool = False
+
+    @property
+    def status(self) -> str:
+        if self.cancelled:
+            return "cancelled"
+        if self.failed or self.upload_failed:
+            return "partial"
+        return "ok"
