@@ -328,3 +328,29 @@ def test_unsafe_set_name_is_sanitized(tmp_path: Path) -> None:
     file_path = _items(tmp_path)["s1"]["file_path"]
     assert ".." not in file_path
     assert (tmp_path / "stickers" / file_path).is_file()
+
+
+def test_cancel_during_last_batch_skips_removal(tmp_path: Path) -> None:
+    library = _build(tmp_path, None)
+    counter = FetchCounter()
+    state = {"stop": False}
+
+    async def _on_progress(_: PackSyncProgress) -> None:
+        # 模拟用户在唯一一批处理期间点击停止
+        state["stop"] = True
+
+    async def _flow() -> None:
+        await library.initialize()
+        await library.sync_pack("telegram", "tg_owner", _remote(counter, ["s1", "s2"]))
+        result = await library.sync_pack(
+            "telegram",
+            "tg_owner",
+            _remote(counter, ["s1"]),
+            on_progress=_on_progress,
+            should_cancel=lambda: state["stop"],
+        )
+        assert result.cancelled and result.status == "cancelled"
+        assert result.unchanged == 1 and result.removed == 0
+
+    asyncio.run(_flow())
+    assert _items(tmp_path)["s2"]["is_removed"] == 0

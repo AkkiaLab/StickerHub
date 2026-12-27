@@ -1,10 +1,15 @@
 import asyncio
+import time
+from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
+
+from telegram import Chat, Message
 
 from stickerhub.adapters.telegram_source import (
     PACK_CALLBACK_PREFIX,
     RESYNC_PACK_CALLBACK_PREFIX,
+    PendingStickerPackRequest,
     RunningStickerPackTask,
     _build_packs_overview,
     _build_remote_pack,
@@ -13,6 +18,8 @@ from stickerhub.adapters.telegram_source import (
     _parse_pack_callback_data,
     _parse_resync_callback_data,
     _run_pack_collect_task,
+    _start_pack_task,
+    build_telegram_application,
     build_telegram_usage_text,
     get_telegram_bot_commands,
 )
@@ -249,3 +256,139 @@ def test_offer_single_sticker_pack_only_when_library_enabled() -> None:
     message = _offer(FakeLibrary(), [_sticker("u1")])
     labels = [row[0].text for row in message.replies[0][1].inline_keyboard]
     assert not any(label.startswith("📤") for label in labels)
+
+
+class FakeApplication:
+    def __init__(self) -> None:
+        self.started: list[Any] = []
+
+    def create_task(self, coro: Any) -> None:
+        self.started.append(coro)
+        coro.close()
+
+
+def _running(task_id: str) -> RunningStickerPackTask:
+    return RunningStickerPackTask(
+        task_id=task_id,
+        telegram_user_id="100",
+        source_user_id="100",
+        set_name="fake_set_1",
+        origin_chat_id=1,
+        origin_message_id=2,
+    )
+
+
+def test_start_pack_task_releases_slot_on_announce_failure() -> None:
+    app = FakeApplication()
+    running: dict[str, RunningStickerPackTask] = {}
+
+    async def _fail() -> None:
+        raise TimeoutError("模拟编辑消息超时")
+
+    async def _ok() -> None:
+        return None
+
+    async def _job() -> None:
+        return None
+
+    async def _flow() -> None:
+        assert not await _start_pack_task(app, running, _running("t1"), _fail, _job)
+        assert running == {} and app.started == []
+        assert await _start_pack_task(app, running, _running("t2"), _ok, _job)
+        assert list(running) == ["t2"] and len(app.started) == 1
+
+    asyncio.run(_flow())
+
+
+def _find_callback(application: Any, prefix: str) -> Any:
+    for handler in application.handlers[0]:
+        pattern = getattr(handler, "pattern", None)
+        if pattern is not None and pattern.pattern == f"^{prefix}":
+            return handler.callback
+    raise AssertionError(f"未找到回调: {prefix}")
+
+
+def _callback_update(data: str, edit: Any) -> Any:
+    message = Message(
+        message_id=2,
+        date=datetime.now(tz=UTC),
+        chat=Chat(id=1, type="private"),
+    )
+
+    async def _answer(*args: Any, **kwargs: Any) -> None:
+        return None
+
+    query = SimpleNamespace(data=data, message=message, answer=_answer, edit_message_text=edit)
+    return SimpleNamespace(
+        callback_query=query,
+        effective_user=SimpleNamespace(id=100),
+        effective_chat=SimpleNamespace(id=1),
+    )
+
+
+def test_resync_retry_after_start_failure() -> None:
+    library = FakeLibrary(registered=_summary(1))
+    application = build_telegram_application(
+        token="123456:FAKE-TOKEN-FOR-TEST",
+        on_asset=lambda asset: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+        on_bind=lambda user, arg: asyncio.sleep(0, result=""),  # type: ignore[arg-type]
+        pack_library=library,
+    )
+    callback = _find_callback(application, RESYNC_PACK_CALLBACK_PREFIX)
+    fake_app = FakeApplication()
+    context = SimpleNamespace(application=fake_app, bot=None)
+    attempts = {"n": 0}
+
+    async def _edit(**kwargs: Any) -> None:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise TimeoutError("模拟编辑消息超时")
+
+    update = _callback_update(f"{RESYNC_PACK_CALLBACK_PREFIX}1", _edit)
+
+    asyncio.run(callback(update, context))
+    assert fake_app.started == []
+    # 第二次点击不应被「已有任务运行」挡住，并能正常启动
+    asyncio.run(callback(update, context))
+    assert attempts["n"] == 2 and len(fake_app.started) == 1
+
+
+def _closure_var(func: Any, name: str) -> Any:
+    index = func.__code__.co_freevars.index(name)
+    return func.__closure__[index].cell_contents
+
+
+def test_send_pack_retry_after_start_failure() -> None:
+    application = build_telegram_application(
+        token="123456:FAKE-TOKEN-FOR-TEST",
+        on_asset=lambda asset: asyncio.sleep(0),  # type: ignore[arg-type,return-value]
+        on_bind=lambda user, arg: asyncio.sleep(0, result=""),  # type: ignore[arg-type]
+        pack_library=FakeLibrary(),
+    )
+    callback = _find_callback(application, PACK_CALLBACK_PREFIX)
+    pending = _closure_var(callback, "pending_pack_requests")
+    running = _closure_var(callback, "running_pack_tasks")
+    pending["tok"] = PendingStickerPackRequest(
+        telegram_user_id="100",
+        source_user_id="100",
+        set_name="fake_set_1",
+        original_sticker_unique_id="u1",
+        total_count=2,
+        created_at=int(time.time()),
+    )
+    fake_app = FakeApplication()
+    context = SimpleNamespace(application=fake_app, bot=None)
+    attempts = {"n": 0}
+
+    async def _edit(*args: Any, **kwargs: Any) -> None:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise TimeoutError("模拟编辑消息超时")
+
+    update = _callback_update(f"{PACK_CALLBACK_PREFIX}collect:tok", _edit)
+
+    asyncio.run(callback(update, context))
+    assert running == {} and "tok" in pending and fake_app.started == []
+
+    asyncio.run(callback(update, context))
+    assert attempts["n"] == 2 and len(fake_app.started) == 1 and "tok" not in pending

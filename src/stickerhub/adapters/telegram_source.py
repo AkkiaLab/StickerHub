@@ -5,9 +5,11 @@ import re
 import secrets
 import time
 import zipfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
+from functools import partial
 from math import ceil
+from typing import Any
 
 from telegram import (
     Bot,
@@ -304,8 +306,6 @@ def build_telegram_application(
             await query.answer("无法获取会话信息，请重试", show_alert=True)
             return
 
-        pending_pack_requests.pop(token, None)
-
         task_id = secrets.token_hex(6)
         running_task = RunningStickerPackTask(
             task_id=task_id,
@@ -315,7 +315,49 @@ def build_telegram_application(
             origin_chat_id=effective_chat.id,
             origin_message_id=query.message.message_id,
         )
-        running_pack_tasks[task_id] = running_task
+        effective_normalize: NormalizeHandler = on_normalize or _identity_normalize
+
+        task_factory: Callable[[], Coroutine[Any, Any, None]] | None = None
+        if mode == "feishu":
+            task_factory = partial(
+                _run_sticker_pack_task,
+                context=context,
+                request=request,
+                running_task=running_task,
+                on_asset=on_asset,
+                on_pack_batch_marker=on_pack_batch_marker,
+                running_pack_tasks=running_pack_tasks,
+            )
+        elif mode == "zip":
+            task_factory = partial(
+                _run_sticker_pack_task_zip,
+                context=context,
+                request=request,
+                running_task=running_task,
+                on_normalize=effective_normalize,
+                running_pack_tasks=running_pack_tasks,
+            )
+        elif mode == "photos":
+            task_factory = partial(
+                _run_sticker_pack_task_photos,
+                context=context,
+                request=request,
+                running_task=running_task,
+                on_normalize=effective_normalize,
+                running_pack_tasks=running_pack_tasks,
+            )
+        elif mode == "collect" and pack_library is not None:
+            task_factory = partial(
+                _run_pack_collect_task,
+                context=context,
+                running_task=running_task,
+                pack_library=pack_library,
+                running_pack_tasks=running_pack_tasks,
+            )
+
+        if task_factory is None:
+            await query.edit_message_text("当前未启用表情包登记功能。")
+            return
 
         mode_labels = {
             "feishu": "发送到飞书",
@@ -325,60 +367,25 @@ def build_telegram_application(
         }
         mode_label = mode_labels.get(mode, mode)
 
-        await query.edit_message_text(
-            text=(
-                f"开始{mode_label}：表情包《{request.set_name}》...\n"
-                f"每批 {PACK_BATCH_SIZE} 个并发处理。\n"
-                "可随时点击下方按钮停止任务。"
+        pending_pack_requests.pop(token, None)
+        started = await _start_pack_task(
+            application=context.application,
+            running_pack_tasks=running_pack_tasks,
+            running_task=running_task,
+            announce=partial(
+                query.edit_message_text,
+                text=(
+                    f"开始{mode_label}：表情包《{request.set_name}》...\n"
+                    f"每批 {PACK_BATCH_SIZE} 个并发处理。\n"
+                    "可随时点击下方按钮停止任务。"
+                ),
+                reply_markup=_build_stop_keyboard(task_id),
             ),
-            reply_markup=_build_stop_keyboard(task_id),
+            task_factory=task_factory,
         )
-
-        effective_normalize: NormalizeHandler = on_normalize or _identity_normalize
-
-        if mode == "feishu":
-            context.application.create_task(
-                _run_sticker_pack_task(
-                    context=context,
-                    request=request,
-                    running_task=running_task,
-                    on_asset=on_asset,
-                    on_pack_batch_marker=on_pack_batch_marker,
-                    running_pack_tasks=running_pack_tasks,
-                )
-            )
-        elif mode == "zip":
-            context.application.create_task(
-                _run_sticker_pack_task_zip(
-                    context=context,
-                    request=request,
-                    running_task=running_task,
-                    on_normalize=effective_normalize,
-                    running_pack_tasks=running_pack_tasks,
-                )
-            )
-        elif mode == "photos":
-            context.application.create_task(
-                _run_sticker_pack_task_photos(
-                    context=context,
-                    request=request,
-                    running_task=running_task,
-                    on_normalize=effective_normalize,
-                    running_pack_tasks=running_pack_tasks,
-                )
-            )
-        elif mode == "collect" and pack_library is not None:
-            context.application.create_task(
-                _run_pack_collect_task(
-                    context=context,
-                    running_task=running_task,
-                    pack_library=pack_library,
-                    running_pack_tasks=running_pack_tasks,
-                )
-            )
-        else:
-            running_pack_tasks.pop(task_id, None)
-            await query.edit_message_text("当前未启用表情包登记功能。")
+        if not started:
+            # 恢复请求，允许用户直接重新点击按钮
+            pending_pack_requests[token] = request
 
     async def handle_packs(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         del context
@@ -432,21 +439,25 @@ def build_telegram_application(
             origin_chat_id=effective_chat.id,
             origin_message_id=query.message.message_id,
         )
-        running_pack_tasks[task_id] = running_task
-        await query.edit_message_text(
-            text=(
-                f"开始重新同步：表情包《{pack.title or pack.set_name}》...\n"
-                "可随时点击下方按钮停止任务。"
+        await _start_pack_task(
+            application=context.application,
+            running_pack_tasks=running_pack_tasks,
+            running_task=running_task,
+            announce=partial(
+                query.edit_message_text,
+                text=(
+                    f"开始重新同步：表情包《{pack.title or pack.set_name}》...\n"
+                    "可随时点击下方按钮停止任务。"
+                ),
+                reply_markup=_build_stop_keyboard(task_id),
             ),
-            reply_markup=_build_stop_keyboard(task_id),
-        )
-        context.application.create_task(
-            _run_pack_collect_task(
+            task_factory=partial(
+                _run_pack_collect_task,
                 context=context,
                 running_task=running_task,
                 pack_library=pack_library,
                 running_pack_tasks=running_pack_tasks,
-            )
+            ),
         )
 
     async def handle_stop_pack_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -562,6 +573,30 @@ def build_telegram_application(
     application.add_handler(MessageHandler(filters.COMMAND, handle_unknown_command))
     application.add_handler(MessageHandler(unsupported_filter, handle_unsupported_message))
     return application
+
+
+async def _start_pack_task(
+    application: Any,
+    running_pack_tasks: dict[str, RunningStickerPackTask],
+    running_task: RunningStickerPackTask,
+    announce: Callable[[], Awaitable[object]],
+    task_factory: Callable[[], Coroutine[Any, Any, None]],
+) -> bool:
+    """占用任务名额并启动后台任务；启动前任一步失败都会释放名额，避免用户被永久挡住。"""
+    running_pack_tasks[running_task.task_id] = running_task
+    try:
+        await announce()
+        application.create_task(task_factory())
+    except Exception:  # noqa: BLE001
+        running_pack_tasks.pop(running_task.task_id, None)
+        logger.exception(
+            "启动整包任务失败，已释放任务名额: task=%s user=%s set=%s",
+            running_task.task_id,
+            running_task.telegram_user_id,
+            running_task.set_name,
+        )
+        return False
+    return True
 
 
 async def _run_sticker_pack_task(

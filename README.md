@@ -126,6 +126,7 @@ docker compose -f docker-compose.local.yml logs -f stickerhub
    - Telegram 提示输入 webhook 地址
    - 输入后立即生效，后续素材通过 webhook 发送
 5. 两种绑定方式互斥，切换后仅新方式生效
+6. Telegram 账号在飞书侧生成的魔法字符串上执行 `/bind <code>`（即换绑到另一身份）时，已登记的表情包会随 Telegram 账号一起转移；若两边登记了同名表情包，绑定会被拒绝并提示冲突的包名，原绑定与两边的表情包都保持不变，魔法字符串也不会被消费
 
 > 注意：未配置 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 时，不支持飞书 webhook 绑定与飞书转发。
 

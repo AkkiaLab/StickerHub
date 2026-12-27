@@ -134,6 +134,10 @@ class PackLibraryService:
                     )
                 )
 
+        # 最后一批处理期间收到的停止请求也要生效：不判定移除，保留已处理条目
+        if not result.cancelled and should_cancel and should_cancel():
+            result.cancelled = True
+
         if not result.cancelled:
             # 只有完整遍历过来源包后才能判定哪些贴纸已从来源包移除
             result.removed = await self._store.mark_removed_except(

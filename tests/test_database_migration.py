@@ -2,6 +2,7 @@ import asyncio
 import sqlite3
 from pathlib import Path
 
+from stickerhub.core.errors import UserFacingError
 from stickerhub.services.binding import BindingService, BindingStore
 from stickerhub.services.database import SCHEMA_VERSION, initialize_database
 
@@ -172,5 +173,78 @@ def test_telegram_rebind_moves_registered_packs(tmp_path: Path) -> None:
                 "SELECT user_id FROM packs WHERE tg_set_name = 'fake_pack'"
             ).fetchone()[0]
         assert owner == new_user_id
+
+    asyncio.run(_flow())
+
+
+def _add_pack(db_path: Path, user_id: int, set_name: str) -> None:
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO packs (user_id, tg_set_name, created_at, updated_at) VALUES (?, ?, 1, 1)",
+            (user_id, set_name),
+        )
+
+
+def test_telegram_rebind_with_same_name_pack_is_rejected(tmp_path: Path) -> None:
+    db_path = tmp_path / "stickerhub.db"
+
+    async def _flow() -> None:
+        store = BindingStore(str(db_path))
+        service = BindingService(store=store)
+        await service.initialize()
+
+        old_user_id = await service.get_user_id("telegram", "tg_conflict")
+        _add_pack(db_path, old_user_id, "dup_pack")
+        _add_pack(db_path, old_user_id, "only_old")
+
+        reply = await service.handle_bind_command("feishu", "ou_target", None)
+        code = reply.split("/bind ")[1].split("\n")[0]
+        target_user_id = await service.find_user_id("feishu", "ou_target")
+        assert target_user_id is not None
+        _add_pack(db_path, target_user_id, "dup_pack")
+
+        result = await service.handle_bind_command("telegram", "tg_conflict", code)
+        assert "绑定失败" in result and "dup_pack" in result and "已保留原绑定" in result
+
+        # 原绑定与两边数据均保持不变
+        assert await service.find_user_id("telegram", "tg_conflict") == old_user_id
+        with sqlite3.connect(db_path) as conn:
+            rows = conn.execute("SELECT user_id, tg_set_name FROM packs ORDER BY id").fetchall()
+            used = conn.execute("SELECT used FROM magic_codes WHERE code = ?", (code,)).fetchone()
+        assert rows == [
+            (old_user_id, "dup_pack"),
+            (old_user_id, "only_old"),
+            (target_user_id, "dup_pack"),
+        ]
+        # 冲突时不消费魔法字符串
+        assert used[0] == 0
+
+    asyncio.run(_flow())
+
+
+def test_force_bind_conflict_rolls_back(tmp_path: Path) -> None:
+    db_path = tmp_path / "stickerhub.db"
+
+    async def _flow() -> None:
+        store = BindingStore(str(db_path))
+        service = BindingService(store=store)
+        await service.initialize()
+
+        old_user_id = await service.get_user_id("telegram", "tg_race")
+        target_user_id = await service.get_user_id("feishu", "ou_race")
+        _add_pack(db_path, old_user_id, "dup_pack")
+        _add_pack(db_path, target_user_id, "dup_pack")
+        with sqlite3.connect(db_path) as conn:
+            target_hub = conn.execute(
+                "SELECT hub_id FROM users WHERE id = ?", (target_user_id,)
+            ).fetchone()[0]
+
+        try:
+            await store.force_bind_platform("telegram", "tg_race", target_hub)
+        except UserFacingError as exc:
+            assert "dup_pack" in str(exc)
+        else:
+            raise AssertionError("预期同名包冲突时拒绝换绑")
+        assert await service.find_user_id("telegram", "tg_race") == old_user_id
 
     asyncio.run(_flow())
