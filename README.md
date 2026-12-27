@@ -63,7 +63,29 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 | `GET /api/sync/packs` | `Authorization: Bearer <Sync Token>` | 侧边栏只读同步：启用的包与可用贴纸（宽高、动/静态、`feishu_image_key`、素材 URL） |
 | `GET /api/media/{item_id}` | 签名 URL / Sync Token / 会话 | 读取素材原图；同步接口返回的 URL 自带短期签名，可直接用于 `<img>` |
 
-配置 `WEB_STATIC_DIR` 后，该目录（Web 控制台前端构建产物）会挂载在 `/` 下，与 API 同源提供服务。
+### Web 控制台（浏览器）
+
+前端源码在 `web/`（React + TypeScript + Vite），Docker 镜像构建时自动编译并挂载在 `/` 下，与 API 同源提供服务；浏览器访问 `WEB_BASE_URL` 即可使用：
+
+- **登录**：账号密码登录/登出；后端开放注册时显示注册入口
+- **Telegram 绑定**：生成绑定码并复制 `/bind <绑定码>` 命令，在机器人中发送后页面自动刷新为已绑定
+- **贴纸包**：封面、贴纸数量、动/静标识与同步状态；开关是否同步到飞书侧边栏、修改 Tab 显示名、拖拽或 ↑ ↓ 调整顺序、重新同步、删除；包详情页预览贴纸并屏蔽/恢复单张
+- **Sync Token**：查看脱敏信息，签发/轮换后明文只显示一次并可复制，吊销；复制供侧边栏注入工具使用的配置片段（服务地址取自当前访问地址）
+
+控制台使用 hash 路由（如 `/#/packs`），不依赖后端 SPA 回退；所有请求走同源会话 Cookie，写请求由浏览器携带 `Origin`，需与 `WEB_BASE_URL` 一致（请通过 `WEB_BASE_URL` 对应的地址访问控制台）。
+
+本地开发：
+
+```bash
+# 1. 启动后端（.env 中 WEB_ENABLED=true，WEB_BASE_URL=http://localhost:5173）
+uv run stickerhub
+# 2. 启动前端开发服务器，/api 转发到 http://127.0.0.1:8080（可用 STICKERHUB_API_TARGET 覆盖）
+cd web && npm ci && npm run dev
+# 检查与构建
+npm run typecheck && npm test && npm run build
+```
+
+非 Docker 部署时，`npm run build` 后将 `WEB_STATIC_DIR` 指向 `web/dist`。
 
 ## 环境要求
 
@@ -130,7 +152,7 @@ WEB_STATIC_DIR=
 - `WEB_ADMIN_USERNAME` / `WEB_ADMIN_PASSWORD`：同时配置时，启动时若该用户名不存在则创建管理员；已存在时不修改其密码
 - `WEB_CORS_ALLOWED_ORIGINS`：允许跨域调用同步与素材接口的来源（JSON 数组，如 `["https://sidebar.example.com"]`），默认不允许任何跨域来源，不支持 `*`
 - `WEB_FORWARDED_ALLOW_IPS`：信任其 `X-Forwarded-For` / `X-Forwarded-Proto` 头的反向代理 IP（逗号分隔），默认 `127.0.0.1`；用于限流识别真实客户端 IP
-- `WEB_STATIC_DIR`：Web 控制台前端构建产物目录，为空时不挂载
+- `WEB_STATIC_DIR`：Web 控制台前端构建产物目录；留空时 Docker 镜像使用内置的控制台（`/app/web`），本地 `uv run` 不挂载
 - 环境变量留空（如 `KEY=`）等同于未设置，使用默认值
 - 飞书需在应用后台开启机器人收发消息权限(im:message)以及获取与上传图片或文件资源权限(im:resource) ![lark_permission.png](docs/lark_permission.png)
 - 飞书事件添加接收消息(im.message.receive_v1)并启用长连接事件能力。 ![lark_event.png](docs/lark_event.png)
