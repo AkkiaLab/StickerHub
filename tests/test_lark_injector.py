@@ -369,3 +369,105 @@ def test_injected_block_is_valid_js_and_boots_safely(env, tmp_path: Path) -> Non
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == "ok"
+
+
+# ---- 外部改动后同版本重注，再还原：两个入口都不得删除外部改动 ----
+
+
+def _append_unknown_plugin(path: Path) -> None:
+    data = path.read_bytes()
+    js = lark.injected_js(data)
+    path.write_bytes(lark.replace_injected_js(data, js + b"\n;\nwindow.__unknown_plugin = 1;\n"))
+
+
+def _modify_other_file(path: Path) -> None:
+    header, entries, files = lark.read_asar(path.read_bytes())
+    files = dict(files)
+    files[("readme.txt",)] = b"changed by someone else"
+    path.write_bytes(lark.build_asar(header, entries, files))
+
+
+def _assert_external_changes_kept(path: Path, change: str) -> None:
+    _, _, files = lark.read_asar(path.read_bytes())
+    js = files[("lark-api-injected.js",)]
+    assert lark.MARKER_START not in js
+    if change == "plugin":
+        assert js == ORIGINAL_JS + b"\n;\nwindow.__unknown_plugin = 1;\n"
+        assert files[("readme.txt",)] == b"hello"
+    else:
+        assert js == ORIGINAL_JS
+        assert files[("readme.txt",)] == b"changed by someone else"
+    assert files[("other", "data.json")] == b'{"a": 1}'
+
+
+@pytest.mark.parametrize("change", ["plugin", "other-file"])
+def test_python_restore_after_external_change_and_reinject(env, change: str, capsys) -> None:
+    app, home = env
+    path = asar_path(app)
+    lark.cmd_install(opts(app, home))
+    (_append_unknown_plugin if change == "plugin" else _modify_other_file)(path)
+    assert lark.cmd_reinject(opts(app, home)) == "injected"
+    assert "与原版备份不一致" in capsys.readouterr().out
+    key = lark.locate(str(app)).key
+    meta = lark.Home(str(home)).backup_meta(key)
+    assert meta["installedSha256"] == "" and meta["baselineMatchesBackup"] is False
+    assert lark.cmd_status(opts(app, home))["fullRestoreAvailable"] is False
+
+    assert lark.cmd_restore(opts(app, home)) == "restored"
+    assert "只剥离侧边栏标记块" in capsys.readouterr().out
+    _assert_external_changes_kept(path, change)
+
+
+@pytest.mark.skipif(shutil.which("shasum") is None, reason="需要 shasum")
+@pytest.mark.parametrize("change", ["plugin", "other-file"])
+def test_restore_sh_after_external_change_and_reinject(env, tmp_path: Path, change: str) -> None:
+    app, home = env
+    path = asar_path(app)
+    lark.cmd_install(opts(app, home))
+    (_append_unknown_plugin if change == "plugin" else _modify_other_file)(path)
+    lark.cmd_reinject(opts(app, home))
+    reinjected = path.read_bytes()
+    script = Path(lark.Home(str(home)).backup_dir(lark.locate(str(app)).key)) / "restore.sh"
+    result = subprocess.run(
+        ["sh", str(script)],
+        capture_output=True,
+        text=True,
+        env=_restore_sh_env(tmp_path),
+        check=False,
+    )
+    assert result.returncode == 1
+    assert "不能整包覆盖" in result.stdout
+    assert path.read_bytes() == reinjected
+
+    lark.cmd_restore(opts(app, home))
+    _assert_external_changes_kept(path, change)
+
+
+def test_same_version_reinject_without_changes_keeps_full_restore(env) -> None:
+    app, home = env
+    original = asar_path(app).read_bytes()
+    lark.cmd_install(opts(app, home))
+    lark.cmd_reinject(opts(app, home, server="https://b.example.com"))
+    assert lark.cmd_status(opts(app, home))["fullRestoreAvailable"] is True
+    lark.cmd_restore(opts(app, home))
+    assert asar_path(app).read_bytes() == original
+
+
+def test_restore_falls_back_for_legacy_meta_without_baseline_flag(env) -> None:
+    app, home = env
+    lark.cmd_install(opts(app, home))
+    key = lark.locate(str(app)).key
+    meta_path = Path(lark.Home(str(home)).backup_dir(key)) / "meta.json"
+    meta = json.loads(meta_path.read_text())
+    meta.pop("baselineMatchesBackup")
+    meta_path.write_text(json.dumps(meta))
+    _append_unknown_plugin(asar_path(app))
+    lark.cmd_restore(opts(app, home))
+    _assert_external_changes_kept(asar_path(app), "plugin")
+
+
+def test_asar_fingerprint_ignores_layout_but_not_content() -> None:
+    a = make_asar({"lark-api-injected.js": b"x", "b.txt": b"1"})
+    rebuilt = lark.replace_injected_js(a, b"x")
+    assert lark.asar_fingerprint(a) == lark.asar_fingerprint(rebuilt)
+    assert lark.asar_fingerprint(a) != lark.asar_fingerprint(lark.replace_injected_js(a, b"y"))

@@ -147,6 +147,30 @@ def injected_js(asar_bytes: bytes) -> bytes | None:
     return files.get(INJECTED_PATH)
 
 
+def asar_fingerprint(asar_bytes: bytes) -> str:
+    """asar 的内容指纹：全部条目的路径、元数据（不含偏移/大小/校验块）与内容哈希。
+
+    重建 asar 时头部序列化可能与原文件不同，字节级 sha256 无法比较「内容是否一致」，故用此指纹。
+    """
+    _, entries, files = read_asar(asar_bytes)
+    items = []
+    for path, node in entries:
+        meta = {k: v for k, v in node.items() if k not in ("offset", "size", "integrity")}
+        content = files.get(path)
+        items.append([list(path), meta, sha256_bytes(content) if content is not None else None])
+    items.sort(key=lambda item: item[0])
+    raw = json.dumps(items, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def stripped_baseline(asar_bytes: bytes) -> bytes:
+    """当前 asar 去掉本工具标记块后的基线（未注入时即原字节）。"""
+    js = injected_js(asar_bytes)
+    if js is None or (MARKER_START not in js and MARKER_END not in js):
+        return asar_bytes
+    return replace_injected_js(asar_bytes, strip_own(js))
+
+
 def replace_injected_js(asar_bytes: bytes, new_js: bytes) -> bytes:
     header, entries, files = read_asar(asar_bytes)
     if INJECTED_PATH not in files:
@@ -403,6 +427,11 @@ ASAR=%(asar)s
 BAK=%(bak)s
 SHA=%(sha)s
 INSTALLED=%(installed)s
+if [ -z "$INSTALLED" ]; then
+  echo "安装侧边栏前 lark-api.asar 已与备份不同（有其他插件或改动），不能整包覆盖，已中止。"
+  echo "请改用 python3 stickerhub_lark.py restore，只移除侧边栏。"
+  exit 1
+fi
 got=$(shasum -a 256 "$BAK" | cut -d' ' -f1)
 [ "$got" = "$SHA" ] || { echo "备份校验失败（$got != $SHA），已中止"; exit 1; }
 cur=$(shasum -a 256 "$ASAR" | cut -d' ' -f1)
@@ -481,12 +510,17 @@ class Home:
         with open(os.path.join(self.backup_dir(key), "meta.json"), "w", encoding="utf-8") as f:
             json.dump(meta, f, ensure_ascii=False, indent=2)
 
-    def record_install(self, lark: LarkApp, installed: bytes) -> None:
-        """记录本工具写入后的 asar 指纹，并据此生成 restore.sh（没有备份时跳过）。"""
+    def record_install(self, lark: LarkApp, installed: bytes, baseline_matches: bool) -> None:
+        """记录本次写入后的 asar 指纹，并据此生成 restore.sh（没有备份时跳过）。
+
+        只有注入前的基线（去掉本工具标记块后）与备份内容一致时才记录 installedSha256；
+        否则清空该字段，restore 与 restore.sh 都不会整包覆盖，避免删掉安装后的外部改动。
+        """
         meta = self.backup_meta(lark.key)
         if not meta.get("sha256") or not os.path.isfile(self.backup_file(lark.key)):
             return
-        meta["installedSha256"] = sha256_bytes(installed)
+        meta["installedSha256"] = sha256_bytes(installed) if baseline_matches else ""
+        meta["baselineMatchesBackup"] = baseline_matches
         self._write_meta(lark.key, meta)
         script = os.path.join(self.backup_dir(lark.key), "restore.sh")
         with open(script, "w", encoding="utf-8") as f:
@@ -550,6 +584,8 @@ def cmd_status(opts: Options) -> dict:
             home.backup_file(lark.key) if os.path.isfile(home.backup_file(lark.key)) else None
         ),
         "needsReinject": bool(state.get("installed")) and not patched,
+        "fullRestoreAvailable": bool(home.backup_meta(lark.key).get("installedSha256"))
+        and sha256_bytes(data) == home.backup_meta(lark.key).get("installedSha256"),
         "codesignValid": codesign_ok(lark.app),
         "quarantine": [p for p in gatekeeper_paths(lark) if has_quarantine(p)],
     }
@@ -582,6 +618,7 @@ def _do_inject(opts: Options, server: str) -> str:
         print(f"dry-run：将写入 {lark.asar}（注入脚本 {len(combined)} 字节），未改动任何文件")
         return "dry-run"
 
+    baseline_fp = asar_fingerprint(stripped_baseline(data))
     has_backup = os.path.isfile(home.backup_file(lark.key))
     if MARKER_START in current:
         print("检测到已注入的侧边栏，更新为当前版本脚本（保留原有备份）。")
@@ -594,8 +631,16 @@ def _do_inject(opts: Options, server: str) -> str:
     ensure_unquarantined(lark)
     if not opts.no_restart:
         quit_lark()
+    baseline_matches = False
+    if os.path.isfile(home.backup_file(lark.key)):
+        baseline_matches = asar_fingerprint(_read(home.backup_file(lark.key))) == baseline_fp
+        if not baseline_matches:
+            print(
+                "注意：注入前的 lark-api.asar 与原版备份不一致（安装后有其他插件或改动），"
+                "之后 restore 只会剥离侧边栏标记块，不会整包覆盖。"
+            )
     atomic_write(lark.asar, out)
-    home.record_install(lark, out)
+    home.record_install(lark, out, baseline_matches)
     state = home.load_state()
     state.update(
         {
@@ -656,10 +701,14 @@ def cmd_restore(opts: Options) -> str:
         meta = home.backup_meta(lark.key)
         if meta.get("sha256") != sha256_bytes(backup):
             print("备份 sha256 与记录不一致，改用剥离标记方式。")
-        elif meta.get("installedSha256") != sha256_bytes(data):
+        elif not meta.get("installedSha256") or meta.get("baselineMatchesBackup") is not True:
+            print("无法确认安装前的基线与备份一致，为避免删除其他改动，只剥离侧边栏标记块。")
+        elif meta["installedSha256"] != sha256_bytes(data):
             print(
                 "当前 lark-api.asar 在安装侧边栏后又被改动，为避免覆盖这些改动，只剥离侧边栏标记块。"
             )
+        elif asar_fingerprint(stripped_baseline(data)) != asar_fingerprint(backup):
+            print("当前包去掉侧边栏后与备份内容不一致，只剥离侧边栏标记块。")
         else:
             out = backup
             how = f"按字节还原备份 {bak}"

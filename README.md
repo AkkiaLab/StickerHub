@@ -113,7 +113,7 @@ python3 stickerhub_lark.py restore
 sh ~/.stickerhub-lark/backup/<飞书版本目录>/restore.sh
 ```
 
-`restore` 只在当前 `lark-api.asar` 与本工具上次写入的结果完全一致时才按字节恢复备份；如果安装后又有其他插件或改动写入了该文件，或找不到对应版本的备份，则只剥离本侧边栏的标记块，其他内容保持不变；标记块不完整时直接中止，不做任何修改。`restore.sh` 同样只在文件未被改动时回滚，否则提示改用 `python3 stickerhub_lark.py restore`。所有命令都支持 `--app <飞书 App 路径>`、`--no-restart`（不自动退出/重启飞书）与 `--dry-run`（只检查不写入）。
+`restore` 只有同时满足两个条件时才按字节恢复备份：① 最近一次 `install` / `reinject` 注入前的 `lark-api.asar`（去掉本侧边栏后）与备份内容一致；② 当前 `lark-api.asar` 与那次注入写入的结果完全一致。只要安装后有其他插件或改动写入过该文件（包括改动后又执行过 `reinject`），或找不到对应版本的备份，就只剥离本侧边栏的标记块，其他插件与 asar 内其他文件保持不变；标记块不完整时直接中止，不做任何修改。`restore.sh` 按同样条件校验，不满足时拒绝覆盖并提示改用 `python3 stickerhub_lark.py restore`。`status` 中的 `fullRestoreAvailable` 表示当前能否整包还原。所有命令都支持 `--app <飞书 App 路径>`、`--no-restart`（不自动退出/重启飞书）与 `--dry-run`（只检查不写入）。
 
 **说明与限制**
 
