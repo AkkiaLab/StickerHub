@@ -269,3 +269,94 @@ describe("Telegram 绑定", () => {
     expect(await screen.findByText("/bind FAKE1234")).toBeInTheDocument();
   });
 });
+
+describe("登出", () => {
+  it("请求失败时留在控制台并提示未登出，重试成功后回到登录页", async () => {
+    let online = false;
+    const { calls } = fakeServer({
+      ...loggedIn,
+      "GET /api/packs": () => ({ json: { packs: [] } }),
+      "POST /api/auth/logout": () => {
+        if (!online) throw new TypeError("Failed to fetch");
+        return undefined;
+      },
+    });
+    render(<App />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: "登出" }));
+    expect(await screen.findByText(/登出失败，当前仍处于登录状态/)).toBeInTheDocument();
+    expect(screen.queryByRole("form", { name: "登录" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "登出" })).toBeEnabled();
+
+    online = true;
+    await user.click(screen.getByRole("button", { name: "登出" }));
+    expect(await screen.findByRole("form", { name: "登录" })).toBeInTheDocument();
+    expect(calls.filter((c) => c.path === "/api/auth/logout")).toHaveLength(2);
+  });
+});
+
+describe("轮询与写入并发", () => {
+  it("排序保存期间返回的旧轮询快照不会覆盖新顺序，保存后以服务端结果为准", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      // 服务端状态：初始包 1 重同步中
+      let serverOrder = [1, 2];
+      let running = true;
+      let releasePut: () => void = () => undefined;
+      let pollsDuringPut = 0;
+      let putPending = false;
+      const snapshot = () => ({
+        json: {
+          packs: serverOrder.map((id) =>
+            pack(id, { last_sync_status: id === 1 && running ? "running" : "ok" }),
+          ),
+        },
+      });
+      const { calls } = fakeServer({
+        ...loggedIn,
+        "GET /api/packs": () => {
+          if (putPending) {
+            pollsDuringPut += 1;
+            // PUT 落库前的最后一次轮询：旧顺序且重同步已结束
+            running = false;
+          }
+          return snapshot();
+        },
+        "GET /api/packs/1": () => ({ json: detail(pack(1)) }),
+        "GET /api/packs/2": () => ({ json: detail(pack(2)) }),
+        "PUT /api/packs/order": (body) =>
+          new Promise((resolve) => {
+            putPending = true;
+            releasePut = () => {
+              serverOrder = (body as { pack_ids: number[] }).pack_ids;
+              putPending = false;
+              resolve(undefined);
+            };
+          }),
+      });
+      const order = () => screen.getAllByTestId(/^pack-/).map((el) => el.dataset.testid);
+
+      render(<App />);
+      const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+      await user.click(within(await screen.findByTestId("pack-1")).getByRole("button", { name: "下移" }));
+      expect(order()).toEqual(["pack-2", "pack-1"]);
+
+      // 让轮询在 PUT 未完成时返回旧顺序
+      await vi.advanceTimersByTimeAsync(3000);
+      await waitFor(() => expect(pollsDuringPut).toBeGreaterThan(0));
+      expect(order()).toEqual(["pack-2", "pack-1"]);
+
+      releasePut();
+      // 写入结束后重新拉取一次，拿到落库后的顺序与已结束的同步状态
+      await waitFor(() =>
+        expect(calls.filter((c) => c.path === "/api/packs").length).toBeGreaterThanOrEqual(3),
+      );
+      await waitFor(() =>
+        expect(within(screen.getByTestId("pack-1")).getByText("已同步")).toBeInTheDocument(),
+      );
+      expect(order()).toEqual(["pack-2", "pack-1"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

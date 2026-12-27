@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 
-import { api, onUnauthorized, type Meta, type TelegramBinding, type User } from "./api";
+import { ApiError, api, onUnauthorized, type Meta, type TelegramBinding, type User } from "./api";
 import { NoticeProvider, Spinner, errorMessage, useNotice } from "./components/common";
 import { LoginPage } from "./pages/Login";
 import { PackDetailPage } from "./pages/PackDetail";
@@ -32,7 +32,8 @@ function Console({
   onLogout: () => void;
 }) {
   const route = useHashRoute();
-  const { notifyError } = useNotice();
+  const { notify } = useNotice();
+  const [loggingOut, setLoggingOut] = useState(false);
 
   useEffect(() => {
     if (route === "/" || route === "/login") navigate("/packs");
@@ -78,16 +79,23 @@ function Console({
           <button
             type="button"
             className="btn"
+            disabled={loggingOut}
             onClick={async () => {
+              setLoggingOut(true);
               try {
                 await api.logout();
               } catch (err) {
-                notifyError(err);
+                // 401 说明会话本就失效，可视为已登出；其他失败时服务端会话仍有效，留在原页面
+                if (!(err instanceof ApiError && err.status === 401)) {
+                  setLoggingOut(false);
+                  notify(`登出失败，当前仍处于登录状态：${errorMessage(err)}`, "error");
+                  return;
+                }
               }
               onLogout();
             }}
           >
-            登出
+            {loggingOut ? "正在登出…" : "登出"}
           </button>
         </div>
       </header>

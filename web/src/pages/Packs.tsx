@@ -31,11 +31,37 @@ export function PacksPage({
   const [savingOrder, setSavingOrder] = useState(false);
   const previousStatus = useRef<Record<number, string | null>>({});
 
+  // 写操作计数：读列表期间若有写操作开始或仍在进行，该快照可能早于写入结果，丢弃不用，
+  // 待写操作全部结束后再重新拉取一次，避免轮询把刚保存的排序、开关等回退为旧值
+  const writeSeq = useRef(0);
+  const inflightWrites = useRef(0);
+  const discardedSnapshot = useRef(false);
+
   const load = useCallback(async () => {
+    const seq = writeSeq.current;
     const list = await api.listPacks();
+    if (inflightWrites.current > 0 || seq !== writeSeq.current) {
+      discardedSnapshot.current = true;
+      return null;
+    }
     setPacks(list);
     return list;
   }, []);
+
+  async function trackWrite<T>(action: () => Promise<T>): Promise<T> {
+    inflightWrites.current += 1;
+    writeSeq.current += 1;
+    try {
+      return await action();
+    } finally {
+      inflightWrites.current -= 1;
+      writeSeq.current += 1;
+      if (inflightWrites.current === 0 && discardedSnapshot.current) {
+        discardedSnapshot.current = false;
+        load().catch(() => undefined);
+      }
+    }
+  }
 
   useEffect(() => {
     load().catch(notifyError);
@@ -96,7 +122,7 @@ export function PacksPage({
   async function withPending(id: number, action: () => Promise<void>) {
     setPending((set) => new Set(set).add(id));
     try {
-      await action();
+      await trackWrite(action);
     } catch (err) {
       notifyError(err);
     } finally {
@@ -155,7 +181,7 @@ export function PacksPage({
     setPacks(next);
     setSavingOrder(true);
     try {
-      await api.reorderPacks(next.map((p) => p.id));
+      await trackWrite(() => api.reorderPacks(next.map((p) => p.id)));
     } catch (err) {
       setPacks(previous);
       notifyError(err);
