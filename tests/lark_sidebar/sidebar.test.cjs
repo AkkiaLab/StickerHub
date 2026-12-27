@@ -124,59 +124,129 @@ function link(parent, children) {
   return parent;
 }
 
-function fakeEl(name, descendants) {
-  return { nodeType: 1, name, contains: (o) => o === this || descendants.includes(o) };
+function host(name, descendants) {
+  return { nodeType: 1, name, contains: (o) => descendants.includes(o) };
 }
 
-test('findSendStickerMessage picks the sender closest to the active editor', () => {
+// 构造：root → app → [chatA(host 含 editorA) → toolbarA(sendA), chatB(host 含 editorB) → toolbarB(sendB)]
+function twoChats() {
   const editorA = { nodeType: 1, name: 'editorA' };
   const editorB = { nodeType: 1, name: 'editorB' };
-  const hostA = fakeEl('chatA', [editorA]);
-  const hostB = fakeEl('chatB', [editorB]);
   const sendA = () => 'A';
   const sendB = () => 'B';
-
   const root = fiber(3);
   const app = fiber(0);
-  const chatA = fiber(5, {}, hostA);
-  const toolbarA = fiber(0, { sendStickerMessage: sendA });
-  const chatB = fiber(5, {}, hostB);
-  const toolbarB = fiber(0, { sendStickerMessage: sendB });
+  const chatA = fiber(5, {}, host('chatA', [editorA]));
+  const chatB = fiber(5, {}, host('chatB', [editorB]));
   link(root, [app]);
   link(app, [chatA, chatB]);
-  link(chatA, [toolbarA]);
-  link(chatB, [toolbarB]);
+  link(chatA, [fiber(0, { sendStickerMessage: sendA })]);
+  link(chatB, [fiber(0, { sendStickerMessage: sendB })]);
+  return { root, editorA, editorB, sendA, sendB, chatB };
+}
 
-  assert.equal(SHL.findSendStickerMessage(root, editorA).fn, sendA);
-  assert.equal(SHL.findSendStickerMessage(root, editorB).fn, sendB);
-  // 找不到输入框且有多个候选时不猜，避免发错会话
-  assert.equal(SHL.findSendStickerMessage(root, { nodeType: 1 }), null);
-  assert.equal(SHL.findSendStickerMessage(null, editorA), null);
+test('findSendStickerMessage picks the sender inside the active chat', () => {
+  const t = twoChats();
+  const all = { otherEditors: [t.editorA, t.editorB] };
+  assert.deepEqual(SHL.findSendStickerMessage(t.root, t.editorA, all), { status: 'ok', fn: t.sendA });
+  assert.deepEqual(SHL.findSendStickerMessage(t.root, t.editorB, all), { status: 'ok', fn: t.sendB });
 });
 
-test('findSendStickerMessage returns the only sender when editor is unknown', () => {
+test('findSendStickerMessage refuses tied candidates', () => {
+  const editor = { nodeType: 1 };
   const root = fiber(3);
+  const parent = fiber(5, {}, host('chat', [editor]));
+  link(root, [parent]);
+  link(parent, [fiber(0, { sendStickerMessage: () => 1 }), fiber(0, { sendStickerMessage: () => 2 })]);
+  assert.equal(SHL.findSendStickerMessage(root, editor).status, 'ambiguous');
+});
+
+test('findSendStickerMessage accepts the same function passed down several components', () => {
+  const editor = { nodeType: 1 };
   const send = () => 1;
-  const a = fiber(0);
-  const b = fiber(0, { sendStickerMessage: send });
-  link(root, [a]);
-  link(a, [fiber(0), b]);
-  assert.equal(SHL.findSendStickerMessage(root, null).fn, send);
+  const root = fiber(3);
+  const parent = fiber(5, {}, host('chat', [editor]));
+  link(root, [parent]);
+  link(parent, [fiber(0, { sendStickerMessage: send }), fiber(0, { sendStickerMessage: send })]);
+  assert.deepEqual(SHL.findSendStickerMessage(root, editor), { status: 'ok', fn: send });
+});
+
+test('findSendStickerMessage refuses a sender that belongs to another editor (thread panel)', () => {
+  const t = twoChats();
+  // 主会话的入口未挂载，只剩话题侧栏（chatB）的入口
+  t.root.child.child.child = null;
+  const res = SHL.findSendStickerMessage(t.root, t.editorA, { otherEditors: [t.editorA, t.editorB] });
+  assert.equal(res.status, 'ambiguous');
+  assert.equal(res.fn, null);
+});
+
+test('findSendStickerMessage reports incomplete, unlocated and none', () => {
+  const t = twoChats();
+  assert.equal(SHL.findSendStickerMessage(t.root, t.editorA, { limit: 3 }).status, 'incomplete');
+  assert.equal(SHL.findSendStickerMessage(t.root, { nodeType: 1 }).status, 'unlocated');
+  assert.equal(SHL.findSendStickerMessage(t.root, null).status, 'unlocated');
+  assert.equal(SHL.findSendStickerMessage(null, t.editorA).status, 'unlocated');
+  const editor = { nodeType: 1 };
+  const root = fiber(3);
+  link(root, [fiber(5, {}, host('chat', [editor]))]);
+  assert.equal(SHL.findSendStickerMessage(root, editor).status, 'none');
 });
 
 test('findSendStickerMessage traverses siblings without relying on return pointers', () => {
-  const root = fiber(3);
+  const editor = { nodeType: 1 };
   const send = () => 1;
-  const a = fiber(0);
-  const deep = fiber(0);
+  const root = fiber(3);
+  const chat = fiber(5, {}, host('chat', [editor]));
   const target = fiber(0, { sendStickerMessage: send });
-  link(root, [a, fiber(0), fiber(0)]);
-  link(a, [deep]);
-  link(deep, [fiber(0)]);
-  root.child.sibling.sibling.child = target; // 第三个子节点下
-  target.return = null; // 旧/缺失的 return 指针不影响遍历
-  assert.equal(SHL.findSendStickerMessage(root, null).fn, send);
-  assert.equal(SHL.findSendStickerMessage(root, null, 3), null); // 节点数上限生效
+  link(root, [chat]);
+  link(chat, [fiber(0), fiber(0), fiber(0)]);
+  link(chat.child, [fiber(0)]);
+  chat.child.sibling.sibling.child = target;
+  target.return = null;
+  assert.deepEqual(SHL.findSendStickerMessage(root, editor), { status: 'ok', fn: send });
+});
+
+test('cachedSender only reuses a cache for the same live editor instance', () => {
+  const editor = {};
+  const fn = () => 1;
+  const cache = { fn, editor, editorId: 'e1' };
+  assert.equal(SHL.cachedSender(cache, editor, 'e1', 'none', true), fn);
+  assert.equal(SHL.cachedSender(cache, editor, '', 'none', true), null); // 空 ID 不可确认
+  assert.equal(SHL.cachedSender({ fn, editor, editorId: '' }, editor, '', 'none', true), null);
+  assert.equal(SHL.cachedSender(cache, editor, 'e2', 'none', true), null);
+  assert.equal(SHL.cachedSender(cache, {}, 'e1', 'none', true), null);
+  assert.equal(SHL.cachedSender(cache, editor, 'e1', 'none', false), null);
+  assert.equal(SHL.cachedSender(cache, editor, 'e1', 'ambiguous', true), null);
+  assert.equal(SHL.cachedSender(cache, editor, 'e1', 'incomplete', true), null);
+  assert.equal(SHL.cachedSender(null, editor, 'e1', 'none', true), null);
+});
+
+test('config fingerprint isolates caches and recent lists per server and token', () => {
+  const a = SHL.configFingerprint('https://a.example.com/', ' tokenA ');
+  assert.equal(a, SHL.configFingerprint('https://a.example.com', 'tokenA'));
+  assert.notEqual(a, SHL.configFingerprint('https://a.example.com', 'tokenB'));
+  assert.notEqual(a, SHL.configFingerprint('https://b.example.com', 'tokenA'));
+  assert.equal(SHL.configFingerprint('https://a.example.com', ''), '');
+  assert.equal(SHL.configFingerprint('', 'tokenA'), '');
+  assert.ok(!a.includes('tokenA'));
+
+  const b = SHL.configFingerprint('https://a.example.com', 'tokenB');
+  const cache = { fp: a, packs: [{ id: 1, items: [] }] };
+  assert.equal(SHL.packsForConfig(cache, a).length, 1);
+  assert.deepEqual(SHL.packsForConfig(cache, b), []);
+  assert.deepEqual(SHL.packsForConfig(cache, ''), []);
+  assert.deepEqual(SHL.packsForConfig({ packs: [{}] }, a), []); // 旧版无指纹缓存不可用
+  assert.deepEqual(SHL.recentForConfig({ fp: a, list: ['1:1'] }, a), ['1:1']);
+  assert.deepEqual(SHL.recentForConfig({ fp: a, list: ['1:1'] }, b), []);
+  assert.deepEqual(SHL.recentForConfig(['1:1'], a), []);
+});
+
+test('shouldApplySync drops superseded or reconfigured responses', () => {
+  assert.equal(SHL.shouldApplySync(2, 2, 'fpA', 'fpA'), true);
+  assert.equal(SHL.shouldApplySync(1, 2, 'fpA', 'fpA'), false);
+  assert.equal(SHL.shouldApplySync(2, 2, 'fpA', 'fpB'), false);
+  assert.equal(SHL.shouldApplySync(2, 2, 'fpA', ''), false);
+  assert.equal(SHL.shouldApplySync(2, 2, '', ''), false);
 });
 
 test('currentRootOf resolves FiberRoot.current and nearestFiber walks up the DOM', () => {

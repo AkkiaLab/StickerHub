@@ -94,6 +94,33 @@ var SHL = (function () {
     return { generatedAt: toInt(json.generated_at, 0), packs: packs };
   }
 
+  // 后端地址 + Token 的指纹（FNV-1a，仅用于区分配置，不用于安全校验）；缺任一项返回空串
+  function configFingerprint(server, token) {
+    var srv = normalizeServer(server);
+    var tok = String(token == null ? '' : token).trim();
+    if (!srv || !tok) return '';
+    var h = 0x811c9dc5;
+    for (var i = 0; i < tok.length; i++) {
+      h ^= tok.charCodeAt(i);
+      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+    }
+    return srv + '|' + h.toString(16);
+  }
+
+  // 只有与当前配置指纹一致的缓存/最近记录才可使用，切换地址或 Token 后旧数据自动隔离
+  function packsForConfig(cache, fp) {
+    return fp && cache && cache.fp === fp && Array.isArray(cache.packs) ? cache.packs : [];
+  }
+
+  function recentForConfig(stored, fp) {
+    return fp && stored && stored.fp === fp && Array.isArray(stored.list) ? stored.list : [];
+  }
+
+  // 同步响应只在仍是最新一次请求、且配置未变化时写回
+  function shouldApplySync(reqSeq, latestSeq, reqFp, currentFp) {
+    return reqSeq === latestSeq && Boolean(reqFp) && reqFp === currentFp;
+  }
+
   function isCacheStale(cache, nowMs) {
     if (!cache || !cache.fetchedAt || !Array.isArray(cache.packs)) return true;
     return nowMs - cache.fetchedAt > CACHE_MAX_AGE_MS;
@@ -190,16 +217,30 @@ var SHL = (function () {
     return null;
   }
 
+  function commonPrefix(a, b) {
+    var n = 0;
+    while (n < a.length && n < b.length && a[n] === b[n]) n++;
+    return n;
+  }
+
   /*
-   * 在当前提交的 Fiber 树里找 props.sendStickerMessage。
-   * 树中可能有多个（主会话、话题侧栏等），选与当前输入框最近公共祖先最深的那个，
-   * 保证发到用户正在输入的会话。只遍历 root.current 的 child/sibling，避开旧的 alternate。
+   * 在当前提交的 Fiber 树里找 props.sendStickerMessage，返回 { status, fn }：
+   * - ok：唯一确定属于当前输入框所在会话的发送入口；
+   * - none：树中没有发送入口（例如原生表情面板未挂载）；
+   * - ambiguous：有多个同样接近的入口，或入口离其他输入框（如话题侧栏）不比离当前输入框更远；
+   * - unlocated：在树里定位不到当前输入框；
+   * - incomplete：遍历达到节点上限，结果不完整。
+   * 只有 ok 可以发送；其余情况由调用方提示用户重新聚焦，避免发到别的会话。
+   * 只遍历 FiberRoot.current 的 child/sibling，避开旧的 alternate，也不依赖 return 指针。
    */
-  function findSendStickerMessage(root, editorEl, limit) {
-    if (!root) return null;
-    var max = limit || FIBER_SCAN_LIMIT;
+  function findSendStickerMessage(root, editorEl, options) {
+    var opts = options || {};
+    if (!root || !editorEl) return { status: 'unlocated', fn: null };
+    var max = opts.limit || FIBER_SCAN_LIMIT;
+    var others = (opts.otherEditors || []).filter(function (e) { return e && e !== editorEl; });
     var path = [root]; // 根到当前节点（含）
     var editorPath = null;
+    var otherPaths = others.map(function () { return null; });
     var matches = [];
     var node = root;
     var visited = 0;
@@ -207,12 +248,16 @@ var SHL = (function () {
       visited++;
       var host = node.stateNode;
       // 输入框本身可能不是 React 管理的节点：取包含它的最深宿主节点作为定位点
-      if (editorEl && node.tag === 5 && host && host.nodeType === 1 && typeof host.contains === 'function' &&
-          host.contains(editorEl) && (!editorPath || path.length > editorPath.length)) {
-        editorPath = path.slice();
+      if (node.tag === 5 && host && host.nodeType === 1 && typeof host.contains === 'function') {
+        if (host.contains(editorEl) && (!editorPath || path.length > editorPath.length)) editorPath = path.slice();
+        for (var i = 0; i < others.length; i++) {
+          if (host.contains(others[i]) && (!otherPaths[i] || path.length > otherPaths[i].length)) {
+            otherPaths[i] = path.slice();
+          }
+        }
       }
       var fn = sendFnOf(node);
-      if (fn) matches.push({ fn: fn, fiber: node, path: path.slice() });
+      if (fn) matches.push({ fn: fn, path: path.slice() });
       if (node.child) {
         node = node.child;
         path.push(node);
@@ -229,15 +274,33 @@ var SHL = (function () {
         }
       }
     }
-    if (!matches.length) return null;
-    if (!editorPath) return matches.length === 1 ? { fn: matches[0].fn, fiber: matches[0].fiber, score: 0 } : null;
-    var best = null;
+    if (node) return { status: 'incomplete', fn: null };
+    if (!editorPath) return { status: 'unlocated', fn: null };
+    if (!matches.length) return { status: 'none', fn: null };
+    var bestScore = -1;
     matches.forEach(function (m) {
-      var depth = 0;
-      while (depth < m.path.length && depth < editorPath.length && m.path[depth] === editorPath[depth]) depth++;
-      if (!best || depth > best.score) best = { fn: m.fn, fiber: m.fiber, score: depth };
+      m.score = commonPrefix(m.path, editorPath);
+      if (m.score > bestScore) bestScore = m.score;
     });
-    return best;
+    var best = matches.filter(function (m) { return m.score === bestScore; });
+    var fns = best.map(function (m) { return m.fn; }).filter(function (f, idx, arr) { return arr.indexOf(f) === idx; });
+    if (fns.length !== 1) return { status: 'ambiguous', fn: null };
+    // 入口必须离当前输入框严格更近：与任一其他输入框的公共祖先不能同样深或更深
+    var closerToOther = otherPaths.some(function (op) {
+      return op && best.some(function (m) { return commonPrefix(m.path, op) >= bestScore; });
+    });
+    if (closerToOther) return { status: 'ambiguous', fn: null };
+    return { status: 'ok', fn: fns[0] };
+  }
+
+  /*
+   * 原生表情面板关闭后发送入口可能不在树中（status=none），此时才允许复用缓存：
+   * 必须是同一个仍在页面上的输入框，且编辑器实例 ID 非空并与缓存时一致。
+   */
+  function cachedSender(cache, editor, editorId, status, connected) {
+    if (status !== 'none' || !cache || !editorId || !connected) return null;
+    if (cache.editor !== editor || cache.editorId !== editorId) return null;
+    return cache.fn;
   }
 
   // 输入框或其最近的 React 管理祖先节点的 fiber
@@ -255,6 +318,10 @@ var SHL = (function () {
     normalizeServer: normalizeServer,
     parseSyncResponse: parseSyncResponse,
     isCacheStale: isCacheStale,
+    configFingerprint: configFingerprint,
+    packsForConfig: packsForConfig,
+    recentForConfig: recentForConfig,
+    shouldApplySync: shouldApplySync,
     searchItems: searchItems,
     pushRecent: pushRecent,
     resolveRecent: resolveRecent,
@@ -263,6 +330,7 @@ var SHL = (function () {
     nearestFiber: nearestFiber,
     currentRootOf: currentRootOf,
     findSendStickerMessage: findSendStickerMessage,
+    cachedSender: cachedSender,
   };
 })();
 
@@ -289,7 +357,9 @@ function stickerhubLarkBoot(win, doc) {
     loading: false,
     error: '',
     cache: load(LS_CACHE, null),
-    recent: load(LS_RECENT, []),
+    recentStore: load(LS_RECENT, null), // { fp, list }
+    syncSeq: 0,
+    loadingFp: '',
     settings: load(LS_SETTINGS, {}) || {},
     lastEditor: null,
     sendCache: null, // { fn, editor, editorId }
@@ -391,9 +461,16 @@ function stickerhubLarkBoot(win, doc) {
     var active = doc.activeElement && doc.activeElement.closest && doc.activeElement.closest(EDITOR_SEL);
     if (active) return active;
     if (state.lastEditor && visible(state.lastEditor)) return state.lastEditor;
+    // 没有聚焦记录时，只有页面上恰好一个可见输入框才认定为目标
+    var shown = visibleEditors();
+    return shown.length === 1 ? shown[0] : null;
+  }
+
+  function visibleEditors() {
     var all = doc.querySelectorAll(EDITOR_SEL);
-    for (var i = 0; i < all.length; i++) if (visible(all[i])) return all[i];
-    return null;
+    var out = [];
+    for (var i = 0; i < all.length; i++) if (visible(all[i])) out.push(all[i]);
+    return out;
   }
 
   // 编辑器实例上的 editorUniqueId 用于识别会话；切换会话后缓存的发送入口失效
@@ -423,33 +500,41 @@ function stickerhubLarkBoot(win, doc) {
     root.launcher.style.left = Math.max(4, r.right - 34) + 'px';
   }
 
+  // 返回 { fn, status }；fn 为空时 status 说明原因
   function resolveSender(editor) {
-    var found = SHL.findSendStickerMessage(SHL.currentRootOf(SHL.nearestFiber(editor)), editor);
+    var others = Array.prototype.slice.call(doc.querySelectorAll(EDITOR_SEL));
+    var found = SHL.findSendStickerMessage(SHL.currentRootOf(SHL.nearestFiber(editor)), editor, {
+      otherEditors: others,
+    });
     var id = editorIdentity(editor);
-    if (found) {
-      state.sendCache = { fn: found.fn, editor: editor, editorId: id };
-      return found.fn;
+    if (found.status === 'ok') {
+      state.sendCache = id ? { fn: found.fn, editor: editor, editorId: id } : null;
+      return found;
     }
-    var c = state.sendCache;
-    if (c && c.editor === editor && editor.isConnected && c.editorId === id) return c.fn;
-    return null;
+    if (found.status !== 'none') state.sendCache = null;
+    var fn = SHL.cachedSender(state.sendCache, editor, id, found.status, editor.isConnected);
+    return { fn: fn, status: fn ? 'cached' : found.status };
   }
 
   // ---------------------------------------------------------------- sync
 
-  function settingsReady() {
-    return Boolean(SHL.normalizeServer(state.settings.server) && state.settings.token);
+  function currentFp() {
+    return SHL.configFingerprint(state.settings.server, state.settings.token);
   }
 
   function syncPacks(force) {
-    if (state.loading) return Promise.resolve();
-    if (!settingsReady()) {
+    var fp = currentFp();
+    if (!fp) {
       state.error = '请先在设置中填写后端地址与 Sync Token';
       render();
       return Promise.resolve();
     }
-    if (!force && !SHL.isCacheStale(state.cache, Date.now())) return Promise.resolve();
+    if (state.loading && state.loadingFp === fp) return Promise.resolve();
+    var cacheUsable = state.cache && state.cache.fp === fp && !SHL.isCacheStale(state.cache, Date.now());
+    if (!force && cacheUsable) return Promise.resolve();
+    var seq = ++state.syncSeq;
     state.loading = true;
+    state.loadingFp = fp;
     state.error = '';
     render();
     var url = SHL.normalizeServer(state.settings.server) + '/api/sync/packs';
@@ -460,7 +545,11 @@ function stickerhubLarkBoot(win, doc) {
       cache: 'no-store',
       referrerPolicy: 'no-referrer',
     }).then(function (resp) {
-      if (resp.status === 401) throw new Error('Sync Token 无效或已吊销，请在 Web 控制台重新签发');
+      if (resp.status === 401) {
+        var err = new Error('Sync Token 无效或已吊销，请在 Web 控制台重新签发');
+        err.unauthorized = true;
+        throw err;
+      }
       if (resp.status === 429) throw new Error('同步过于频繁，请稍后再试');
       if (!resp.ok) throw new Error('同步失败（HTTP ' + resp.status + '）');
       return resp.json();
@@ -468,22 +557,34 @@ function stickerhubLarkBoot(win, doc) {
       throw new Error('网络请求失败：请检查后端地址，并确认后端 WEB_CORS_ALLOWED_ORIGINS 包含 ' + pageOrigin());
     }).then(function (json) {
       var parsed = SHL.parseSyncResponse(json);
-      state.cache = { fetchedAt: Date.now(), packs: parsed.packs };
+      if (!SHL.shouldApplySync(seq, state.syncSeq, fp, currentFp())) return;
+      state.cache = { fp: fp, fetchedAt: Date.now(), packs: parsed.packs };
       save(LS_CACHE, state.cache);
       if (state.tab !== TAB_RECENT && !findPack(state.tab)) state.tab = TAB_RECENT;
     }).catch(function (e) {
+      if (!SHL.shouldApplySync(seq, state.syncSeq, fp, currentFp())) return;
+      if (e && e.unauthorized) dropCache();
       state.error = String((e && e.message) || e);
     }).then(function () {
+      if (seq !== state.syncSeq) return;
       state.loading = false;
+      state.loadingFp = '';
       render();
     });
+  }
+
+  function dropCache() {
+    state.cache = null;
+    try { win.localStorage.removeItem(LS_CACHE); } catch (e) { /* ignore */ }
   }
 
   function pageOrigin() {
     try { return String(win.location.origin); } catch (e) { return '(unknown)'; }
   }
 
-  function packs() { return (state.cache && state.cache.packs) || []; }
+  function packs() { return SHL.packsForConfig(state.cache, currentFp()); }
+
+  function recentList() { return SHL.recentForConfig(state.recentStore, currentFp()); }
 
   function findPack(id) {
     var list = packs();
@@ -500,9 +601,12 @@ function stickerhubLarkBoot(win, doc) {
       copyAsImage(item, !item.key);
       return;
     }
-    var fn = resolveSender(editor);
+    var resolved = resolveSender(editor);
+    var fn = resolved.fn;
     if (!fn) {
-      toast('未找到发送入口：请先点开一次飞书原生表情面板（😊），再点贴纸', 4000);
+      toast(resolved.status === 'none'
+        ? '未找到发送入口：请先在要发送的会话中点开一次飞书原生表情面板（😊），再点贴纸'
+        : '无法确认要发送到哪个会话：请先点一下目标会话的输入框，再点贴纸', 4000);
       return;
     }
     var payload;
@@ -516,8 +620,8 @@ function stickerhubLarkBoot(win, doc) {
       toast('发送失败：' + String((e && e.message) || e) + '（Shift+点击可改为复制图片）', 4000);
       return;
     }
-    state.recent = SHL.pushRecent(state.recent, pack.id, item.id);
-    save(LS_RECENT, state.recent);
+    state.recentStore = { fp: currentFp(), list: SHL.pushRecent(recentList(), pack.id, item.id) };
+    save(LS_RECENT, state.recentStore);
     if (state.settings.closeAfterSend) setOpen(false);
     else if (state.tab === TAB_RECENT) render();
   }
@@ -574,7 +678,7 @@ function stickerhubLarkBoot(win, doc) {
     var node = el('img', { alt: alt || '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });
     node.addEventListener('error', function () {
       // 签名 URL 过期时自动刷新一次
-      if (state.cache && !state.loading && Date.now() - state.cache.fetchedAt > 60 * 1000) syncPacks(true);
+      if (packs().length && !state.loading && Date.now() - state.cache.fetchedAt > 60 * 1000) syncPacks(true);
     });
     node.src = src;
     return node;
@@ -592,7 +696,7 @@ function stickerhubLarkBoot(win, doc) {
     if (state.query) {
       entries = SHL.searchItems(packs(), state.query);
     } else if (state.tab === TAB_RECENT) {
-      entries = SHL.resolveRecent(state.recent, packs());
+      entries = SHL.resolveRecent(recentList(), packs());
     } else {
       var pack = findPack(state.tab);
       entries = pack ? pack.items.map(function (it) { return { pack: pack, item: it }; }) : [];
@@ -676,8 +780,19 @@ function stickerhubLarkBoot(win, doc) {
       onclick: function () {
         var s = SHL.normalizeServer(server.value);
         if (!s) { toast('后端地址无效：只填 http(s)://主机[:端口]'); return; }
+        var prevFp = currentFp();
         state.settings = { server: s, token: String(token.value || '').trim(), closeAfterSend: close.checked };
         save(LS_SETTINGS, state.settings);
+        if (currentFp() !== prevFp) {
+          // 地址或凭据变化：丢弃旧账号的缓存、最近记录与进行中的请求结果
+          dropCache();
+          state.recentStore = null;
+          try { win.localStorage.removeItem(LS_RECENT); } catch (e) { /* ignore */ }
+          state.syncSeq++;
+          state.loading = false;
+          state.loadingFp = '';
+          state.tab = TAB_RECENT;
+        }
         state.view = 'grid';
         syncPacks(true);
       },
@@ -725,7 +840,7 @@ function stickerhubLarkBoot(win, doc) {
         var panelOpen = Boolean(doc.querySelector(NATIVE_STICKER_SEL));
         if (panelOpen && !nativePanelResolved) {
           var editor = currentEditor();
-          if (editor) nativePanelResolved = Boolean(resolveSender(editor));
+          if (editor) nativePanelResolved = Boolean(resolveSender(editor).fn);
         } else if (!panelOpen) {
           nativePanelResolved = false;
         }
