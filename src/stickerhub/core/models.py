@@ -49,6 +49,8 @@ class PackSummary:
     is_enabled: bool
     last_sync_status: str | None
     last_synced_at: int | None
+    sort_order: int = 0
+    cover_item_id: int | None = None
 
 
 @dataclass(slots=True)
@@ -81,3 +83,44 @@ class PackSyncResult:
         if self.failed or self.upload_failed:
             return "partial"
         return "ok"
+
+
+@dataclass(slots=True)
+class WebUser:
+    user_id: int
+    username: str
+    role: str
+    hub_id: str
+
+
+@dataclass(slots=True)
+class SyncTokenInfo:
+    token_hint: str
+    created_at: int
+    last_used_at: int | None
+
+
+@dataclass(slots=True)
+class PackItemView:
+    item_id: int
+    emoji: str
+    position: int
+    mime_type: str | None
+    width: int | None
+    height: int | None
+    is_animated: bool
+    feishu_image_key: str | None
+    is_disabled: bool
+    has_file: bool
+
+
+@dataclass(slots=True)
+class PackDetail:
+    summary: PackSummary
+    items: list[PackItemView]
+
+
+@dataclass(slots=True)
+class MediaFile:
+    path: str
+    mime_type: str

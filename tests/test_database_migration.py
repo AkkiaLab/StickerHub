@@ -248,3 +248,20 @@ def test_force_bind_conflict_rolls_back(tmp_path: Path) -> None:
         assert await service.find_user_id("telegram", "tg_race") == old_user_id
 
     asyncio.run(_flow())
+
+
+def test_v1_database_upgrades_to_v2(tmp_path: Path) -> None:
+    db_path = tmp_path / "stickerhub.db"
+    _create_legacy_db(db_path)
+    initialize_database(db_path)
+    with sqlite3.connect(db_path) as conn:
+        # 模拟停留在 v1 的旧库：删除 v2 表并回退版本号
+        for table in ("web_sessions", "sync_tokens", "web_bind_codes", "app_secrets"):
+            conn.execute(f"DROP TABLE {table}")
+        conn.execute("PRAGMA user_version = 1")
+
+    initialize_database(db_path)
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
+        assert {"web_sessions", "sync_tokens", "web_bind_codes", "app_secrets"} <= _tables(conn)
+        assert conn.execute("SELECT COUNT(*) FROM platform_bindings").fetchone()[0] == 3

@@ -35,7 +35,35 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 - 绑定模式二选一：切换后仅新配置生效
 - 单个贴纸自动转发到飞书
 - 整包发送时可选「📤 发送到飞书」，按每批 10 个并发发送
-- 飞书事件接收方式：**长连接（Long Connection）**，项目不对外开放 HTTP 端口
+- 飞书事件接收方式：**长连接（Long Connection）**，接收飞书事件不需要对外开放 HTTP 端口
+
+### Web 控制台 API 与飞书侧边栏同步 API（可选，默认关闭）
+
+设置 `WEB_ENABLED=true` 后，同一进程内额外启动 HTTP 服务（未启用时保持纯出站运行，不监听端口）：
+
+- **账号**：账号密码注册/登录/登出（密码使用 Argon2id 哈希，会话为 HttpOnly Cookie）；注册默认关闭，可通过 `WEB_ADMIN_USERNAME` / `WEB_ADMIN_PASSWORD` 在启动时创建初始管理员
+- **Telegram 绑定**：在 Web 端生成一次性绑定码，在 Telegram 机器人发送 `/bind <绑定码>` 完成关联；Telegram 账号原有的飞书绑定与已登记的表情包会一起并入 Web 账号
+- **贴纸包管理**：查看已登记的包与贴纸、启用/隐藏包、屏蔽/恢复单张贴纸、修改分组名、调整排序、删除包、触发重新同步
+- **Sync Token**：签发/轮换/吊销个人 Sync Token（明文只在签发时返回一次），专供飞书桌面端侧边栏只读拉取贴纸，不能访问管理接口
+- **安全基线**：所有接口按账号隔离；登录、注册、同步与素材接口带限流；写操作校验请求来源（Origin）；跨域只对同步与素材接口开放，且仅限 `WEB_CORS_ALLOWED_ORIGINS` 中列出的来源
+
+主要接口（JSON）：
+
+| 接口 | 鉴权 | 说明 |
+|---|---|---|
+| `GET /api/health`、`GET /api/meta` | 无 | 健康检查；是否开放注册等前端所需信息 |
+| `POST /api/auth/register`、`/login`、`/logout` | 无 / 会话 | 注册、登录、登出 |
+| `GET /api/me` | 会话 | 当前账号与 Telegram 绑定状态 |
+| `POST /api/telegram/bind-code`、`GET`/`DELETE /api/telegram/binding` | 会话 | 生成绑定码、查看/解除 Telegram 绑定 |
+| `GET /api/packs`、`GET`/`PATCH`/`DELETE /api/packs/{id}` | 会话 | 列出、详情、启用与分组名、删除 |
+| `PUT /api/packs/order` | 会话 | 按给定顺序重排全部包（`{"pack_ids": [...]}`） |
+| `POST /api/packs/{id}/resync` | 会话 | 后台重新同步（返回 202，可轮询包的 `last_sync_status`） |
+| `PATCH /api/packs/{id}/items/{item_id}` | 会话 | 屏蔽/恢复单张贴纸（`{"is_disabled": true}`） |
+| `GET`/`POST`/`DELETE /api/sync-token` | 会话 | 查看脱敏信息、签发或轮换、吊销 Sync Token |
+| `GET /api/sync/packs` | `Authorization: Bearer <Sync Token>` | 侧边栏只读同步：启用的包与可用贴纸（宽高、动/静态、`feishu_image_key`、素材 URL） |
+| `GET /api/media/{item_id}` | 签名 URL / Sync Token / 会话 | 读取素材原图；同步接口返回的 URL 自带短期签名，可直接用于 `<img>` |
+
+配置 `WEB_STATIC_DIR` 后，该目录（Web 控制台前端构建产物）会挂载在 `/` 下，与 API 同源提供服务。
 
 ## 环境要求
 
@@ -72,6 +100,18 @@ BIND_MAGIC_TTL_SECONDS=600
 FEISHU_WEBHOOK_ALLOWED_HOSTS=
 
 LOG_LEVEL=INFO
+
+# Web 控制台 API 与飞书侧边栏同步 API（可选，默认关闭）
+WEB_ENABLED=false
+WEB_HOST=127.0.0.1
+WEB_PORT=8080
+WEB_BASE_URL=
+WEB_REGISTRATION_ENABLED=false
+WEB_ADMIN_USERNAME=
+WEB_ADMIN_PASSWORD=
+WEB_CORS_ALLOWED_ORIGINS=
+WEB_FORWARDED_ALLOW_IPS=127.0.0.1
+WEB_STATIC_DIR=
 ```
 
 说明：
@@ -83,6 +123,15 @@ LOG_LEVEL=INFO
   - 设为 `[]`：禁用白名单校验（允许任意域名，**请谨慎使用**）
   - 设为自定义列表：如 `["open.feishu.cn", "custom.domain.com"]`
 - `LOG_LEVEL`：日志级别，默认 `INFO`。`httpx` / `httpcore` 的请求日志固定为 `WARNING` 及以上（其 `INFO` 日志会输出含 Bot Token 的请求 URL），日志输出中的 Telegram Bot Token 会被统一替换为 `<telegram_bot_token>`
+- `WEB_ENABLED`：是否启动 Web 控制台 API 与侧边栏同步 API，默认 `false`
+- `WEB_HOST` / `WEB_PORT`：HTTP 监听地址与端口，默认 `127.0.0.1:8080`；在容器内运行并由反向代理或隧道转发时设为 `0.0.0.0`
+- `WEB_BASE_URL`：对外访问地址（如 `https://sticker.example.com`，不带路径），启用 Web 时必填；用于生成素材链接、校验写请求来源，`https` 时会话 Cookie 带 `Secure`
+- `WEB_REGISTRATION_ENABLED`：是否开放自助注册，默认 `false`
+- `WEB_ADMIN_USERNAME` / `WEB_ADMIN_PASSWORD`：同时配置时，启动时若该用户名不存在则创建管理员；已存在时不修改其密码
+- `WEB_CORS_ALLOWED_ORIGINS`：允许跨域调用同步与素材接口的来源（JSON 数组，如 `["https://sidebar.example.com"]`），默认不允许任何跨域来源，不支持 `*`
+- `WEB_FORWARDED_ALLOW_IPS`：信任其 `X-Forwarded-For` / `X-Forwarded-Proto` 头的反向代理 IP（逗号分隔），默认 `127.0.0.1`；用于限流识别真实客户端 IP
+- `WEB_STATIC_DIR`：Web 控制台前端构建产物目录，为空时不挂载
+- 环境变量留空（如 `KEY=`）等同于未设置，使用默认值
 - 飞书需在应用后台开启机器人收发消息权限(im:message)以及获取与上传图片或文件资源权限(im:resource) ![lark_permission.png](docs/lark_permission.png)
 - 飞书事件添加接收消息(im.message.receive_v1)并启用长连接事件能力。 ![lark_event.png](docs/lark_event.png)
 
@@ -130,14 +179,26 @@ docker compose -f docker-compose.local.yml logs -f stickerhub
 
 > 注意：未配置 `FEISHU_APP_ID` / `FEISHU_APP_SECRET` 时，不支持飞书 webhook 绑定与飞书转发。
 
+### 关联 Web 账号（需启用 `WEB_ENABLED`）
+
+1. 登录 Web 控制台后生成绑定码（`POST /api/telegram/bind-code`），有效期与 `BIND_MAGIC_TTL_SECONDS` 相同
+2. 在 Telegram 机器人发送 `/bind <绑定码>`
+3. Telegram 账号原有身份下的飞书绑定（机器人或 Webhook）与已登记的表情包会并入 Web 账号；Web 账号已有飞书绑定时以 Web 账号的为准
+4. 以下情况绑定会被拒绝且不做任何改动、不消费绑定码：Web 账号已绑定其他 Telegram 账号；该 Telegram 账号已关联其他 Web 账号；两边登记了同名表情包
+5. 已关联 Web 账号的 Telegram 账号不能再通过飞书侧生成的魔法字符串换绑；如需绑定飞书，请在 Telegram 发送 `/bind` 生成魔法字符串，再到飞书机器人执行 `/bind <code>`
+6. 在 Web 端解除 Telegram 绑定后，已登记的表情包仍归属 Web 账号
+
 ## 数据存储与升级
 
 - 绑定关系、多账号身份与已登记的表情包均保存在 `BINDING_DB_PATH` 指向的 SQLite 库中（默认 `data/stickerhub.db`），素材文件保存在同级 `stickers/` 目录。
 - 程序启动时自动升级库结构（版本记录在 SQLite `user_version`）。旧库首次升级前会在同目录生成 `stickerhub.db.bak-v0-<时间戳>` 备份，原有绑定会自动关联到新的账号记录，升级后可确认运行正常再自行删除备份。
 - 降级到旧版本前请先恢复升级前的备份；新版本程序拒绝打开高于自身支持版本的库。
 - 使用 Docker Compose 时，`./data` 已挂载到容器内 `/app/data`，库与素材都会持久化。
+- 启用 Web 后，会话、Sync Token 与绑定码在库中只保存哈希；素材签名 URL 的密钥在首次启动时随机生成并保存在库中，更换库会使已签发的素材链接失效。
 
 ## 已知限制
 
 - 个别复杂 `TGS` 贴纸可能因渲染差异转换失败。
 - 飞书侧的表情“入库”仍需用户手动执行（本阶段目标如此）。
+- 同步接口的 `thumbnail_url` 暂与原图相同，尚未单独生成缩略图。
+- 限流计数保存在进程内存中，只适用于单实例部署，重启后清零。

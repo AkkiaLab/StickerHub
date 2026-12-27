@@ -6,11 +6,14 @@ from stickerhub.adapters.feishu_longconn import FeishuLongConnectionReceiver
 from stickerhub.adapters.feishu_sender import FeishuSender
 from stickerhub.adapters.telegram_source import (
     PackBatchMarkerHandler,
+    TelegramPackSource,
     build_telegram_application,
     get_telegram_bot_commands,
 )
+from stickerhub.adapters.web_app import WebConfig, create_web_app, serve_web_app
 from stickerhub.config import Settings
 from stickerhub.core.errors import UserFacingError
+from stickerhub.services.auth import AuthService
 from stickerhub.services.binding import BindingService, BindingStore
 from stickerhub.services.media_converter import FfmpegMediaNormalizer
 from stickerhub.services.pack_library import PackLibraryService, default_sticker_storage_dir
@@ -106,9 +109,27 @@ async def async_main() -> None:
         on_normalize=normalizer.normalize,
         feishu_enabled=feishu_enabled,
         pack_library=pack_library,
+        web_bind_enabled=settings.web_enabled,
     )
 
-    tasks: list[Any] = [_run_telegram_polling(telegram_app, feishu_enabled, packs_enabled=True)]
+    tasks: list[Any] = [
+        _run_telegram_polling(
+            telegram_app,
+            feishu_enabled,
+            packs_enabled=True,
+            web_bind_enabled=settings.web_enabled,
+        )
+    ]
+
+    if settings.web_enabled:
+        tasks.append(
+            await _build_web_server(
+                settings,
+                binding_service=binding_service,
+                pack_library=pack_library,
+                pack_source=TelegramPackSource(telegram_app.bot),
+            )
+        )
 
     if feishu_enabled:
         feishu_receiver = FeishuLongConnectionReceiver(
@@ -134,14 +155,61 @@ def main() -> None:
         logging.getLogger(__name__).info("收到中断信号，StickerHub 正在退出")
 
 
+async def _build_web_server(
+    settings: Settings,
+    binding_service: BindingService,
+    pack_library: PackLibraryService,
+    pack_source: TelegramPackSource,
+) -> Any:
+    logger = logging.getLogger(__name__)
+    if not settings.web_base_url:
+        raise RuntimeError("启用 WEB_ENABLED 时必须配置 WEB_BASE_URL")
+
+    auth_service = AuthService(
+        settings.binding_db_path,
+        registration_enabled=settings.web_registration_enabled,
+        bind_code_ttl_seconds=settings.bind_magic_ttl_seconds,
+    )
+    await auth_service.initialize()
+    if settings.web_admin_username and settings.web_admin_password:
+        await auth_service.ensure_admin(settings.web_admin_username, settings.web_admin_password)
+    elif settings.web_admin_username or settings.web_admin_password:
+        logger.warning("WEB_ADMIN_USERNAME 与 WEB_ADMIN_PASSWORD 需同时配置，已跳过初始管理员创建")
+
+    app = create_web_app(
+        auth=auth_service,
+        binding=binding_service,
+        packs=pack_library,
+        media_signing_key=await auth_service.get_media_signing_key(),
+        config=WebConfig(
+            base_url=settings.web_base_url,
+            cors_allowed_origins=settings.web_cors_allowed_origins or [],
+            static_dir=settings.web_static_dir,
+        ),
+        pack_source=pack_source,
+    )
+    logger.info(
+        "Web 控制台与同步 API 已启用: registration=%s cors_origins=%s",
+        settings.web_registration_enabled,
+        len(settings.web_cors_allowed_origins or []),
+    )
+    return serve_web_app(
+        app,
+        host=settings.web_host,
+        port=settings.web_port,
+        forwarded_allow_ips=settings.web_forwarded_allow_ips,
+    )
+
+
 async def _run_telegram_polling(
     application: Any,
     feishu_enabled: bool = True,
     packs_enabled: bool = False,
+    web_bind_enabled: bool = False,
 ) -> None:
     await application.initialize()
     await application.start()
-    await _register_telegram_commands(application, feishu_enabled, packs_enabled)
+    await _register_telegram_commands(application, feishu_enabled, packs_enabled, web_bind_enabled)
     await application.updater.start_polling(drop_pending_updates=True)
 
     try:
@@ -156,10 +224,11 @@ async def _register_telegram_commands(
     application: Any,
     feishu_enabled: bool = True,
     packs_enabled: bool = False,
+    web_bind_enabled: bool = False,
 ) -> None:
     logger = logging.getLogger(__name__)
     try:
-        commands = get_telegram_bot_commands(feishu_enabled, packs_enabled)
+        commands = get_telegram_bot_commands(feishu_enabled, packs_enabled, web_bind_enabled)
         await application.bot.set_my_commands(commands)
         cmd_names = ", ".join(f"/{c.command}" for c in commands)
         logger.info("Telegram 命令已注册: %s", cmd_names)

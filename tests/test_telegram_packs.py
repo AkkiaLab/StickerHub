@@ -75,6 +75,13 @@ def test_commands_include_packs_when_enabled() -> None:
     assert "packs" not in [c.command for c in get_telegram_bot_commands(False)]
 
 
+def test_commands_include_web_bind_without_feishu() -> None:
+    names = [c.command for c in get_telegram_bot_commands(False, True, web_bind_enabled=True)]
+    assert names == ["bind", "packs", "help", "start"]
+    text = build_telegram_usage_text(False, True, web_bind_enabled=True)
+    assert "/bind <绑定码>" in text and "Web 控制台" in text
+
+
 def test_usage_text_numbering() -> None:
     text = build_telegram_usage_text(feishu_enabled=True, packs_enabled=True)
     assert "3. 发送单个贴纸后，可登记整个表情包" in text

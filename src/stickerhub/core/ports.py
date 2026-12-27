@@ -27,6 +27,11 @@ class ImageUploader(Protocol):
         """上传图片到目标平台，返回可复用的图片标识（如飞书 image_key）。"""
 
 
+class RemotePackSource(Protocol):
+    async def fetch_pack(self, set_name: str) -> RemoteStickerPack:
+        """按贴纸包名拉取来源平台的完整贴纸包快照。"""
+
+
 class PackLibrary(Protocol):
     async def sync_pack(
         self,

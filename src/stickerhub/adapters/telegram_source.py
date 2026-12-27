@@ -88,7 +88,11 @@ class PendingWebhookBindRequest:
     created_at: int
 
 
-def build_telegram_usage_text(feishu_enabled: bool = True, packs_enabled: bool = False) -> str:
+def build_telegram_usage_text(
+    feishu_enabled: bool = True,
+    packs_enabled: bool = False,
+    web_bind_enabled: bool = False,
+) -> str:
     lines = [
         "StickerHub 使用说明：",
         "1. 发送贴纸/图片/GIF/视频，机器人会回复原始图片",
@@ -98,6 +102,8 @@ def build_telegram_usage_text(feishu_enabled: bool = True, packs_enabled: bool =
         lines.append("3. 发送单个贴纸后，可登记整个表情包；用 /packs 查看与重新同步已登记的包")
     if feishu_enabled:
         lines.append(f"{len(lines)}. 配置飞书后，可使用 /bind 绑定账号，贴纸会同时转发到飞书")
+    if web_bind_enabled:
+        lines.append(f"{len(lines)}. 在 Web 控制台生成绑定码后，发送 /bind <绑定码> 关联 Web 账号")
     lines.extend(
         [
             "",
@@ -110,11 +116,15 @@ def build_telegram_usage_text(feishu_enabled: bool = True, packs_enabled: bool =
         lines.append("/packs（查看与重新同步已登记的表情包）")
     if feishu_enabled:
         lines.append("/bind（选择飞书机器人或 webhook 绑定）")
+    elif web_bind_enabled:
+        lines.append("/bind <绑定码>（关联 Web 账号）")
     return "\n".join(lines)
 
 
 def get_telegram_bot_commands(
-    feishu_enabled: bool = True, packs_enabled: bool = False
+    feishu_enabled: bool = True,
+    packs_enabled: bool = False,
+    web_bind_enabled: bool = False,
 ) -> list[BotCommand]:
     commands = [
         BotCommand("help", "查看使用说明"),
@@ -124,6 +134,8 @@ def get_telegram_bot_commands(
         commands.insert(0, BotCommand("packs", "查看与重新同步已登记的表情包"))
     if feishu_enabled:
         commands.insert(0, BotCommand("bind", "绑定飞书：/bind 或 /bind <code>"))
+    elif web_bind_enabled:
+        commands.insert(0, BotCommand("bind", "关联 Web 账号：/bind <绑定码>"))
     return commands
 
 
@@ -136,6 +148,7 @@ def build_telegram_application(
     on_normalize: NormalizeHandler | None = None,
     feishu_enabled: bool = True,
     pack_library: PackLibrary | None = None,
+    web_bind_enabled: bool = False,
 ) -> Application:
     application = Application.builder().token(token).build()
     packs_enabled = pack_library is not None
@@ -157,7 +170,13 @@ def build_telegram_application(
                 await update.message.reply_text(reply)
                 return
 
-            if not feishu_enabled or on_bind_webhook is None:
+            if not feishu_enabled:
+                await update.message.reply_text(
+                    "请先在 Web 控制台生成绑定码，然后发送 /bind <绑定码> 关联 Web 账号"
+                )
+                return
+
+            if on_bind_webhook is None:
                 reply = await on_bind(telegram_user_id, None)
                 await update.message.reply_text(reply)
                 return
@@ -216,7 +235,9 @@ def build_telegram_application(
         del context
         if not update.message:
             return
-        await update.message.reply_text(build_telegram_usage_text(feishu_enabled, packs_enabled))
+        await update.message.reply_text(
+            build_telegram_usage_text(feishu_enabled, packs_enabled, web_bind_enabled)
+        )
 
     async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if not update.message:
@@ -489,7 +510,7 @@ def build_telegram_application(
         del context
         if not update.message or not update.message.text:
             return
-        usage = build_telegram_usage_text(feishu_enabled, packs_enabled)
+        usage = build_telegram_usage_text(feishu_enabled, packs_enabled, web_bind_enabled)
         await update.message.reply_text(f"不支持的命令：{update.message.text}\n\n{usage}")
 
     async def handle_unsupported_message(
@@ -525,7 +546,8 @@ def build_telegram_application(
                 return
 
         await update.message.reply_text(
-            "暂不支持该消息类型。\n\n" + build_telegram_usage_text(feishu_enabled, packs_enabled)
+            "暂不支持该消息类型。\n\n"
+            + build_telegram_usage_text(feishu_enabled, packs_enabled, web_bind_enabled)
         )
 
     message_filter = (
@@ -539,7 +561,7 @@ def build_telegram_application(
 
     unsupported_filter = ~message_filter & ~filters.COMMAND
 
-    if feishu_enabled:
+    if feishu_enabled or web_bind_enabled:
         application.add_handler(CommandHandler("bind", handle_bind))
         application.add_handler(
             CallbackQueryHandler(
@@ -1193,6 +1215,17 @@ def _build_remote_pack(sticker_set: StickerSet, bot: Bot, source_user_id: str) -
         title=sticker_set.title or set_name,
         stickers=stickers,
     )
+
+
+class TelegramPackSource:
+    """按贴纸包名从 Telegram 拉取整包快照，供 Web 控制台触发重新同步。"""
+
+    def __init__(self, bot: Bot) -> None:
+        self._bot = bot
+
+    async def fetch_pack(self, set_name: str) -> RemoteStickerPack:
+        sticker_set = await self._bot.get_sticker_set(set_name)
+        return _build_remote_pack(sticker_set, self._bot, source_user_id="web")
 
 
 def _format_collect_result(result: PackSyncResult) -> str:

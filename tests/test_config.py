@@ -1,0 +1,63 @@
+import pytest
+from pydantic import ValidationError
+
+from stickerhub.config import Settings
+
+# 以下域名与令牌均为虚构测试数据
+
+
+def _settings(monkeypatch: pytest.MonkeyPatch, **env: str) -> Settings:
+    monkeypatch.setenv("TELEGRAM_BOT_API_TOKEN", "fake-token")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    return Settings(_env_file=None)  # type: ignore[call-arg]
+
+
+def test_web_defaults_keep_headless_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _settings(monkeypatch)
+    assert settings.web_enabled is False
+    assert settings.web_host == "127.0.0.1" and settings.web_port == 8080
+    assert settings.web_registration_enabled is False
+    assert settings.web_cors_allowed_origins == []
+
+
+def test_empty_values_fall_back_to_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _settings(
+        monkeypatch,
+        WEB_ENABLED="",
+        WEB_CORS_ALLOWED_ORIGINS="",
+        FEISHU_WEBHOOK_ALLOWED_HOSTS="",
+    )
+    assert settings.web_enabled is False
+    assert settings.web_cors_allowed_origins == []
+    assert settings.get_webhook_allowed_hosts() == ["open.feishu.cn", "open.larksuite.com"]
+
+
+def test_web_settings_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _settings(
+        monkeypatch,
+        WEB_ENABLED="true",
+        WEB_HOST="0.0.0.0",
+        WEB_PORT="9000",
+        WEB_BASE_URL="https://sticker.example.test/",
+        WEB_CORS_ALLOWED_ORIGINS='["https://sidebar.example.test/"]',
+    )
+    assert settings.web_enabled is True and settings.web_port == 9000
+    assert settings.web_base_url == "https://sticker.example.test"
+    assert settings.web_cors_allowed_origins == ["https://sidebar.example.test"]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("WEB_BASE_URL", "sticker.example.test"),
+        ("WEB_BASE_URL", "https://sticker.example.test/console"),
+        ("WEB_CORS_ALLOWED_ORIGINS", '["*"]'),
+        ("WEB_PORT", "70000"),
+    ],
+)
+def test_invalid_web_settings_rejected(
+    monkeypatch: pytest.MonkeyPatch, key: str, value: str
+) -> None:
+    with pytest.raises(ValidationError):
+        _settings(monkeypatch, **{key: value})

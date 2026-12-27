@@ -7,9 +7,12 @@ import re
 from collections.abc import Awaitable, Callable
 from math import ceil
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TypeVar
 
+from stickerhub.core.errors import PackBusyError
 from stickerhub.core.models import (
+    MediaFile,
+    PackDetail,
     PackSummary,
     PackSyncProgress,
     PackSyncResult,
@@ -17,7 +20,7 @@ from stickerhub.core.models import (
     RemoteStickerPack,
     StickerAsset,
 )
-from stickerhub.core.ports import ImageUploader, MediaNormalizer
+from stickerhub.core.ports import ImageUploader, MediaNormalizer, RemotePackSource
 from stickerhub.services.binding import BindingService
 from stickerhub.services.pack_store import PackItemRecord, PackStore
 from stickerhub.utils.image_size import detect_image_size
@@ -29,6 +32,8 @@ PACK_SYNC_BATCH_SIZE = 10
 FEISHU_IMAGE_MAX_BYTES = 10 * 1024 * 1024
 
 ItemOutcome = Literal["added", "updated", "unchanged", "failed"]
+PackKey = tuple[int, str]
+_K = TypeVar("_K")
 
 _MIME_EXTENSIONS = {
     "image/png": ".png",
@@ -61,6 +66,14 @@ class PackLibraryService:
         self._uploader = uploader
         self._batch_size = batch_size
         self._max_upload_bytes = max_upload_bytes
+        # 进程内同步/删除协调：Telegram 与 Web 两个入口共用同一个服务实例。
+        # 以逻辑键（账号 + 来源包名）而非 pack_id 互斥：删除提交后重新登记会生成新 pack_id，
+        # 但素材路径相同，必须等旧包的文件清理结束后才允许再次同步。
+        self._syncing_packs: dict[PackKey, int] = {}
+        self._deleting_packs: set[PackKey] = set()
+        # 同步途中账号合并会把包转给另一 user_id（pack_id 不变），逻辑键查不到旧任务，
+        # 因此另按稳定的 pack_id 跟踪进行中的同步；任一命中即判定为忙
+        self._syncing_pack_ids: dict[int, int] = {}
 
     async def initialize(self) -> None:
         await self._store.ensure_initialized()
@@ -75,7 +88,61 @@ class PackLibraryService:
         should_cancel: Callable[[], bool] | None = None,
     ) -> PackSyncResult:
         user_id = await self._binding_service.get_user_id(source_platform, source_user_id)
-        pack_id, created = await self._store.upsert_pack(user_id, remote.set_name, remote.title)
+        logger.info(
+            "开始同步贴纸包: platform=%s user=%s set=%s",
+            source_platform,
+            source_user_id,
+            remote.set_name,
+        )
+        return await self.sync_pack_for_user(user_id, remote, on_progress, should_cancel)
+
+    async def sync_pack_for_user(
+        self,
+        user_id: int,
+        remote: RemoteStickerPack,
+        on_progress: Callable[[PackSyncProgress], Awaitable[None]] | None = None,
+        should_cancel: Callable[[], bool] | None = None,
+    ) -> PackSyncResult:
+        key = _pack_key(user_id, remote.set_name)
+        # 在 upsert_pack 之前完成检查与登记；两者之间没有 await，与 delete_pack 在事件循环内互斥
+        if key in self._deleting_packs:
+            raise PackBusyError("该表情包正在删除，请稍后再试")
+        _acquire(self._syncing_packs, key)
+        pack_id: int | None = None
+        try:
+            pack_id, created = await self._store.upsert_pack(user_id, remote.set_name, remote.title)
+            # 拿到 pack_id 后立即登记（其间无 await）
+            _acquire(self._syncing_pack_ids, pack_id)
+            return await self._sync_pack_items(
+                user_id, pack_id, created, remote, on_progress, should_cancel
+            )
+        finally:
+            _release(self._syncing_packs, key)
+            if pack_id is not None:
+                _release(self._syncing_pack_ids, pack_id)
+
+    def is_pack_busy(self, user_id: int, set_name: str, pack_id: int | None = None) -> bool:
+        """是否有任一入口（Telegram 或 Web）正在同步或删除该包。
+
+        账号 + 包名或 pack_id 任一命中即为忙：前者覆盖删除清理期间重新登记（pack_id 会变），
+        后者覆盖同步途中账号合并（user_id 会变）。
+        """
+        key = _pack_key(user_id, set_name)
+        return (
+            key in self._syncing_packs
+            or key in self._deleting_packs
+            or (pack_id is not None and pack_id in self._syncing_pack_ids)
+        )
+
+    async def _sync_pack_items(
+        self,
+        user_id: int,
+        pack_id: int,
+        created: bool,
+        remote: RemoteStickerPack,
+        on_progress: Callable[[PackSyncProgress], Awaitable[None]] | None,
+        should_cancel: Callable[[], bool] | None,
+    ) -> PackSyncResult:
         existing = await self._store.get_items(pack_id)
 
         total = len(remote.stickers)
@@ -88,9 +155,8 @@ class PackLibraryService:
         )
         total_batches = ceil(total / self._batch_size) if total else 0
         logger.info(
-            "开始同步贴纸包: platform=%s user=%s set=%s pack_id=%s created=%s total=%s",
-            source_platform,
-            source_user_id,
+            "贴纸包同步任务: user_id=%s set=%s pack_id=%s created=%s total=%s",
+            user_id,
             remote.set_name,
             pack_id,
             created,
@@ -183,6 +249,91 @@ class PackLibraryService:
         if user_id is None:
             return None
         return await self._store.find_pack_by_set_name(user_id, set_name)
+
+    # ---- Web 控制台管理（按 users.id 隔离） ----
+
+    async def list_user_packs(self, user_id: int) -> list[PackSummary]:
+        return await self._store.list_packs(user_id)
+
+    async def get_user_pack_detail(self, user_id: int, pack_id: int) -> PackDetail | None:
+        return await self._store.get_pack_detail(user_id, pack_id)
+
+    async def list_sync_packs(self, user_id: int) -> list[PackDetail]:
+        return await self._store.list_enabled_pack_details(user_id)
+
+    async def update_pack(
+        self,
+        user_id: int,
+        pack_id: int,
+        is_enabled: bool | None = None,
+        display_name: str | None = None,
+        clear_display_name: bool = False,
+    ) -> bool:
+        return await self._store.update_pack(
+            user_id, pack_id, is_enabled, display_name, clear_display_name
+        )
+
+    async def reorder_packs(self, user_id: int, pack_ids: list[int]) -> bool:
+        return await self._store.reorder_packs(user_id, pack_ids)
+
+    async def set_item_disabled(
+        self, user_id: int, pack_id: int, item_id: int, is_disabled: bool
+    ) -> bool:
+        return await self._store.set_item_disabled(user_id, pack_id, item_id, is_disabled)
+
+    async def delete_pack(self, user_id: int, pack_id: int) -> bool:
+        """删除贴纸包；同步进行中（任一入口）时抛出 PackBusyError，不做任何改动。"""
+        pack = await self._store.get_pack(user_id, pack_id)
+        if pack is None:
+            return False
+        key = _pack_key(user_id, pack.set_name)
+        # 检查与登记之间没有 await；删除态保持到文件清理结束
+        if key in self._syncing_packs or pack_id in self._syncing_pack_ids:
+            raise PackBusyError("该表情包正在同步，请等待完成或停止后再删除")
+        if key in self._deleting_packs:
+            raise PackBusyError("该表情包正在删除")
+        self._deleting_packs.add(key)
+        try:
+            paths = await self._store.delete_pack(user_id, pack_id)
+            if paths is None:
+                return False
+            for relative_path in paths:
+                await asyncio.to_thread(self._remove_file, relative_path)
+        finally:
+            self._deleting_packs.discard(key)
+        logger.info("已删除贴纸包: user_id=%s pack_id=%s files=%s", user_id, pack_id, len(paths))
+        return True
+
+    async def resolve_media(self, user_id: int, item_id: int) -> tuple[Path, str] | None:
+        """返回账号名下条目的本地素材绝对路径与 MIME 类型；文件缺失或越界时返回 None。"""
+        media: MediaFile | None = await self._store.get_item_media(user_id, item_id)
+        if media is None:
+            return None
+        try:
+            path = self._resolve(media.path)
+        except ValueError:
+            logger.warning("素材路径越界，拒绝访问: item_id=%s", item_id)
+            return None
+        if not path.is_file():
+            return None
+        return path, media.mime_type
+
+    async def resync_pack_for_user(
+        self, user_id: int, pack_id: int, source: RemotePackSource
+    ) -> PackSyncResult | None:
+        """Web 控制台触发的重新同步；包不属于该账号时返回 None。"""
+        pack = await self._store.get_pack(user_id, pack_id)
+        if pack is None:
+            return None
+        try:
+            remote = await source.fetch_pack(pack.set_name)
+        except Exception:
+            await self._store.finish_sync(pack_id, "failed")
+            raise
+        return await self.sync_pack_for_user(user_id, remote)
+
+    async def mark_sync_running(self, user_id: int, pack_id: int) -> None:
+        await self._store.set_sync_status(user_id, pack_id, "running")
 
     async def _sync_item(
         self,
@@ -332,6 +483,23 @@ class PackLibraryService:
             self._resolve(relative_path).unlink(missing_ok=True)
         except (OSError, ValueError):
             logger.exception("清理旧素材失败: path=%s", relative_path)
+
+
+def _acquire(counter: dict[_K, int], key: _K) -> None:
+    counter[key] = counter.get(key, 0) + 1
+
+
+def _release(counter: dict[_K, int], key: _K) -> None:
+    remaining = counter.get(key, 1) - 1
+    if remaining > 0:
+        counter[key] = remaining
+    else:
+        counter.pop(key, None)
+
+
+def _pack_key(user_id: int, set_name: str) -> PackKey:
+    """同步/删除互斥键：账号 + 来源包名（Telegram set_name 不区分大小写）。"""
+    return user_id, set_name.casefold()
 
 
 def _safe_component(value: str) -> str:
