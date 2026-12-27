@@ -1,0 +1,590 @@
+"""Web 控制台 API 与飞书侧边栏只读同步 API（FastAPI）。
+
+鉴权分两类，互不通用：
+- Web 控制台接口：账号密码登录后的 HttpOnly 会话 Cookie；写操作额外校验 Origin。
+- 飞书侧边栏同步接口：`Authorization: Bearer <Sync Token>`，只读，不能访问管理接口。
+"""
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Annotated, Any
+from urllib.parse import urlencode, urlparse
+
+import uvicorn
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
+
+from stickerhub.core.errors import UserFacingError
+from stickerhub.core.models import PackDetail, PackItemView, PackSummary, SyncTokenInfo, WebUser
+from stickerhub.core.ports import RemotePackSource
+from stickerhub.services.auth import PASSWORD_MAX_LENGTH, AuthService
+from stickerhub.services.binding import BindingService
+from stickerhub.services.pack_library import PackLibraryService
+from stickerhub.utils.media_signing import media_expiry, sign_media, verify_media_signature
+from stickerhub.utils.rate_limit import SlidingWindowRateLimiter
+
+logger = logging.getLogger(__name__)
+
+SESSION_COOKIE = "stickerhub_session"
+MEDIA_URL_TTL_SECONDS = 3600
+MAX_BODY_BYTES = 64 * 1024
+DISPLAY_NAME_MAX_LENGTH = 64
+SYNC_API_VERSION = 1
+# 跨域只开放给侧边栏使用的只读接口
+_CORS_PATH_PREFIXES = ("/api/sync/", "/api/media/")
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+_IMAGE_MIME_TYPES = {"image/png", "image/gif", "image/webp", "image/jpeg"}
+
+
+@dataclass(slots=True)
+class WebConfig:
+    base_url: str = ""
+    cors_allowed_origins: list[str] = field(default_factory=list)
+    static_dir: str = ""
+
+
+@dataclass(slots=True)
+class RateLimits:
+    login_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(20, 60)
+    )
+    login_user: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(5, 60)
+    )
+    register_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(5, 3600)
+    )
+    sensitive_user: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(10, 600)
+    )
+    sync_token: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(30, 60)
+    )
+    sync_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(60, 60)
+    )
+    media_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(1200, 60)
+    )
+
+
+# ---- 请求/响应模型 ----
+
+
+class CredentialsIn(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=PASSWORD_MAX_LENGTH)
+
+
+class PackUpdateIn(BaseModel):
+    is_enabled: bool | None = None
+    display_name: str | None = Field(default=None, max_length=DISPLAY_NAME_MAX_LENGTH)
+
+
+class PackOrderIn(BaseModel):
+    pack_ids: list[int] = Field(max_length=1000)
+
+
+class ItemUpdateIn(BaseModel):
+    is_disabled: bool
+
+
+# ---- 应用工厂 ----
+
+
+def create_web_app(
+    auth: AuthService,
+    binding: BindingService,
+    packs: PackLibraryService,
+    media_signing_key: bytes,
+    config: WebConfig,
+    pack_source: RemotePackSource | None = None,
+    rate_limits: RateLimits | None = None,
+    clock: Callable[[], float] = time.time,
+) -> FastAPI:
+    limits = rate_limits or RateLimits()
+    secure_cookie = config.base_url.startswith("https://")
+    trusted_origin = _origin_of(config.base_url) if config.base_url else None
+    running_resyncs: set[int] = set()
+    background_tasks: set[asyncio.Task[None]] = set()
+
+    app = FastAPI(
+        title="StickerHub API",
+        docs_url=None,
+        redoc_url=None,
+        openapi_url=None,
+    )
+
+    # ---- 中间件 ----
+
+    class SecurityMiddleware(BaseHTTPMiddleware):
+        async def dispatch(self, request: Request, call_next: RequestResponseEndpoint) -> Response:
+            rejected = _reject_unsafe_request(request, trusted_origin)
+            if rejected is not None:
+                return rejected
+
+            origin = request.headers.get("origin")
+            cors_allowed = (
+                origin is not None
+                and origin in config.cors_allowed_origins
+                and request.url.path.startswith(_CORS_PATH_PREFIXES)
+            )
+            if request.method == "OPTIONS" and request.url.path.startswith(_CORS_PATH_PREFIXES):
+                response: Response = Response(status_code=204 if cors_allowed else 403)
+            else:
+                response = await call_next(request)
+
+            if cors_allowed and origin:
+                response.headers["Access-Control-Allow-Origin"] = origin
+                response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+                response.headers["Access-Control-Allow-Headers"] = "Authorization"
+                response.headers["Access-Control-Max-Age"] = "600"
+            if request.url.path.startswith(_CORS_PATH_PREFIXES):
+                response.headers["Vary"] = "Origin"
+            _apply_security_headers(request, response)
+            return response
+
+    app.add_middleware(SecurityMiddleware)
+
+    @app.exception_handler(UserFacingError)
+    async def _user_error_handler(request: Request, exc: UserFacingError) -> JSONResponse:
+        del request
+        return JSONResponse(status_code=400, content={"detail": str(exc)})
+
+    # ---- 依赖 ----
+
+    async def current_user(request: Request) -> WebUser:
+        user = await auth.get_session_user(request.cookies.get(SESSION_COOKIE, ""))
+        if user is None:
+            raise HTTPException(status_code=401, detail="未登录或会话已过期")
+        return user
+
+    async def sync_user(request: Request) -> WebUser:
+        ip = _client_ip(request)
+        _enforce(limits.sync_ip, ip)
+        token = _bearer_token(request)
+        user = await auth.get_sync_token_user(token) if token else None
+        if user is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Sync Token 无效或已吊销",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        _enforce(limits.sync_token, str(user.user_id))
+        return user
+
+    UserDep = Annotated[WebUser, Depends(current_user)]
+    SyncUserDep = Annotated[WebUser, Depends(sync_user)]
+
+    def media_url(user_id: int, item_id: int) -> str:
+        expires_at = media_expiry(int(clock()), MEDIA_URL_TTL_SECONDS)
+        signature = sign_media(media_signing_key, user_id, item_id, expires_at)
+        query = urlencode({"u": user_id, "exp": expires_at, "sig": signature})
+        return f"{config.base_url}/api/media/{item_id}?{query}"
+
+    def set_session_cookie(response: Response, token: str) -> None:
+        response.set_cookie(
+            SESSION_COOKIE,
+            token,
+            max_age=auth.session_ttl_seconds,
+            httponly=True,
+            secure=secure_cookie,
+            samesite="lax",
+            path="/",
+        )
+
+    # ---- 基础 ----
+
+    @app.get("/api/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/api/meta")
+    async def meta() -> dict[str, Any]:
+        return {
+            "registration_enabled": auth.registration_enabled,
+            "telegram_resync_available": pack_source is not None,
+        }
+
+    # ---- 认证 ----
+
+    @app.post("/api/auth/register", status_code=201)
+    async def register(body: CredentialsIn, request: Request, response: Response) -> dict[str, Any]:
+        if not auth.registration_enabled:
+            raise HTTPException(status_code=403, detail="当前未开放注册")
+        _enforce(limits.register_ip, _client_ip(request))
+        user = await auth.register(body.username, body.password)
+        set_session_cookie(response, await auth.create_session(user.user_id))
+        return {"user": _user_json(user)}
+
+    @app.post("/api/auth/login")
+    async def login(body: CredentialsIn, request: Request, response: Response) -> dict[str, Any]:
+        _enforce(limits.login_ip, _client_ip(request))
+        _enforce(limits.login_user, body.username.strip().lower())
+        user = await auth.authenticate(body.username, body.password)
+        if user is None:
+            logger.warning("Web 登录失败: ip=%s", _client_ip(request))
+            raise HTTPException(status_code=401, detail="用户名或密码错误")
+        set_session_cookie(response, await auth.create_session(user.user_id))
+        logger.info("Web 登录成功: user_id=%s", user.user_id)
+        return {"user": _user_json(user)}
+
+    @app.post("/api/auth/logout", status_code=204)
+    async def logout(request: Request) -> Response:
+        await auth.delete_session(request.cookies.get(SESSION_COOKIE, ""))
+        response = Response(status_code=204)
+        response.delete_cookie(SESSION_COOKIE, path="/", secure=secure_cookie, httponly=True)
+        return response
+
+    @app.get("/api/me")
+    async def me(user: UserDep) -> dict[str, Any]:
+        telegram_id = await binding.get_platform_user_id_for_user(user.user_id, "telegram")
+        return {
+            "user": _user_json(user),
+            "telegram": {"bound": telegram_id is not None, "user_id": telegram_id},
+        }
+
+    # ---- Telegram 绑定 ----
+
+    @app.post("/api/telegram/bind-code", status_code=201)
+    async def create_bind_code(user: UserDep) -> dict[str, Any]:
+        _enforce(limits.sensitive_user, f"bind:{user.user_id}")
+        code, expires_at = await auth.create_web_bind_code(user.user_id)
+        return {"code": code, "command": f"/bind {code}", "expires_at": expires_at}
+
+    @app.get("/api/telegram/binding")
+    async def get_telegram_binding(user: UserDep) -> dict[str, Any]:
+        telegram_id = await binding.get_platform_user_id_for_user(user.user_id, "telegram")
+        return {"bound": telegram_id is not None, "user_id": telegram_id}
+
+    @app.delete("/api/telegram/binding", status_code=204)
+    async def delete_telegram_binding(user: UserDep) -> Response:
+        if not await binding.unbind_platform_for_user(user.user_id, "telegram"):
+            raise HTTPException(status_code=404, detail="当前账号未绑定 Telegram")
+        return Response(status_code=204)
+
+    # ---- 贴纸包管理 ----
+
+    @app.get("/api/packs")
+    async def list_packs(user: UserDep) -> dict[str, Any]:
+        summaries = await packs.list_user_packs(user.user_id)
+        return {"packs": [_pack_json(s, user.user_id, media_url) for s in summaries]}
+
+    @app.put("/api/packs/order", status_code=204)
+    async def reorder_packs(body: PackOrderIn, user: UserDep) -> Response:
+        if not await packs.reorder_packs(user.user_id, body.pack_ids):
+            raise HTTPException(status_code=400, detail="排序列表必须恰好包含账号名下的全部贴纸包")
+        return Response(status_code=204)
+
+    @app.get("/api/packs/{pack_id}")
+    async def get_pack(pack_id: int, user: UserDep) -> dict[str, Any]:
+        detail = await packs.get_user_pack_detail(user.user_id, pack_id)
+        if detail is None:
+            raise _pack_not_found()
+        return {"pack": _pack_detail_json(detail, user.user_id, media_url, include_disabled=True)}
+
+    @app.patch("/api/packs/{pack_id}")
+    async def update_pack(pack_id: int, body: PackUpdateIn, user: UserDep) -> dict[str, Any]:
+        display_name: str | None = None
+        clear_display_name = False
+        if "display_name" in body.model_fields_set:
+            display_name = (body.display_name or "").strip() or None
+            clear_display_name = display_name is None
+        if not await packs.update_pack(
+            user.user_id,
+            pack_id,
+            is_enabled=body.is_enabled,
+            display_name=display_name,
+            clear_display_name=clear_display_name,
+        ):
+            raise _pack_not_found()
+        detail = await packs.get_user_pack_detail(user.user_id, pack_id)
+        if detail is None:
+            raise _pack_not_found()
+        return {"pack": _pack_json(detail.summary, user.user_id, media_url)}
+
+    @app.delete("/api/packs/{pack_id}", status_code=204)
+    async def delete_pack(pack_id: int, user: UserDep) -> Response:
+        if pack_id in running_resyncs:
+            raise HTTPException(status_code=409, detail="该贴纸包正在重新同步，请稍后再删除")
+        if not await packs.delete_pack(user.user_id, pack_id):
+            raise _pack_not_found()
+        return Response(status_code=204)
+
+    @app.post("/api/packs/{pack_id}/resync", status_code=202)
+    async def resync_pack(pack_id: int, user: UserDep) -> dict[str, Any]:
+        if pack_source is None:
+            raise HTTPException(status_code=503, detail="当前未启用 Telegram，无法重新同步")
+        if await packs.get_user_pack_detail(user.user_id, pack_id) is None:
+            raise _pack_not_found()
+        if pack_id in running_resyncs:
+            raise HTTPException(status_code=409, detail="该贴纸包正在重新同步")
+        _enforce(limits.sensitive_user, f"resync:{user.user_id}")
+
+        running_resyncs.add(pack_id)
+        await packs.mark_sync_running(user.user_id, pack_id)
+        task = asyncio.create_task(_run_resync(user.user_id, pack_id))
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+        return {"status": "running"}
+
+    async def _run_resync(user_id: int, pack_id: int) -> None:
+        assert pack_source is not None  # narrowing：调用方已校验
+        try:
+            result = await packs.resync_pack_for_user(user_id, pack_id, pack_source)
+            logger.info(
+                "Web 重新同步结束: user_id=%s pack_id=%s status=%s",
+                user_id,
+                pack_id,
+                result.status if result else "not_found",
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Web 重新同步失败: user_id=%s pack_id=%s", user_id, pack_id)
+        finally:
+            running_resyncs.discard(pack_id)
+
+    @app.patch("/api/packs/{pack_id}/items/{item_id}", status_code=204)
+    async def update_item(
+        pack_id: int, item_id: int, body: ItemUpdateIn, user: UserDep
+    ) -> Response:
+        if not await packs.set_item_disabled(user.user_id, pack_id, item_id, body.is_disabled):
+            raise HTTPException(status_code=404, detail="贴纸不存在或不属于当前账号")
+        return Response(status_code=204)
+
+    # ---- Sync Token 管理 ----
+
+    @app.get("/api/sync-token")
+    async def get_sync_token(user: UserDep) -> dict[str, Any]:
+        info = await auth.get_sync_token_info(user.user_id)
+        return {"token": _token_info_json(info) if info else None}
+
+    @app.post("/api/sync-token", status_code=201)
+    async def issue_sync_token(user: UserDep) -> dict[str, Any]:
+        _enforce(limits.sensitive_user, f"token:{user.user_id}")
+        token, info = await auth.issue_sync_token(user.user_id)
+        return {"token": _token_info_json(info), "plaintext": token}
+
+    @app.delete("/api/sync-token", status_code=204)
+    async def revoke_sync_token(user: UserDep) -> Response:
+        if not await auth.revoke_sync_token(user.user_id):
+            raise HTTPException(status_code=404, detail="当前账号没有 Sync Token")
+        return Response(status_code=204)
+
+    # ---- 飞书侧边栏只读同步 ----
+
+    @app.get("/api/sync/packs")
+    async def sync_packs(user: SyncUserDep) -> dict[str, Any]:
+        details = await packs.list_sync_packs(user.user_id)
+        return {
+            "version": SYNC_API_VERSION,
+            "generated_at": int(clock()),
+            "packs": [
+                _pack_detail_json(d, user.user_id, media_url, include_disabled=False)
+                for d in details
+            ],
+        }
+
+    @app.get("/api/media/{item_id}")
+    async def get_media(
+        item_id: int,
+        request: Request,
+        u: int | None = None,
+        exp: int | None = None,
+        sig: str | None = None,
+    ) -> Response:
+        _enforce(limits.media_ip, _client_ip(request))
+        user_id: int | None = None
+        if u is not None and exp is not None and sig:
+            if verify_media_signature(media_signing_key, u, item_id, exp, sig, int(clock())):
+                user_id = u
+        else:
+            token = _bearer_token(request)
+            if token:
+                user = await auth.get_sync_token_user(token)
+            else:
+                user = await auth.get_session_user(request.cookies.get(SESSION_COOKIE, ""))
+            user_id = user.user_id if user else None
+        if user_id is None:
+            raise HTTPException(status_code=401, detail="素材链接无效或已过期")
+
+        resolved = await packs.resolve_media(user_id, item_id)
+        if resolved is None:
+            raise HTTPException(status_code=404, detail="素材不存在")
+        path, mime_type = resolved
+        media_type = mime_type if mime_type in _IMAGE_MIME_TYPES else "application/octet-stream"
+        return FileResponse(
+            path,
+            media_type=media_type,
+            headers={"Cache-Control": f"private, max-age={MEDIA_URL_TTL_SECONDS}"},
+        )
+
+    # ---- P3 Web 控制台静态资源挂载点 ----
+
+    if config.static_dir:
+        static_path = Path(config.static_dir)
+        if static_path.is_dir():
+            app.mount("/", StaticFiles(directory=static_path, html=True), name="web-console")
+            logger.info("已挂载 Web 控制台静态资源: dir=%s", static_path)
+        else:
+            logger.warning("WEB_STATIC_DIR 不存在，跳过静态资源挂载: dir=%s", static_path)
+
+    return app
+
+
+# ---- 辅助函数 ----
+
+
+def _origin_of(url: str) -> str:
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+
+def _reject_unsafe_request(request: Request, trusted_origin: str | None) -> Response | None:
+    """写操作的 CSRF 与请求体大小防护。"""
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            too_large = int(content_length) > MAX_BODY_BYTES
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "Content-Length 不合法"})
+        if too_large:
+            return JSONResponse(status_code=413, content={"detail": "请求体过大"})
+    elif "chunked" in request.headers.get("transfer-encoding", "").lower():
+        return JSONResponse(status_code=411, content={"detail": "需要 Content-Length"})
+
+    if request.method in _SAFE_METHODS:
+        return None
+    origin = request.headers.get("origin")
+    if origin is not None:
+        expected = trusted_origin or _origin_of(f"{request.url.scheme}://{request.url.netloc}")
+        if origin.lower() != expected:
+            logger.warning("拒绝跨站写请求: path=%s origin=%s", request.url.path, origin)
+            return JSONResponse(status_code=403, content={"detail": "跨站请求被拒绝"})
+    elif request.headers.get("sec-fetch-site") == "cross-site":
+        return JSONResponse(status_code=403, content={"detail": "跨站请求被拒绝"})
+    return None
+
+
+def _apply_security_headers(request: Request, response: Response) -> None:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    if request.url.path.startswith("/api/media/"):
+        response.headers.setdefault("Content-Security-Policy", "default-src 'none'; sandbox")
+    elif request.url.path.startswith("/api/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _bearer_token(request: Request) -> str:
+    header = request.headers.get("authorization", "")
+    scheme, _, token = header.partition(" ")
+    return token.strip() if scheme.lower() == "bearer" else ""
+
+
+def _enforce(limiter: SlidingWindowRateLimiter, key: str) -> None:
+    retry_after = limiter.hit(key)
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="请求过于频繁，请稍后再试",
+            headers={"Retry-After": str(int(retry_after))},
+        )
+
+
+def _pack_not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="贴纸包不存在或不属于当前账号")
+
+
+def _user_json(user: WebUser) -> dict[str, Any]:
+    return {"id": user.user_id, "username": user.username, "role": user.role}
+
+
+def _token_info_json(info: SyncTokenInfo) -> dict[str, Any]:
+    return {
+        "hint": info.token_hint,
+        "created_at": info.created_at,
+        "last_used_at": info.last_used_at,
+    }
+
+
+MediaUrlBuilder = Callable[[int, int], str]
+
+
+def _pack_json(summary: PackSummary, user_id: int, media_url: MediaUrlBuilder) -> dict[str, Any]:
+    return {
+        "id": summary.pack_id,
+        "set_name": summary.set_name,
+        "title": summary.title,
+        "display_name": summary.display_name,
+        "name": summary.display_name or summary.title or summary.set_name,
+        "item_count": summary.item_count,
+        "is_enabled": summary.is_enabled,
+        "sort_order": summary.sort_order,
+        "last_sync_status": summary.last_sync_status,
+        "last_synced_at": summary.last_synced_at,
+        "cover_url": (
+            media_url(user_id, summary.cover_item_id) if summary.cover_item_id is not None else None
+        ),
+    }
+
+
+def _item_json(
+    item: PackItemView, user_id: int, media_url: MediaUrlBuilder, include_disabled: bool
+) -> dict[str, Any]:
+    url = media_url(user_id, item.item_id) if item.has_file else None
+    data: dict[str, Any] = {
+        "id": item.item_id,
+        "emoji": item.emoji,
+        "position": item.position,
+        "mime_type": item.mime_type,
+        "width": item.width,
+        "height": item.height,
+        "is_animated": item.is_animated,
+        "feishu_image_key": item.feishu_image_key,
+        "url": url,
+        # 暂未单独生成缩略图，与原图相同；字段保留以便后续扩展
+        "thumbnail_url": url,
+    }
+    if include_disabled:
+        data["is_disabled"] = item.is_disabled
+    return data
+
+
+def _pack_detail_json(
+    detail: PackDetail, user_id: int, media_url: MediaUrlBuilder, include_disabled: bool
+) -> dict[str, Any]:
+    data = _pack_json(detail.summary, user_id, media_url)
+    data["items"] = [
+        _item_json(item, user_id, media_url, include_disabled) for item in detail.items
+    ]
+    return data
+
+
+async def serve_web_app(app: FastAPI, host: str, port: int, forwarded_allow_ips: str) -> None:
+    """在当前事件循环内运行 HTTP 服务（与 Telegram/飞书长连接同进程）。"""
+    server = uvicorn.Server(
+        uvicorn.Config(
+            app,
+            host=host,
+            port=port,
+            proxy_headers=True,
+            forwarded_allow_ips=forwarded_allow_ips,
+            # 访问日志会记录带签名的素材 URL，关闭；应用日志沿用项目统一配置
+            access_log=False,
+            log_config=None,
+            server_header=False,
+        )
+    )
+    logger.info("Web 服务启动: host=%s port=%s", host, port)
+    await server.serve()

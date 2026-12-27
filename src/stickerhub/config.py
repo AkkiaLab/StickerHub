@@ -1,4 +1,6 @@
-from pydantic import AliasChoices, Field
+from urllib.parse import urlparse
+
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -33,12 +35,63 @@ class Settings(BaseSettings):
     )
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
+    # ---- Web 控制台与飞书侧边栏同步 API（默认关闭，保持纯出站部署） ----
+    web_enabled: bool = Field(default=False, alias="WEB_ENABLED")
+    web_host: str = Field(default="127.0.0.1", alias="WEB_HOST")
+    web_port: int = Field(default=8080, ge=1, le=65535, alias="WEB_PORT")
+    web_base_url: str = Field(
+        default="",
+        alias="WEB_BASE_URL",
+        description="对外访问的 Base URL（如 https://sticker.example.com），用于生成素材链接与来源校验",
+    )
+    web_registration_enabled: bool = Field(default=False, alias="WEB_REGISTRATION_ENABLED")
+    web_admin_username: str = Field(default="", alias="WEB_ADMIN_USERNAME")
+    web_admin_password: str = Field(default="", alias="WEB_ADMIN_PASSWORD")
+    web_cors_allowed_origins: list[str] | None = Field(
+        default=None,
+        alias="WEB_CORS_ALLOWED_ORIGINS",
+        description="允许跨域调用同步 API 的来源（JSON 数组），默认不允许任何跨域来源",
+    )
+    web_forwarded_allow_ips: str = Field(
+        default="127.0.0.1",
+        alias="WEB_FORWARDED_ALLOW_IPS",
+        description="信任其 X-Forwarded-For 头的反向代理 IP（逗号分隔），用于限流识别真实客户端",
+    )
+    web_static_dir: str = Field(
+        default="",
+        alias="WEB_STATIC_DIR",
+        description="Web 控制台前端构建产物目录；为空时不挂载静态资源",
+    )
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",
         case_sensitive=False,
+        # 空值（如 .env.example 中的 `KEY=`）按未设置处理，使用默认值
+        env_ignore_empty=True,
         extra="ignore",
     )
+
+    @field_validator("web_base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str) -> str:
+        normalized = value.strip().rstrip("/")
+        if not normalized:
+            return ""
+        parsed = urlparse(normalized)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            raise ValueError("WEB_BASE_URL 必须是 http(s)://host[:port] 形式")
+        if parsed.path or parsed.query or parsed.fragment:
+            raise ValueError("WEB_BASE_URL 只能包含协议、主机与端口，不能带路径")
+        return normalized
+
+    @field_validator("web_cors_allowed_origins")
+    @classmethod
+    def _validate_cors_origins(cls, value: list[str] | None) -> list[str]:
+        origins = [origin.strip().rstrip("/") for origin in value or [] if origin.strip()]
+        if "*" in origins:
+            raise ValueError("WEB_CORS_ALLOWED_ORIGINS 不允许使用通配符 *，请逐个列出来源")
+        return origins
 
     def get_webhook_allowed_hosts(self) -> list[str] | None:
         """

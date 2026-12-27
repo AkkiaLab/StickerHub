@@ -15,4 +15,7 @@ COPY src ./src
 RUN pip install --no-cache-dir uv \
     && uv pip install --system .
 
+# 仅在 WEB_ENABLED=true 时监听（默认端口 8080）
+EXPOSE 8080
+
 CMD ["stickerhub"]
