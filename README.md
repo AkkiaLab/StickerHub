@@ -65,6 +65,66 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 
 配置 `WEB_STATIC_DIR` 后，该目录（Web 控制台前端构建产物）会挂载在 `/` 下，与 API 同源提供服务。
 
+### 飞书 macOS 桌面端侧边栏（可选）
+
+`lark_sidebar/` 提供一个注入到飞书 macOS 桌面端的贴纸侧边栏，从上面的同步接口拉取已启用的贴纸包：
+
+- 类似 Telegram 的多包 Tab 切换、按 emoji 或包名搜索、「最近使用」列表、手动刷新同步
+- 点击贴纸直接发出飞书原生贴纸消息（静图与 GIF 动图都以贴纸气泡发送，GIF 保持动画）
+- Shift+点击（或该贴纸还没有飞书 `image_key` 时）改为把贴纸复制为 PNG 图片，按 ⌘V 粘贴发送；GIF 此时只保留首帧
+- 打开方式：聊天输入框右上角的「贴」按钮，或快捷键 `⌥⇧S`；`Esc` 关闭
+
+工具只依赖 macOS 自带的 Python 3 标准库，修改的唯一文件是飞书 App 内的 `lark-api.asar`（在其中的 `lark-api-injected.js` 末尾追加一段带标记的脚本），不修改 `Info.plist`。
+
+**前提**
+
+- 后端已启用 `WEB_ENABLED`，并在 Web 控制台签发了 Sync Token；贴纸包登记时已配置飞书应用（这样每张贴纸才有 `feishu_image_key`）
+- 后端 `WEB_CORS_ALLOWED_ORIGINS` 包含飞书聊天页的来源。来源值可在侧边栏「⚙ 设置」页底部查看，复制后加入该列表并重启后端
+- 运行命令的终端已在「系统设置 → 隐私与安全性 → App 管理」中获得授权（修改 `/Applications` 下的 App 需要此权限）；请在 Mac 本机终端执行，不要通过 SSH
+
+**安装**
+
+```bash
+git clone https://github.com/AkkiaLab/StickerHub.git && cd StickerHub/lark_sidebar
+python3 stickerhub_lark.py install --server https://sticker.example.com
+```
+
+- `--server` 只填协议和主机（可带端口），作为侧边栏的默认后端地址；也可以不填，之后在侧边栏设置页里填写
+- 首次安装会把原版 `lark-api.asar` 按字节备份到 `~/.stickerhub-lark/backup/<飞书版本>/`，同时生成不依赖 Python 的 `restore.sh`
+- 安装后飞书会自动重启。打开任一聊天，点「贴」按钮 →「⚙ 设置」，填入后端地址与 Sync Token，点「保存并同步」
+- Sync Token 只保存在本机飞书渲染层的 `localStorage` 中，不会写进 App 包或 `~/.stickerhub-lark/`
+
+**飞书更新后重注**
+
+飞书自动更新会替换 `lark-api.asar`，侧边栏随之消失。执行：
+
+```bash
+python3 stickerhub_lark.py status     # needsReinject 为 true 表示需要重注
+python3 stickerhub_lark.py reinject   # 按上次安装的 App 路径与后端地址重新注入，并为新版本单独备份
+```
+
+侧边栏设置、Token 与最近使用记录保存在飞书本地，重注后仍然保留。
+
+**还原**
+
+```bash
+python3 stickerhub_lark.py restore
+# 或不依赖 Python：
+sh ~/.stickerhub-lark/backup/<飞书版本目录>/restore.sh
+```
+
+`restore` 默认按字节恢复备份；如果侧边栏之后又注入了其他插件，或找不到对应版本的备份，则只剥离本侧边栏的标记块，其他内容保持不变。所有命令都支持 `--app <飞书 App 路径>`、`--no-restart`（不自动退出/重启飞书）与 `--dry-run`（只检查不写入）。
+
+**说明与限制**
+
+- 发送走飞书聊天输入框组件自带的贴纸发送入口，只会发到当前打开的会话。首次使用若提示「未找到发送入口」，先点开一次飞书原生表情面板（😊）再点贴纸
+- 侧边栏不修改飞书的「我的表情」收藏，也不会写入飞书的内部接口对象
+- 依赖飞书客户端的内部页面结构，飞书大版本更新后可能需要升级本工具；原生贴纸发送方式在 macOS 飞书 8.12 上验证过
+- 发送使用后端登记时经飞书开放平台上传得到的 `feishu_image_key`。如果某张贴纸点击后聊天里显示发送失败，可用 Shift+点击改为复制图片发送
+- 如果已经装过早期验证用的 PoC 注入（`STICKERHUB_POC` 标记），请先用 PoC 工具执行 `restore` 再安装
+
+注入与还原方式参考 [Juns-g/lark-inline-emoji](https://github.com/Juns-g/lark-inline-emoji)（MIT License），`stickerhub_lark.py` 中的 asar 读写与 quarantine 处理改编自该项目，感谢原作者。
+
 ## 环境要求
 
 - Python 3.13
