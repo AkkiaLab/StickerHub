@@ -1,0 +1,264 @@
+// StickerHub 飞书侧边栏纯逻辑单测（node --test），由 tests/test_lark_sidebar_js.py 调用。
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const path = require('node:path');
+
+const SHL = require(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'));
+
+test('normalizeKey trims whitespace and surrounding quotes', () => {
+  assert.equal(SHL.normalizeKey('  img_v3_abc  '), 'img_v3_abc');
+  assert.equal(SHL.normalizeKey('v3_00us_x"'), 'v3_00us_x');
+  assert.equal(SHL.normalizeKey(' "\'v3_key\'" '), 'v3_key');
+  assert.equal(SHL.normalizeKey('“v3_key”'), 'v3_key');
+  assert.equal(SHL.normalizeKey(null), '');
+  assert.equal(SHL.normalizeKey('""'), '');
+});
+
+test('normalizeServer only accepts scheme + host', () => {
+  assert.equal(SHL.normalizeServer(' https://sticker.example.com/ '), 'https://sticker.example.com');
+  assert.equal(SHL.normalizeServer('HTTP://127.0.0.1:8080'), 'http://127.0.0.1:8080');
+  assert.equal(SHL.normalizeServer('https://sticker.example.com/api'), '');
+  assert.equal(SHL.normalizeServer('https://user@sticker.example.com'), '');
+  assert.equal(SHL.normalizeServer('javascript:alert(1)'), '');
+  assert.equal(SHL.normalizeServer(''), '');
+});
+
+function sampleSync() {
+  return {
+    version: 1,
+    generated_at: 1700000000,
+    packs: [
+      {
+        id: 1,
+        name: 'Cats',
+        cover_url: 'https://sticker.example.com/api/media/10?sig=a',
+        items: [
+          {
+            id: 10, emoji: '😺', width: 512, height: 426, is_animated: true,
+            feishu_image_key: ' "img_v3_cat" ', url: 'https://sticker.example.com/api/media/10?sig=a',
+            thumbnail_url: 'https://sticker.example.com/api/media/10?sig=a',
+          },
+          { id: 11, emoji: '😿', width: 0, height: null, is_animated: false, feishu_image_key: null,
+            url: 'https://sticker.example.com/api/media/11?sig=b' },
+          { id: 12, emoji: '🙀', url: null },
+          { id: 13, emoji: 'x', url: 'javascript:alert(1)' },
+        ],
+      },
+      { id: 2, name: 'Dogs', cover_url: null, items: [
+        { id: 20, emoji: '🐶', url: 'https://sticker.example.com/api/media/20?sig=c', feishu_image_key: 'img_dog' },
+      ] },
+      null,
+    ],
+  };
+}
+
+test('parseSyncResponse maps packs and drops unusable items', () => {
+  const parsed = SHL.parseSyncResponse(sampleSync());
+  assert.equal(parsed.packs.length, 2);
+  const cats = parsed.packs[0];
+  assert.deepEqual(cats.items.map((i) => i.id), [10, 11]);
+  assert.equal(cats.items[0].key, 'img_v3_cat');
+  assert.equal(cats.items[0].isAnimated, true);
+  assert.equal(cats.items[1].key, '');
+  assert.equal(cats.items[1].width, 0);
+  assert.equal(parsed.packs[1].coverUrl, 'https://sticker.example.com/api/media/20?sig=c');
+});
+
+test('parseSyncResponse rejects invalid payloads', () => {
+  assert.throws(() => SHL.parseSyncResponse(null));
+  assert.throws(() => SHL.parseSyncResponse({ version: 2, packs: [] }), /版本/);
+});
+
+test('isCacheStale honours signed URL lifetime', () => {
+  const now = 10 * 60 * 60 * 1000;
+  assert.equal(SHL.isCacheStale(null, now), true);
+  assert.equal(SHL.isCacheStale({ fetchedAt: now - 1000, packs: [] }, now), false);
+  assert.equal(SHL.isCacheStale({ fetchedAt: now - SHL.CACHE_MAX_AGE_MS - 1, packs: [] }, now), true);
+});
+
+test('searchItems matches emoji and pack name', () => {
+  const { packs } = SHL.parseSyncResponse(sampleSync());
+  assert.deepEqual(SHL.searchItems(packs, '😺').map((e) => e.item.id), [10]);
+  assert.deepEqual(SHL.searchItems(packs, 'dog').map((e) => e.item.id), [20]);
+  assert.deepEqual(SHL.searchItems(packs, '  '), []);
+});
+
+test('recent list dedupes, caps and resolves against current packs', () => {
+  let recent = [];
+  recent = SHL.pushRecent(recent, 1, 10);
+  recent = SHL.pushRecent(recent, 2, 20);
+  recent = SHL.pushRecent(recent, 1, 10);
+  assert.deepEqual(recent, ['1:10', '2:20']);
+  assert.equal(SHL.pushRecent(['a', 'b', 'c'], 9, 9, 2).length, 2);
+  const { packs } = SHL.parseSyncResponse(sampleSync());
+  const resolved = SHL.resolveRecent(['2:20', '1:99', '1:10'], packs);
+  assert.deepEqual(resolved.map((e) => e.item.id), [20, 10]);
+});
+
+test('buildStickerPayload follows the verified P0 shape', () => {
+  const payload = SHL.buildStickerPayload({ key: ' v3_key" ', width: 512, height: 426 });
+  assert.equal(payload.image.origin.key, 'v3_key');
+  assert.equal(payload.image.key, 'v3_key');
+  assert.equal(payload.image.origin.width, 512);
+  assert.equal(payload.image.origin.height, 426);
+  assert.equal(payload.stickerId, '');
+  const fallback = SHL.buildStickerPayload({ key: 'k', width: 0 });
+  assert.equal(fallback.image.origin.width, 240);
+  assert.throws(() => SHL.buildStickerPayload({ key: '  ' }), /image_key/);
+});
+
+// ---- fiber helpers ----
+
+function fiber(tag, props, stateNode) {
+  return { tag, memoizedProps: props || {}, stateNode: stateNode || null, child: null, sibling: null, return: null };
+}
+
+function link(parent, children) {
+  parent.child = children[0] || null;
+  children.forEach((c, i) => {
+    c.return = parent;
+    c.sibling = children[i + 1] || null;
+  });
+  return parent;
+}
+
+function host(name, descendants) {
+  return { nodeType: 1, name, contains: (o) => descendants.includes(o) };
+}
+
+// 构造：root → app → [chatA(host 含 editorA) → toolbarA(sendA), chatB(host 含 editorB) → toolbarB(sendB)]
+function twoChats() {
+  const editorA = { nodeType: 1, name: 'editorA' };
+  const editorB = { nodeType: 1, name: 'editorB' };
+  const sendA = () => 'A';
+  const sendB = () => 'B';
+  const root = fiber(3);
+  const app = fiber(0);
+  const chatA = fiber(5, {}, host('chatA', [editorA]));
+  const chatB = fiber(5, {}, host('chatB', [editorB]));
+  link(root, [app]);
+  link(app, [chatA, chatB]);
+  link(chatA, [fiber(0, { sendStickerMessage: sendA })]);
+  link(chatB, [fiber(0, { sendStickerMessage: sendB })]);
+  return { root, editorA, editorB, sendA, sendB, chatB };
+}
+
+test('findSendStickerMessage picks the sender inside the active chat', () => {
+  const t = twoChats();
+  const all = { otherEditors: [t.editorA, t.editorB] };
+  assert.deepEqual(SHL.findSendStickerMessage(t.root, t.editorA, all), { status: 'ok', fn: t.sendA });
+  assert.deepEqual(SHL.findSendStickerMessage(t.root, t.editorB, all), { status: 'ok', fn: t.sendB });
+});
+
+test('findSendStickerMessage refuses tied candidates', () => {
+  const editor = { nodeType: 1 };
+  const root = fiber(3);
+  const parent = fiber(5, {}, host('chat', [editor]));
+  link(root, [parent]);
+  link(parent, [fiber(0, { sendStickerMessage: () => 1 }), fiber(0, { sendStickerMessage: () => 2 })]);
+  assert.equal(SHL.findSendStickerMessage(root, editor).status, 'ambiguous');
+});
+
+test('findSendStickerMessage accepts the same function passed down several components', () => {
+  const editor = { nodeType: 1 };
+  const send = () => 1;
+  const root = fiber(3);
+  const parent = fiber(5, {}, host('chat', [editor]));
+  link(root, [parent]);
+  link(parent, [fiber(0, { sendStickerMessage: send }), fiber(0, { sendStickerMessage: send })]);
+  assert.deepEqual(SHL.findSendStickerMessage(root, editor), { status: 'ok', fn: send });
+});
+
+test('findSendStickerMessage refuses a sender that belongs to another editor (thread panel)', () => {
+  const t = twoChats();
+  // 主会话的入口未挂载，只剩话题侧栏（chatB）的入口
+  t.root.child.child.child = null;
+  const res = SHL.findSendStickerMessage(t.root, t.editorA, { otherEditors: [t.editorA, t.editorB] });
+  assert.equal(res.status, 'ambiguous');
+  assert.equal(res.fn, null);
+});
+
+test('findSendStickerMessage reports incomplete, unlocated and none', () => {
+  const t = twoChats();
+  assert.equal(SHL.findSendStickerMessage(t.root, t.editorA, { limit: 3 }).status, 'incomplete');
+  assert.equal(SHL.findSendStickerMessage(t.root, { nodeType: 1 }).status, 'unlocated');
+  assert.equal(SHL.findSendStickerMessage(t.root, null).status, 'unlocated');
+  assert.equal(SHL.findSendStickerMessage(null, t.editorA).status, 'unlocated');
+  const editor = { nodeType: 1 };
+  const root = fiber(3);
+  link(root, [fiber(5, {}, host('chat', [editor]))]);
+  assert.equal(SHL.findSendStickerMessage(root, editor).status, 'none');
+});
+
+test('findSendStickerMessage traverses siblings without relying on return pointers', () => {
+  const editor = { nodeType: 1 };
+  const send = () => 1;
+  const root = fiber(3);
+  const chat = fiber(5, {}, host('chat', [editor]));
+  const target = fiber(0, { sendStickerMessage: send });
+  link(root, [chat]);
+  link(chat, [fiber(0), fiber(0), fiber(0)]);
+  link(chat.child, [fiber(0)]);
+  chat.child.sibling.sibling.child = target;
+  target.return = null;
+  assert.deepEqual(SHL.findSendStickerMessage(root, editor), { status: 'ok', fn: send });
+});
+
+test('cachedSender only reuses a cache for the same live editor instance', () => {
+  const editor = {};
+  const fn = () => 1;
+  const cache = { fn, editor, editorId: 'e1' };
+  assert.equal(SHL.cachedSender(cache, editor, 'e1', 'none', true), fn);
+  assert.equal(SHL.cachedSender(cache, editor, '', 'none', true), null); // 空 ID 不可确认
+  assert.equal(SHL.cachedSender({ fn, editor, editorId: '' }, editor, '', 'none', true), null);
+  assert.equal(SHL.cachedSender(cache, editor, 'e2', 'none', true), null);
+  assert.equal(SHL.cachedSender(cache, {}, 'e1', 'none', true), null);
+  assert.equal(SHL.cachedSender(cache, editor, 'e1', 'none', false), null);
+  assert.equal(SHL.cachedSender(cache, editor, 'e1', 'ambiguous', true), null);
+  assert.equal(SHL.cachedSender(cache, editor, 'e1', 'incomplete', true), null);
+  assert.equal(SHL.cachedSender(null, editor, 'e1', 'none', true), null);
+});
+
+test('config fingerprint isolates caches and recent lists per server and token', () => {
+  const a = SHL.configFingerprint('https://a.example.com/', ' tokenA ');
+  assert.equal(a, SHL.configFingerprint('https://a.example.com', 'tokenA'));
+  assert.notEqual(a, SHL.configFingerprint('https://a.example.com', 'tokenB'));
+  assert.notEqual(a, SHL.configFingerprint('https://b.example.com', 'tokenA'));
+  assert.equal(SHL.configFingerprint('https://a.example.com', ''), '');
+  assert.equal(SHL.configFingerprint('', 'tokenA'), '');
+  assert.ok(!a.includes('tokenA'));
+
+  const b = SHL.configFingerprint('https://a.example.com', 'tokenB');
+  const cache = { fp: a, packs: [{ id: 1, items: [] }] };
+  assert.equal(SHL.packsForConfig(cache, a).length, 1);
+  assert.deepEqual(SHL.packsForConfig(cache, b), []);
+  assert.deepEqual(SHL.packsForConfig(cache, ''), []);
+  assert.deepEqual(SHL.packsForConfig({ packs: [{}] }, a), []); // 旧版无指纹缓存不可用
+  assert.deepEqual(SHL.recentForConfig({ fp: a, list: ['1:1'] }, a), ['1:1']);
+  assert.deepEqual(SHL.recentForConfig({ fp: a, list: ['1:1'] }, b), []);
+  assert.deepEqual(SHL.recentForConfig(['1:1'], a), []);
+});
+
+test('shouldApplySync drops superseded or reconfigured responses', () => {
+  assert.equal(SHL.shouldApplySync(2, 2, 'fpA', 'fpA'), true);
+  assert.equal(SHL.shouldApplySync(1, 2, 'fpA', 'fpA'), false);
+  assert.equal(SHL.shouldApplySync(2, 2, 'fpA', 'fpB'), false);
+  assert.equal(SHL.shouldApplySync(2, 2, 'fpA', ''), false);
+  assert.equal(SHL.shouldApplySync(2, 2, '', ''), false);
+});
+
+test('currentRootOf resolves FiberRoot.current and nearestFiber walks up the DOM', () => {
+  const current = fiber(3);
+  const stale = fiber(3, {}, { current });
+  const leaf = fiber(5);
+  leaf.return = stale;
+  assert.equal(SHL.currentRootOf(leaf), current);
+  assert.equal(SHL.currentRootOf(null), null);
+
+  const parent = { parentNode: null, '__reactFiber$abc': leaf };
+  const child = { parentNode: parent };
+  assert.equal(SHL.nearestFiber(child), leaf);
+  assert.equal(SHL.nearestFiber({ parentNode: null }), null);
+});

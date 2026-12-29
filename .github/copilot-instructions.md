@@ -23,6 +23,7 @@
 - `src/stickerhub/services/` 仅放业务逻辑编排。
 - `src/stickerhub/adapters/` 仅放平台 SDK、HTTP、I/O 细节。
 - `src/stickerhub/main.py` 仅负责依赖装配与启动。
+- `lark_sidebar/` 是运行在用户 macOS 上的飞书侧边栏注入工具（只用 Python 标准库 + 原生 JS），不属于服务端包，不得从 `src/` 引用；它只读取飞书页面的 React Fiber，不写入 `LarkAPI`/`ShellAPI` 等只读对象，后端地址与 Sync Token 只来自用户本机配置。
 - 扩展能力优先走端口抽象，不要在适配器中堆跨平台硬编码分支。
 
 ## 不可破坏的业务行为
