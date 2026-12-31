@@ -90,8 +90,9 @@ class PackStore:
     async def upsert_item(self, pack_id: int, item: PackItemRecord) -> None:
         """写入贴纸条目；用户维护的 is_disabled 在更新时保持不变。
 
-        新值的 feishu_image_key 为空时保留已有 key：侧边栏可能在同步进行中上报了 key，
-        同步开始时读到的旧记录不能把它覆盖掉。
+        已有条目的 feishu_image_key 以数据库当前值为准，同步只能填补空缺：侧边栏可能在同步
+        进行中上报或覆盖了 key，同步开始时读到的旧值（或后台补传的结果）不能把它改回去。
+        需要覆盖 key 时走 set_item_feishu_key。
         """
         now = int(time.time())
         async with self._lock:
@@ -115,7 +116,7 @@ class PackStore:
                         height = excluded.height,
                         is_animated = excluded.is_animated,
                         feishu_image_key = COALESCE(
-                            excluded.feishu_image_key, pack_items.feishu_image_key
+                            pack_items.feishu_image_key, excluded.feishu_image_key
                         ),
                         is_removed = excluded.is_removed,
                         updated_at = excluded.updated_at

@@ -386,3 +386,72 @@ def test_resync_without_uploader_keeps_sidebar_reported_key(tmp_path: Path) -> N
     items = _items(tmp_path)
     assert items["s1"]["feishu_image_key"] == "img_v3_fake_s1"
     assert items["s2"]["feishu_image_key"] == "img_v3_fake_s2"
+
+
+def _set_key_during_sync(library: PackLibraryService, tmp_path: Path, unique_id: str, key: str):
+    """在同步把条目写回之前，模拟侧边栏并发上报（经 set_item_feishu_key）覆盖 key。"""
+
+    async def _report() -> None:
+        user_id = await library._binding_service.get_user_id(  # pylint: disable=protected-access
+            "telegram", "tg_owner"
+        )
+        assert await library.set_item_feishu_key(user_id, _items(tmp_path)[unique_id]["id"], key)
+
+    return _report
+
+
+def test_resync_metadata_refresh_keeps_concurrently_updated_key(tmp_path: Path) -> None:
+    uploader = FakeUploader()
+    library = _build(tmp_path, uploader)
+    counter = FetchCounter()
+    store = library._store  # pylint: disable=protected-access
+    original_upsert = store.upsert_item
+    report = _set_key_during_sync(library, tmp_path, "s1", "img_v3_fake_reported")
+    state = {"armed": False}
+
+    async def _upsert(pack_id, item):  # type: ignore[no-untyped-def]
+        if state["armed"] and item.tg_file_unique_id == "s1":
+            state["armed"] = False
+            await report()
+        await original_upsert(pack_id, item)
+
+    store.upsert_item = _upsert  # type: ignore[method-assign]
+
+    async def _flow() -> None:
+        await library.initialize()
+        await library.sync_pack("telegram", "tg_owner", _remote(counter, ["s1", "s2"]))
+        assert _items(tmp_path)["s1"]["feishu_image_key"] == "img_key_pack_s1"
+        state["armed"] = True
+        # 调整顺序触发元数据刷新；刷新写回前侧边栏已把 key 更新
+        result = await library.sync_pack("telegram", "tg_owner", _remote(counter, ["s2", "s1"]))
+        assert result.updated == 2
+
+    asyncio.run(_flow())
+    items = _items(tmp_path)
+    assert items["s1"]["feishu_image_key"] == "img_v3_fake_reported"
+    assert items["s1"]["position"] == 1
+
+
+def test_background_backfill_only_fills_empty_key(tmp_path: Path) -> None:
+    """开启开放平台上传时，后台补传的结果不能覆盖侧边栏在补传期间上报的 key。"""
+    uploader = FakeUploader(fail_ids={"s1"})
+    library = _build(tmp_path, uploader)
+    counter = FetchCounter()
+    report = _set_key_during_sync(library, tmp_path, "s1", "img_v3_fake_reported")
+    original_upload = uploader.upload_image
+
+    async def _flow() -> None:
+        await library.initialize()
+        await library.sync_pack("telegram", "tg_owner", _remote(counter, ["s1"]))
+        assert _items(tmp_path)["s1"]["feishu_image_key"] is None
+
+        async def _upload(asset: StickerAsset) -> str:
+            await report()  # 补传进行中，侧边栏先上报了 key
+            uploader.fail_ids.clear()
+            return await original_upload(asset)
+
+        uploader.upload_image = _upload  # type: ignore[method-assign]
+        await library.sync_pack("telegram", "tg_owner", _remote(counter, ["s1"]))
+
+    asyncio.run(_flow())
+    assert _items(tmp_path)["s1"]["feishu_image_key"] == "img_v3_fake_reported"
