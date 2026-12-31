@@ -1,14 +1,18 @@
 """飞书侧边栏补丁包：打包（build_bundle.py）、服务端加载校验与 install.sh 安装流程。"""
 
 import hashlib
+import http.server
 import importlib.util
 import io
 import json
 import os
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
+import threading
 from pathlib import Path
 
 import pytest
@@ -220,7 +224,15 @@ def test_installer_downloads_verifies_and_runs_injector(installer_env: dict) -> 
 
 
 @pytest.mark.parametrize(
-    "server", ["", "ftp://sticker.example.test", "https://a;id", "https://a$(id)", "https://a/x"]
+    "server",
+    [
+        "",
+        "ftp://sticker.example.test",
+        "https://a;id",
+        "https://a$(id)",
+        "https://a/x",
+        "https://sticker.example.test\n;id",
+    ],
 )
 def test_installer_rejects_bad_server(installer_env: dict, server: str) -> None:
     args = ["--server", server] if server else []
@@ -264,3 +276,204 @@ def test_installer_in_bundle_matches_source(tmp_path: Path) -> None:
         assert member is not None
         packed = io.BytesIO(member.read()).getvalue()
     assert packed == (ROOT / "lark_sidebar" / "install.sh").read_bytes()
+
+
+# ---- install.sh 在 macOS /bin/sh 兼容模式下的真实执行链路 ----
+
+
+def test_installer_braces_every_variable() -> None:
+    """macOS /bin/sh（bash 3.2）会把 $NAME 后紧跟的多字节字符吞进变量名，变量必须写成 ${NAME}。"""
+    offenders = []
+    for number, line in enumerate(
+        (ROOT / "lark_sidebar" / "install.sh").read_text(encoding="utf-8").splitlines(), 1
+    ):
+        if line.lstrip().startswith("#"):
+            continue
+        if re.search(r"\$[A-Za-z_]", line):
+            offenders.append(f"{number}: {line}")
+    assert offenders == []
+
+
+def test_installer_has_no_heredoc_in_command_substitution() -> None:
+    text = (ROOT / "lark_sidebar" / "install.sh").read_text(encoding="utf-8")
+    assert not re.search(r"\$\([^)]*<<", text)
+
+
+class _BundleHandler(http.server.BaseHTTPRequestHandler):
+    bundle_dir: Path
+    requests: list[str]
+
+    def do_GET(self) -> None:  # noqa: N802 - http.server 约定
+        self.requests.append(self.path)
+        manifest = json.loads((self.bundle_dir / "manifest.json").read_text())
+        files = {
+            "/api/lark-sidebar": ("manifest.json", "application/json"),
+            "/api/lark-sidebar/download": (manifest["file"], "application/gzip"),
+            "/api/lark-sidebar/install.sh": ("install.sh", "text/plain; charset=utf-8"),
+        }
+        if self.path not in files:
+            self.send_error(404)
+            return
+        name, content_type = files[self.path]
+        body = (self.bundle_dir / name).read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args: object) -> None:
+        del args
+
+
+@pytest.fixture()
+def mock_backend(tmp_path: Path):
+    bundle_dir = tmp_path / "bundle"
+    _build(bundle_dir)
+    handler = type("Handler", (_BundleHandler,), {"bundle_dir": bundle_dir, "requests": []})
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", handler
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def _fake_lark_app(base: Path) -> Path:
+    """最小的模拟飞书 App：只含注入工具定位所需的目录、Info.plist 与 asar。"""
+    spec = importlib.util.spec_from_file_location(
+        "stickerhub_lark_for_install", ROOT / "lark_sidebar" / "stickerhub_lark.py"
+    )
+    lark = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = lark
+    spec.loader.exec_module(lark)
+    js = b"window.__lark_preload = 1;\n"
+    header = {"files": {"lark-api-injected.js": {"size": len(js), "offset": "0"}}}
+    asar = lark.build_asar(header, lark.collect_entries(header), {("lark-api-injected.js",): js})
+    app = base / "Lark.app"
+    webcontent = (
+        app / "Contents/Frameworks/Lark Framework.framework/Versions/1.0.0/Resources/webcontent"
+    )
+    webcontent.mkdir(parents=True)
+    (webcontent / "lark-api.asar").write_bytes(asar)
+    (app / "Contents/MacOS").mkdir()
+    (app / "Contents/MacOS/Lark").write_bytes(b"binary")
+    with open(app / "Contents/Info.plist", "wb") as f:
+        plistlib.dump({"CFBundleVersion": "1", "CFBundleExecutable": "Lark"}, f)
+    return app
+
+
+def _shells() -> list[list[str]]:
+    shells = [["sh", "-eu"]]
+    if shutil.which("bash"):
+        shells.append(["bash", "--posix", "-eu"])
+    return shells
+
+
+@pytest.mark.parametrize("shell", _shells(), ids=lambda s: " ".join(s))
+@pytest.mark.parametrize("locale", ["C", "en_US.UTF-8", "zh_CN.UTF-8"])
+def test_installer_end_to_end_with_local_backend(
+    tmp_path: Path, mock_backend, shell: list[str], locale: str
+) -> None:
+    if shutil.which("curl") is None or shutil.which("tar") is None:
+        pytest.skip("需要 curl 与 tar")
+    base_url, handler = mock_backend
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "uname").write_text("#!/bin/sh\necho Darwin\n")
+    (bin_dir / "uname").chmod(0o755)
+    if shutil.which("shasum") is None:
+        (bin_dir / "shasum").write_text(_SHASUM_SHIM)
+        (bin_dir / "shasum").chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    app = _fake_lark_app(tmp_path / "apps")
+    env = {
+        "PATH": os.pathsep.join(
+            [str(bin_dir), str(Path(sys.executable).parent), os.environ.get("PATH", "")]
+        ),
+        "HOME": str(home),
+        "LC_ALL": locale,
+        "LANG": locale,
+    }
+    # 与控制台给出的一行命令相同：curl 获取脚本后经管道交给 shell
+    script = subprocess.run(
+        ["curl", "-fsSL", f"{base_url}/api/lark-sidebar/install.sh"],
+        capture_output=True,
+        check=True,
+        timeout=30,
+    ).stdout
+    result = subprocess.run(
+        [
+            *shell,
+            "-s",
+            "--",
+            "--server",
+            base_url,
+            "--app",
+            str(app),
+            "--no-restart",
+            "--dry-run",
+        ],
+        input=script,
+        env=env,
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    out = result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace")
+    assert result.returncode == 0, out
+    manifest = json.loads((tmp_path / "bundle" / "manifest.json").read_text())
+    assert f"下载补丁包 v{manifest['version']}…" in out
+    assert manifest["sha256"] in out
+    assert "dry-run：将写入" in out and str(app) in out
+    installed = home / ".stickerhub-lark" / "app"
+    assert (installed / "stickerhub_lark.py").is_file()
+    assert (installed / "sidebar.js").read_bytes() == (
+        ROOT / "lark_sidebar" / "sidebar.js"
+    ).read_bytes()
+    assert handler.requests == [
+        "/api/lark-sidebar/install.sh",
+        "/api/lark-sidebar",
+        "/api/lark-sidebar/download",
+    ]
+
+
+@pytest.mark.skipif(shutil.which("zsh") is None, reason="需要 zsh")
+def test_console_one_line_command_runs_in_zsh(tmp_path: Path, mock_backend) -> None:
+    """控制台与侧边栏给出的一行命令原样交给 zsh（macOS 默认终端）执行。"""
+    template = "curl -fsSL {s}/api/lark-sidebar/install.sh | sh -s -- --server {s}"
+    fragment = "/api/lark-sidebar/install.sh | sh -s -- --server "
+    assert fragment in (ROOT / "web" / "src" / "util.ts").read_text(encoding="utf-8")
+    assert fragment in (ROOT / "lark_sidebar" / "sidebar.js").read_text(encoding="utf-8")
+    base_url, handler = mock_backend
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "uname").write_text("#!/bin/sh\necho Darwin\n")
+    (bin_dir / "uname").chmod(0o755)
+    if shutil.which("shasum") is None:
+        (bin_dir / "shasum").write_text(_SHASUM_SHIM)
+        (bin_dir / "shasum").chmod(0o755)
+    home = tmp_path / "home"
+    home.mkdir()
+    app = _fake_lark_app(tmp_path / "apps")
+    command = template.format(s=base_url) + f" --app {app} --no-restart --dry-run"
+    result = subprocess.run(
+        ["zsh", "-f", "-c", command],
+        env={
+            "PATH": os.pathsep.join(
+                [str(bin_dir), str(Path(sys.executable).parent), os.environ.get("PATH", "")]
+            ),
+            "HOME": str(home),
+            "LANG": "zh_CN.UTF-8",
+        },
+        capture_output=True,
+        timeout=60,
+        check=False,
+    )
+    out = result.stdout.decode("utf-8", "replace") + result.stderr.decode("utf-8", "replace")
+    assert result.returncode == 0, out
+    assert "dry-run：将写入" in out
+    assert handler.requests[-1] == "/api/lark-sidebar/download"
