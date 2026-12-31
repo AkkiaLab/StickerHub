@@ -2,8 +2,11 @@
  * StickerHub 飞书（Lark）macOS 侧边栏。
  *
  * 由 stickerhub_lark.py 注入到 lark-api.asar 的 lark-api-injected.js 中，在聊天页渲染层运行：
- * 从 StickerHub 后端（/api/sync/packs，Bearer Sync Token）同步贴纸包，提供多包 Tab、搜索、
- * 最近使用与手动刷新，点击贴纸经编辑器 Fiber 上的原生 sendStickerMessage 发出 type=10 贴纸。
+ * 从 StickerHub 后端（/api/sync/packs，Bearer Sync Token）同步贴纸包，融合进飞书原生表情面板——
+ * 面板底部追加一行 StickerHub 二层 Tab 栏（最近 + 各包封面，右侧搜索 / 刷新 / 设置），点二层 Tab
+ * 在原生内容区上覆盖显示 StickerHub 内容（5 列网格），点原生 Tab 即恢复原生视图；原生表情按钮
+ * 改为七彩图标作为注入成功提示（有新版本时带红点）。
+ * 点击贴纸经编辑器 Fiber 上的原生 sendStickerMessage 发出 type=10 贴纸。
  * 贴纸还没有飞书 key 时，读取原图经飞书客户端 SDK 命令 UPLOAD_SECURE_IMAGE 上传拿到 token，
  * 立即发送，并异步 PUT /api/sync/items/{id}/feishu-key 上报后端按账号缓存。
  *
@@ -25,7 +28,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.3.0';
+var STICKERHUB_LARK_VERSION = '1.4.0';
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
 
 var SHL = (function () {
@@ -421,7 +424,8 @@ var SHL = (function () {
    * 只要当前配置指纹已经变化，就丢弃后续的重试、发送、缓存、最近记录与上报，
    * 避免切换后端或 Token 后把旧账号的上传结果写进新配置。
    * deps：snapshot() / currentFp() / upload(item) / updateKey(ctx, pack, item, key) /
-   *       afterSend(ctx, pack, item) / report(ctx, item, key) / toast(text, ms) / copyAsImage(item, prefix)
+   *       afterSend(ctx, pack, item)（每次点击至多一次，且仅在发送成功后）/ report(ctx, item, key) /
+   *       toast(text, ms) / copyAsImage(item, prefix)
    * 各入口返回 Promise，结果为 'sent' | 'stale' | 'failed' | 'copied' | 'error'。
    */
   function createSendFlow(deps) {
@@ -465,11 +469,18 @@ var SHL = (function () {
       } catch (e) {
         return Promise.resolve(onFail(e));
       }
-      deps.afterSend(ctx, pack, item);
+      // afterSend（最近记录、可选关闭面板）只在本次发送确认成功后调用一次：
+      // 异步被拒后的重传成功只由重传那一次调用，失败或配置已切换时不调用
+      // 异步成功时配置可能已切换：此时丢弃最近记录、持久化与关窗等全部副作用
+      var succeed = function () {
+        if (!live(ctx)) return 'stale';
+        deps.afterSend(ctx, pack, item);
+        return 'sent';
+      };
       if (ret && typeof ret.then === 'function') {
-        return Promise.resolve(ret).then(function () { return 'sent'; }, onFail);
+        return Promise.resolve(ret).then(succeed, onFail);
       }
-      return Promise.resolve('sent');
+      return Promise.resolve(succeed());
     }
 
     function uploadAndSend(ctx, fn, pack, item) {
@@ -727,6 +738,9 @@ var SHL = (function () {
         hasSvg: Boolean(svg),
         svgSummary: svg ? summarizeSvg(svg) : null,
         rect: rectOf(n),
+        // 按钮外层与子级的结构特征，用于识别原生表情按钮
+        parentCls: n.parentElement ? tagCls(n.parentElement) : '',
+        childrenCls: elementChildren(n).slice(0, DIAG_CHILDREN_MAX).map(tagCls),
       };
     });
   }
@@ -758,9 +772,13 @@ var SHL = (function () {
     try { return fn(); } catch (e) { return { error: DIAG_ERROR_CODE }; }
   }
 
+  var DIAG_BUTTON_METHODS = ['semantic', 'signature', 'none'];
+
   /*
    * 汇总诊断信息。env：{ version, viewport: {width,height,dpr}, doc, getStyle(node),
-   *   editors: 可见输入框数组, editor: 当前输入框或 null, senderStatus: 发送入口解析状态字符串 }
+   *   editors: 可见输入框数组, editor: 当前输入框或 null, senderStatus: 发送入口解析状态字符串,
+   *   areaRects: 聊天输入区矩形数组, emojiButton: { method, node, learned } 或 null,
+   *   attached: 是否已注入原生表情面板 }
    * 每个分区独立 try，单个分区出错只记录 error，不影响其他分区。
    */
   function collectDiagnostics(env) {
@@ -790,6 +808,22 @@ var SHL = (function () {
       themeVars: diagSection(function () {
         return collectThemeVars({ root: doc.documentElement, body: doc.body }, getStyle, DIAG_THEME_VARS);
       }),
+      emojiPanel: diagSection(function () {
+        return {
+          attached: Boolean(env.attached),
+          candidates: summarizeEmojiPanels(doc, getStyle, Array.isArray(env.areaRects) ? env.areaRects : []),
+        };
+      }),
+      emojiButton: diagSection(function () {
+        var b = env.emojiButton || {};
+        var method = DIAG_BUTTON_METHODS.indexOf(b.method) !== -1 ? b.method : 'none';
+        return {
+          method: method,
+          learned: Boolean(b.learned),
+          rect: b.node ? rectOf(b.node) : null,
+          parentCls: b.node && b.node.parentElement ? tagCls(b.node.parentElement) : '',
+        };
+      }),
     };
   }
 
@@ -798,7 +832,508 @@ var SHL = (function () {
     return isFinite(n) ? Math.round(n * 100) / 100 : 0;
   }
 
+  // ---------------------------------------------------------------- native emoji panel（原生表情面板融合）
+  /*
+   * 依据 macOS 飞书实机诊断（补丁 1.3.0）：
+   * - 原生表情面板内容区为 .emoji-panel-scroller（420×364），切换任意原生 Tab 时都存在，作为主锚点；
+   * - 内容区下方是原生底部 Tab 栏与弹窗外框（实测内容区底边到聊天输入区顶边 45px）；
+   * - 聊天输入区为 .lark__editor--chat，工具栏按钮无 aria-label / title，只能靠语义类名或图标特征识别。
+   * 注入只在面板根容器末尾追加 StickerHub 节点、改写少量内联样式，不删除、不替换飞书 React 节点；
+   * 关闭面板时 React 卸载整个弹窗，追加的节点随之移除。
+   */
+  var PANEL_SCROLLER_SEL = '.emoji-panel-scroller';
+  var CHAT_AREA_SEL = '.lark__editor--chat';
+  var BAR_HEIGHT = 38;
+  var GRID_COLUMNS = 5;
+  var PANEL_ROOT_DEPTH = 5;
+  var PANEL_TABBAR_MIN = 20; // 面板根容器底边至少比内容区底边低这么多（即包含了原生 Tab 栏）
+  var CHAT_GAP_MAX = 160; // 内容区底边到聊天输入区顶边的最大距离（实测 45px，注入后约 83px）
+  var CLICK_WINDOW_MS = 3000;
+  var SHIFT_MAX = BAR_HEIGHT * 2;
+  var REACTION_RE = /reaction/i;
+  var EMOJI_HINT_RE = /emoji|sticker|smile|表情/i;
+  var SEND_BTN_RE = /send-button|schedule-button/i;
+  var TOOLBAR_BUTTON_SEL = 'button, [role="button"]';
+  var ICON_SHAPE_SEL = 'path, circle, rect, ellipse, polygon, line, polyline';
+  var RAINBOW_ID = 'shl-rainbow-grad';
+  var RAINBOW_STOPS = ['#ff4d4f', '#ff9f1a', '#ffd21f', '#34c759', '#14c9c9', '#3370ff', '#9b5de5'];
+  var RAINBOW_CLASS = 'shl-rainbow';
+  var UPDATE_CLASS = 'shl-has-update';
+
+  function fnv1a(text) {
+    var h = 0x811c9dc5;
+    var s = String(text == null ? '' : text);
+    for (var i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = (h + ((h << 1) + (h << 4) + (h << 7) + (h << 8) + (h << 24))) >>> 0;
+    }
+    return h.toString(16);
+  }
+
+  function computed(node, getStyle) {
+    try { return getStyle(node) || null; } catch (e) { return null; }
+  }
+
+  // 从内容区向上 1–5 层，找到同时包含内容区与其下方原生 Tab 栏的面板根容器
+  function panelRootOf(scroller) {
+    var s = rectOf(scroller);
+    if (!s) return null;
+    var cur = scroller;
+    for (var i = 1; i <= PANEL_ROOT_DEPTH; i++) {
+      cur = cur.parentElement;
+      if (!cur || cur.nodeType !== 1 || tagOf(cur) === 'body' || tagOf(cur) === 'html') return null;
+      var r = rectOf(cur);
+      if (r && r.y + r.h >= s.y + s.h + PANEL_TABBAR_MIN && r.w >= s.w - 2) return { node: cur, depth: i };
+    }
+    return null;
+  }
+
+  function isPositioned(cs) {
+    if (!cs) return false;
+    if (cs.position === 'absolute' || cs.position === 'fixed') return true;
+    return Boolean(cs.transform) && cs.transform !== 'none';
+  }
+
+  // 面板根容器本身或其上 5 层内第一个绝对/固定定位或带 transform 的外层弹窗；都没有时就是根容器
+  function popupOf(root, getStyle) {
+    var cur = root;
+    for (var i = 0; cur && cur.nodeType === 1 && i <= PANEL_ROOT_DEPTH; i++, cur = cur.parentElement) {
+      if (tagOf(cur) === 'body' || tagOf(cur) === 'html') break;
+      if (isPositioned(computed(cur, getStyle))) return { node: cur, depth: i };
+    }
+    return { node: root, depth: 0 };
+  }
+
+  // 消息 Reaction 浮层的祖先通常带 reaction 字样的类名或 data-testid；maxDepth 含节点自身
+  function inReactionContext(node, maxDepth) {
+    var limit = maxDepth || 8;
+    for (var cur = node, i = 0; cur && cur.nodeType === 1 && i < limit; cur = cur.parentElement, i++) {
+      if (REACTION_RE.test(classOf(cur)) || REACTION_RE.test(attrOf(cur, 'data-testid'))) return true;
+    }
+    return false;
+  }
+
+  // 聊天输入框的表情面板：内容区位于某个聊天输入区正上方不远处，且水平方向有重叠
+  function isChatPanelGeometry(scrollerRect, areaRects) {
+    if (!scrollerRect) return false;
+    var bottom = scrollerRect.y + scrollerRect.h;
+    return (areaRects || []).some(function (a) {
+      if (!a) return false;
+      var gap = a.y - bottom;
+      var overlap = Math.min(a.x + a.w, scrollerRect.x + scrollerRect.w) - Math.max(a.x, scrollerRect.x);
+      return gap >= -4 && gap <= CHAT_GAP_MAX && overlap > 0;
+    });
+  }
+
+  /*
+   * 判定一个原生表情面板是不是聊天输入框的表情面板：'chat' | 'reaction' | 'unknown'。
+   * info：{ reaction, geometry, lastClick: { kind: 'toolbar'|'panel'|'other', time }, now }
+   * 面板打开前最近一次点击若落在聊天工具栏或已注入的面板之外（如消息上的 Reaction 按钮），按 Reaction 处理。
+   */
+  function classifyPanel(info) {
+    if (!info || info.reaction) return 'reaction';
+    if (!info.geometry) return 'unknown';
+    var c = info.lastClick;
+    if (c && info.now - c.time <= CLICK_WINDOW_MS && c.kind === 'other') return 'reaction';
+    return 'chat';
+  }
+
+  /*
+   * 本次打开的表情面板绑定到哪个输入框（发送目标）。areas：[{ node: 聊天输入区, rect, editor }]，
+   * lastClick：{ kind, time, area }。面板打开前刚点过某个聊天工具栏时，只认该工具栏所在的输入区，
+   * 且它必须就在面板正下方；否则只有恰好一个输入区在面板正下方时才绑定。其余情况返回 null（不发送）。
+   * 不使用「最近聚焦过的输入框」：先聚焦 A 再直接点 B 的表情按钮时焦点仍在 A。
+   */
+  function bindPanelEditor(scrollerRect, areas, lastClick, now) {
+    var near = (areas || []).filter(function (a) {
+      return a && a.editor && isChatPanelGeometry(scrollerRect, [a.rect]);
+    });
+    var c = lastClick;
+    if (c && c.kind === 'toolbar' && c.area && now - c.time <= CLICK_WINDOW_MS) {
+      var hit = near.filter(function (a) { return a.node === c.area; });
+      return hit.length === 1 ? hit[0].editor : null;
+    }
+    return near.length === 1 ? near[0].editor : null;
+  }
+
+  /*
+   * 发送前核对目标：att 为当前注入的面板，info：{ attached, connected: 绑定输入框仍在页面上,
+   * near: 绑定输入框所在输入区仍在面板正下方 }。返回 'ok' | 'no-panel' | 'unbound' | 'moved'。
+   */
+  function sendTargetStatus(att, info) {
+    var i = info || {};
+    if (!att || !i.attached) return 'no-panel';
+    if (!att.editor) return 'unbound';
+    if (!i.connected || !i.near) return 'moved';
+    return 'ok';
+  }
+
+  // 「发送后关闭表情面板」：只关闭点击时的那个面板，且它此刻仍打开（open 由 isPanelOpen 同步得出）、
+  // 还没因本功能关过
+  function shouldClosePanel(ctx, currentAtt, open) {
+    var panel = ctx && ctx.panel;
+    return Boolean(panel && panel === currentAtt && open === true && !panel.closedBySend);
+  }
+
+  // 页面上所有可见的原生表情面板候选（最多 limit 个），附带定位结果，供注入与诊断共用
+  function describeEmojiPanels(doc, getStyle, areaRects, limit) {
+    var nodes = [];
+    try { nodes = Array.prototype.slice.call(doc.querySelectorAll(PANEL_SCROLLER_SEL)); } catch (e) { nodes = []; }
+    var out = [];
+    for (var i = 0; i < nodes.length && out.length < (limit || 3); i++) {
+      var scroller = nodes[i];
+      if (!isVisibleNode(scroller, getStyle)) continue;
+      var rect = rectOf(scroller);
+      var rootInfo = panelRootOf(scroller);
+      var popupInfo = rootInfo ? popupOf(rootInfo.node, getStyle) : null;
+      out.push({
+        scroller: scroller,
+        rect: rect,
+        root: rootInfo ? rootInfo.node : null,
+        rootDepth: rootInfo ? rootInfo.depth : 0,
+        popup: popupInfo ? popupInfo.node : null,
+        popupDepth: popupInfo ? popupInfo.depth : 0,
+        // 只看内容区到外层弹窗（再往上 2 层）之间的节点，避免命中应用外层布局上无关的类名
+        reaction: inReactionContext(scroller, rootInfo ? rootInfo.depth + popupInfo.depth + 3 : 8),
+        geometry: isChatPanelGeometry(rect, areaRects),
+      });
+    }
+    return out;
+  }
+
+  // ---- 原生表情按钮识别
+
+  function closestWithin(node, scope, re, depth) {
+    for (var cur = node, i = 0; cur && cur !== scope && i < depth; cur = cur.parentElement, i++) {
+      if (re.test(classOf(cur))) return true;
+    }
+    return false;
+  }
+
+  // 聊天输入区里的工具栏按钮：跳过输入框内部、发送/定时发送按钮与嵌套按钮
+  function toolbarButtonsOf(scope, editor) {
+    if (!scope) return [];
+    var all;
+    try { all = Array.prototype.slice.call(scope.querySelectorAll(TOOLBAR_BUTTON_SEL)); } catch (e) { return []; }
+    var out = [];
+    all.forEach(function (n) {
+      if (editor && (n === editor || containsNode(editor, n))) return;
+      if (closestWithin(n, scope, SEND_BTN_RE, 3)) return;
+      if (out.some(function (p) { return containsNode(p, n); })) return;
+      out.push(n);
+    });
+    return out;
+  }
+
+  // 按钮本身、外层与子级（class、data-testid、aria-label）是否带表情语义
+  function hasEmojiHint(btn) {
+    var nodes = [btn, btn.parentElement];
+    try { nodes = nodes.concat(Array.prototype.slice.call(btn.querySelectorAll('*'), 0, 20)); } catch (e) { /* ignore */ }
+    return nodes.some(function (n) {
+      if (!n || n.nodeType !== 1) return false;
+      return EMOJI_HINT_RE.test(classOf(n)) || EMOJI_HINT_RE.test(attrOf(n, 'data-testid')) ||
+        EMOJI_HINT_RE.test(attrOf(n, 'aria-label'));
+    });
+  }
+
+  // 图标特征：SVG viewBox 与各图形的几何属性取 FNV 指纹（只存本机，用于下次启动前识别）
+  function iconSignature(btn) {
+    var svg = btn ? firstSvg(btn) : null;
+    if (!svg) return '';
+    var shapes = [];
+    try { shapes = Array.prototype.slice.call(svg.querySelectorAll(ICON_SHAPE_SEL)); } catch (e) { shapes = []; }
+    if (!shapes.length) return '';
+    var parts = [attrOf(svg, 'viewBox').trim()];
+    shapes.forEach(function (s) {
+      parts.push(tagOf(s) + ':' + (attrOf(s, 'd') || attrOf(s, 'points') || attrOf(s, 'r')).replace(/\s+/g, ' ').trim());
+    });
+    return 'v1:' + fnv1a(parts.join('|')) + ':' + shapes.length;
+  }
+
+  /*
+   * 在聊天输入区里找原生表情按钮：语义特征恰好命中一个时直接采用；否则用上次「点击后弹出表情面板」
+   * 学到的图标指纹匹配，也必须恰好一个。返回 { node, method: 'semantic'|'signature' } 或 null。
+   * 不使用 aria-label/title 以外的文本，也不按下标猜测。
+   */
+  function findEmojiButton(scope, editor, signature) {
+    var list = toolbarButtonsOf(scope, editor);
+    var hinted = list.filter(hasEmojiHint);
+    if (hinted.length === 1) return { node: hinted[0], method: 'semantic' };
+    if (signature) {
+      var matched = list.filter(function (b) { return iconSignature(b) === signature; });
+      if (matched.length === 1) return { node: matched[0], method: 'signature' };
+    }
+    return null;
+  }
+
+  function toggleClass(node, name, on) {
+    var list = node && node.classList;
+    if (!list) return;
+    // 已是目标状态时不写：classList 的写操作即使值不变也会产生 attribute 变更
+    if (on && !list.contains(name)) list.add(name);
+    else if (!on && list.contains(name)) list.remove(name);
+  }
+
+  // 七彩图标（方案 2）与更新红点只通过类名生效，按钮自身的点击行为不受影响
+  function setRainbow(btn, on, hasUpdate) {
+    toggleClass(btn, RAINBOW_CLASS, Boolean(on));
+    toggleClass(btn, UPDATE_CLASS, Boolean(on && hasUpdate));
+  }
+
+  // ---- 面板注入与几何
+
+  // 追加 38px 后面板根容器若没有长高（固定高度），需要显式把高度加上
+  function needsRootHeight(beforeH, afterH, barH) {
+    return afterH - beforeH < (barH || BAR_HEIGHT) - 2;
+  }
+
+  // 让弹窗底边保持在注入前的位置（整体向上长高）：返回新的累计上移量（px，负数为上移），限制在 ±76px 内
+  function nextShift(shift, currentBottom, anchorBottom) {
+    var delta = currentBottom - anchorBottom;
+    var next = Math.abs(delta) > 1 ? shift - delta : shift;
+    return Math.max(-SHIFT_MAX, Math.min(SHIFT_MAX, Math.round(next)));
+  }
+
+  // 覆盖层相对面板根容器的位置：与原生内容区等宽等高
+  function overlayBox(scrollerRect, rootRect) {
+    if (!scrollerRect || !rootRect) return null;
+    return {
+      left: scrollerRect.x - rootRect.x,
+      top: scrollerRect.y - rootRect.y,
+      width: scrollerRect.w,
+      height: scrollerRect.h,
+    };
+  }
+
+  function isOwnTarget(target, owners) {
+    return (owners || []).some(function (o) { return o && (o === target || containsNode(o, target)); });
+  }
+
+  function px(n) { return Math.round(n) + 'px'; }
+
+  /*
+   * 把 StickerHub 二层 Tab 栏与覆盖层追加到面板根容器末尾。
+   * parts：{ root, popup, scroller }；own：{ bar, overlay }；onNativeClick()：点击面板内任意非 StickerHub 节点
+   * （即飞书原生 Tab、原生贴纸等）时回调，用于隐藏覆盖层。返回 attachment，交给 settle / detach。
+   */
+  function attachToPanel(parts, own, getStyle, onNativeClick) {
+    var root = parts.root;
+    var popup = parts.popup || root;
+    var beforeRoot = rectOf(root) || { h: 0 };
+    var beforePopup = rectOf(popup) || { y: 0, h: 0 };
+    var cs = computed(root, getStyle);
+    var att = {
+      root: root,
+      popup: popup,
+      own: own,
+      anchorBottom: beforePopup.y + beforePopup.h,
+      shift: 0,
+      baseMargin: parseFloat((computed(popup, getStyle) || {}).marginTop) || 0,
+      saved: {
+        position: root.style.position, height: root.style.height,
+        popupHeight: popup.style.height, marginTop: popup.style.marginTop,
+      },
+      listener: null,
+    };
+    if (!cs || cs.position === 'static' || !cs.position) root.style.position = 'relative';
+    root.appendChild(own.bar);
+    root.appendChild(own.overlay);
+    var afterRoot = rectOf(root) || { h: 0 };
+    if (needsRootHeight(beforeRoot.h, afterRoot.h, BAR_HEIGHT)) root.style.height = px(beforeRoot.h + BAR_HEIGHT);
+    // 外层弹窗是固定高度时同样加高，否则二层 Tab 栏会被裁掉
+    var afterPopup = rectOf(popup) || { h: 0 };
+    if (popup !== root && needsRootHeight(beforePopup.h, afterPopup.h, BAR_HEIGHT)) {
+      popup.style.height = px(beforePopup.h + BAR_HEIGHT);
+    }
+    att.listener = function (e) {
+      if (!isOwnTarget(e && e.target, [own.bar, own.overlay]) && onNativeClick) onNativeClick(e);
+    };
+    root.addEventListener('click', att.listener, true);
+    settlePanel(att, parts.scroller);
+    return att;
+  }
+
+  // 校正弹窗位置并对齐覆盖层；弹窗或飞书定位库重排后再次调用即可收敛
+  function settlePanel(att, scroller) {
+    if (!att) return;
+    var pr = rectOf(att.popup);
+    if (pr) {
+      var next = nextShift(att.shift, pr.y + pr.h, att.anchorBottom);
+      if (next !== att.shift) {
+        att.shift = next;
+        att.popup.style.marginTop = px(att.baseMargin + next);
+      }
+    }
+    var box = scroller ? overlayBox(rectOf(scroller), rectOf(att.root)) : null;
+    if (box && box.width > 0 && box.height > 0) {
+      var st = att.own.overlay.style;
+      st.left = px(box.left);
+      st.top = px(box.top);
+      st.width = px(box.width);
+      st.height = px(box.height);
+    }
+  }
+
+  // 移除 StickerHub 节点并还原改写过的内联样式（弹窗已被卸载时只做移除）
+  function detachFromPanel(att) {
+    if (!att) return;
+    try { att.root.removeEventListener('click', att.listener, true); } catch (e) { /* ignore */ }
+    [att.own.bar, att.own.overlay].forEach(function (n) {
+      if (n && n.parentElement === att.root) att.root.removeChild(n);
+    });
+    att.root.style.position = att.saved.position;
+    att.root.style.height = att.saved.height;
+    if (att.popup !== att.root) att.popup.style.height = att.saved.popupHeight;
+    att.popup.style.marginTop = att.saved.marginTop;
+  }
+
+  /*
+   * 面板此刻是否真的仍打开：同步检查根容器与外层弹窗仍在文档中且可见（有尺寸、未 display:none /
+   * visibility:hidden），且 StickerHub 节点仍挂在根容器下。用户关闭面板后到下一帧清理前，
+   * 子节点父级关系仍在，不能只看 isAttached。
+   */
+  function isPanelOpen(att, getStyle) {
+    if (!att || !isAttached(att)) return false;
+    return [att.root, att.popup].every(function (n) {
+      return n && n.isConnected === true && isVisibleNode(n, getStyle);
+    });
+  }
+
+  function isAttached(att) {
+    return Boolean(att && att.own.bar.parentElement === att.root && att.own.overlay.parentElement === att.root);
+  }
+
+  // ---- 样式（全部优先引用飞书原生主题变量，带浅色 fallback）
+
+  function panelCss() {
+    var stops = RAINBOW_STOPS.join(',');
+    return [
+      '.shl-bar{display:flex;align-items:center;box-sizing:border-box;width:100%;height:' + BAR_HEIGHT + 'px;',
+      'flex:0 0 ' + BAR_HEIGHT + 'px;padding:0 6px 0 8px;gap:4px;',
+      'border-top:1px solid var(--line-divider-default,rgba(31,35,41,.15));background:var(--bg-float,#fff);',
+      'color:var(--text-title,#1f2329);font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif}',
+      '.shl-bar .shl-tabs{flex:1;min-width:0;display:flex;align-items:center;gap:2px;overflow-x:auto;overflow-y:hidden;',
+      'scrollbar-width:none}',
+      '.shl-bar .shl-tabs::-webkit-scrollbar{display:none}',
+      '.shl-bar button,.shl-overlay button{border:0;background:transparent;color:inherit;cursor:pointer;',
+      'border-radius:6px;font:inherit}',
+      '.shl-bar button:hover,.shl-overlay button:hover{background:var(--fill-hover,rgba(31,35,41,.08))}',
+      '.shl-bar .shl-tab{flex:0 0 auto;width:30px;height:30px;padding:0;display:flex;align-items:center;',
+      'justify-content:center;font-size:16px}',
+      '.shl-bar .shl-tab img{width:24px;height:24px;object-fit:contain}',
+      '.shl-bar .shl-tab span{font-size:11px;color:var(--text-caption,#646a73)}',
+      '.shl-bar .shl-tab.active{background:var(--fill-selected,rgba(51,112,255,.15))}',
+      '.shl-bar .shl-tools{flex:0 0 auto;display:flex;align-items:center;gap:2px;padding-left:4px;',
+      'border-left:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
+      '.shl-bar .shl-tool{position:relative;width:28px;height:28px;padding:0;font-size:14px;',
+      'color:var(--icon-n2,#646a73)}',
+      '.shl-bar .shl-tool.active{background:var(--fill-active,rgba(31,35,41,.12));',
+      'color:var(--primary-pri-500,#3370ff)}',
+      '.shl-dot::after{content:"";position:absolute;top:3px;right:3px;width:6px;height:6px;border-radius:3px;',
+      'background:#f54a45}',
+      '.shl-overlay{position:absolute;z-index:20;display:none;flex-direction:column;box-sizing:border-box;',
+      'overflow:hidden;background:var(--bg-float,#fff);color:var(--text-title,#1f2329);',
+      'font:13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif}',
+      '.shl-overlay.open{display:flex}',
+      '.shl-overlay .shl-search{display:none;flex:0 0 auto;gap:6px;align-items:center;padding:6px 8px;',
+      'border-bottom:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
+      '.shl-overlay .shl-search.open{display:flex}',
+      '.shl-overlay input{box-sizing:border-box;padding:4px 8px;border-radius:6px;color:inherit;',
+      'border:1px solid var(--line-border-component,rgba(31,35,41,.15));',
+      'background:var(--udtoken-component-outlined-bg,transparent)}',
+      '.shl-overlay input::placeholder{color:var(--text-placeholder,#8f959e)}',
+      '.shl-overlay .shl-search input{flex:1;min-width:0;height:26px}',
+      '.shl-overlay .shl-content{flex:1;min-height:0;overflow-y:auto}',
+      '.shl-overlay .shl-grid{display:grid;grid-template-columns:repeat(' + GRID_COLUMNS + ',1fr);gap:4px;',
+      'padding:6px 8px;align-content:start}',
+      '.shl-overlay .shl-cell{aspect-ratio:1;padding:4px;position:relative}',
+      '.shl-overlay .shl-cell img{width:100%;height:100%;object-fit:contain}',
+      '.shl-overlay .shl-msg{padding:16px;grid-column:1/-1;white-space:pre-wrap;color:var(--text-caption,#646a73)}',
+      '.shl-overlay .shl-update{display:flex;gap:6px;align-items:center;flex:0 0 auto;padding:4px 8px;',
+      'background:var(--fill-selected,rgba(51,112,255,.1));',
+      'border-bottom:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
+      '.shl-overlay .shl-update span{flex:1}',
+      '.shl-overlay .shl-settings{padding:10px 12px;display:flex;flex-direction:column;gap:8px}',
+      '.shl-overlay .shl-settings code{user-select:all;word-break:break-all;padding:2px 4px;',
+      'background:var(--bg-filler,rgba(31,35,41,.05))}',
+      '.shl-overlay .shl-primary{background:var(--primary-pri-500,#3370ff)!important;color:#fff!important;',
+      'padding:5px 10px!important}',
+      '.shl-overlay button:disabled{opacity:.6;cursor:default}',
+      '.shl-overlay .shl-section{font-weight:600;margin-top:6px;padding-top:10px;',
+      'border-top:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
+      '.shl-overlay .shl-hint{color:var(--text-caption,#646a73)}',
+      '.shl-overlay .shl-row{display:flex;gap:6px;flex-wrap:wrap}',
+      '.shl-overlay .shl-diag-out{width:100%;box-sizing:border-box;min-height:120px;padding:6px;border-radius:6px;',
+      'border:1px solid var(--line-border-component,rgba(31,35,41,.15));background:transparent;color:inherit;',
+      'font:11px/1.4 ui-monospace,Menlo,monospace}',
+      '#shl-toast{position:fixed;z-index:2147483002;left:50%;bottom:96px;transform:translateX(-50%);max-width:420px;',
+      'background:rgba(31,35,41,.92);color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;display:none;',
+      'box-shadow:var(--shadow-s4-down,0 4px 12px rgba(0,0,0,.18))}',
+      // 方案 2：七彩线性描边（图标图形改用渐变填充）+ 极淡半透明柔光七彩微底
+      '.' + RAINBOW_CLASS + '{position:relative}',
+      '.' + RAINBOW_CLASS + '::before{content:"";position:absolute;inset:1px;border-radius:6px;pointer-events:none;',
+      'background:linear-gradient(135deg,' + stops + ');opacity:.16;filter:blur(1.5px)}',
+      '.' + RAINBOW_CLASS + ' svg{position:relative;z-index:1}',
+      '.' + RAINBOW_CLASS + ' svg path,.' + RAINBOW_CLASS + ' svg circle,.' + RAINBOW_CLASS + ' svg rect,',
+      '.' + RAINBOW_CLASS + ' svg ellipse,.' + RAINBOW_CLASS + ' svg polygon{fill:url(#' + RAINBOW_ID + ')!important}',
+      '.' + RAINBOW_CLASS + '.' + UPDATE_CLASS + '::after{content:"";position:absolute;top:1px;right:1px;z-index:2;',
+      'width:7px;height:7px;border-radius:4px;background:#f54a45;pointer-events:none;',
+      'box-shadow:0 0 0 1.5px var(--bg-body,#fff)}',
+    ].join('');
+  }
+
+  // 诊断：原生表情面板候选的定位结果与外层容器摘要
+  function summarizeEmojiPanels(doc, getStyle, areaRects) {
+    return describeEmojiPanels(doc, getStyle, areaRects, 3).map(function (c) {
+      return {
+        rect: c.rect,
+        rootDepth: c.rootDepth,
+        popupDepth: c.popupDepth,
+        reaction: c.reaction,
+        chatGeometry: c.geometry,
+        root: c.root ? summarizeNode(c.root, getStyle) : null,
+        popup: c.popup && c.popup !== c.root ? summarizeNode(c.popup, getStyle) : null,
+        ancestors: ancestorChain(c.scroller, getStyle, 8),
+      };
+    });
+  }
+
+
   return {
+    BAR_HEIGHT: BAR_HEIGHT,
+    GRID_COLUMNS: GRID_COLUMNS,
+    PANEL_SCROLLER_SEL: PANEL_SCROLLER_SEL,
+    CHAT_AREA_SEL: CHAT_AREA_SEL,
+    RAINBOW_ID: RAINBOW_ID,
+    RAINBOW_STOPS: RAINBOW_STOPS,
+    RAINBOW_CLASS: RAINBOW_CLASS,
+    UPDATE_CLASS: UPDATE_CLASS,
+    rectOf: rectOf,
+    panelRootOf: panelRootOf,
+    popupOf: popupOf,
+    inReactionContext: inReactionContext,
+    isChatPanelGeometry: isChatPanelGeometry,
+    classifyPanel: classifyPanel,
+    bindPanelEditor: bindPanelEditor,
+    sendTargetStatus: sendTargetStatus,
+    shouldClosePanel: shouldClosePanel,
+    describeEmojiPanels: describeEmojiPanels,
+    summarizeEmojiPanels: summarizeEmojiPanels,
+    toolbarButtonsOf: toolbarButtonsOf,
+    hasEmojiHint: hasEmojiHint,
+    iconSignature: iconSignature,
+    findEmojiButton: findEmojiButton,
+    setRainbow: setRainbow,
+    needsRootHeight: needsRootHeight,
+    nextShift: nextShift,
+    overlayBox: overlayBox,
+    isOwnTarget: isOwnTarget,
+    attachToPanel: attachToPanel,
+    settlePanel: settlePanel,
+    detachFromPanel: detachFromPanel,
+    isAttached: isAttached,
+    isPanelOpen: isPanelOpen,
+    panelCss: panelCss,
     collectDiagnostics: collectDiagnostics,
     findNativePanel: findNativePanel,
     ancestorChain: ancestorChain,
@@ -856,15 +1391,18 @@ function stickerhubLarkBoot(win, doc) {
   var LS_CACHE = 'stickerhub_lark_cache';
   var LS_RECENT = 'stickerhub_lark_recent';
   var LS_UPDATE_DISMISSED = 'stickerhub_lark_update_dismissed';
+  var LS_EMOJI_ICON = 'stickerhub_lark_emoji_icon';
   var EDITOR_SEL = '.lark__editor--chat .editor-kit-container, .editor-kit-container[contenteditable="true"]';
-  var NATIVE_STICKER_SEL = '.sticker-img-wrapper';
   var TAB_RECENT = '__recent__';
+  var SVG_NS = 'http://www.w3.org/2000/svg';
+  var POLL_MS = 400;
 
   var state = {
-    open: false,
+    overlayOpen: false, // StickerHub 内容层是否覆盖在原生内容区上
     view: 'grid', // grid | settings
     tab: TAB_RECENT,
     query: '',
+    searchOpen: false,
     loading: false,
     error: '',
     cache: load(LS_CACHE, null),
@@ -875,6 +1413,8 @@ function stickerhubLarkBoot(win, doc) {
     lastEditor: null,
     updateDismissed: load(LS_UPDATE_DISMISSED, ''), // 已点「稍后」的版本号
     sendCache: null, // { fn, editor, editorId }
+    emojiSignature: load(LS_EMOJI_ICON, '') || '', // 运行时确认过的原生表情按钮图标指纹
+    lastClick: null, // { kind: 'toolbar'|'panel'|'other', time, button }
   };
   if (!state.settings.server && CONFIG.defaultServer) state.settings.server = CONFIG.defaultServer;
 
@@ -901,63 +1441,74 @@ function stickerhubLarkBoot(win, doc) {
     return node;
   }
 
-  // ---------------------------------------------------------------- styles & shell
+  function getStyle(node) { return win.getComputedStyle(node); }
 
-  var CSS = [
-    '#shl-launcher{position:fixed;z-index:2147483000;width:30px;height:30px;border-radius:15px;border:0;',
-    'background:#3370ff;color:#fff;font-size:13px;cursor:pointer;box-shadow:0 2px 6px rgba(0,0,0,.2);display:none}',
-    '#shl-panel{position:fixed;z-index:2147483001;top:64px;right:12px;bottom:84px;width:340px;display:none;',
-    'flex-direction:column;background:var(--bg-body,#fff);color:var(--text-title,#1f2329);border-radius:10px;',
-    'box-shadow:0 6px 24px rgba(0,0,0,.18);font:13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif;overflow:hidden}',
-    '#shl-panel.open{display:flex}',
-    '#shl-panel .shl-head{display:flex;gap:6px;align-items:center;padding:8px;border-bottom:1px solid rgba(0,0,0,.08)}',
-    '#shl-panel .shl-head input{flex:1;min-width:0;padding:5px 8px;border:1px solid rgba(0,0,0,.15);border-radius:6px;',
-    'background:transparent;color:inherit}',
-    '#shl-panel button{border:0;background:transparent;color:inherit;cursor:pointer;border-radius:6px;padding:4px 6px}',
-    '#shl-panel button:hover{background:rgba(0,0,0,.06)}',
-    '#shl-panel .shl-tabs{display:flex;gap:2px;overflow-x:auto;padding:4px 6px;border-bottom:1px solid rgba(0,0,0,.08)}',
-    '#shl-panel .shl-tab{flex:0 0 auto;width:36px;height:36px;padding:3px}',
-    '#shl-panel .shl-tab.active{background:rgba(51,112,255,.15)}',
-    '#shl-panel .shl-tab img{width:30px;height:30px;object-fit:contain}',
-    '#shl-panel .shl-title{padding:6px 10px 0;font-weight:600;opacity:.75}',
-    '#shl-panel .shl-grid{flex:1;overflow-y:auto;display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:8px;',
-    'align-content:start}',
-    '#shl-panel .shl-cell{aspect-ratio:1;padding:4px;position:relative}',
-    '#shl-panel .shl-cell img{width:100%;height:100%;object-fit:contain}',
-    '#shl-panel .shl-msg{padding:16px;opacity:.7;grid-column:1/-1;white-space:pre-wrap}',
-    '#shl-panel .shl-settings{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px}',
-    '#shl-panel .shl-settings input,#shl-panel .shl-settings select{padding:5px 8px;border:1px solid rgba(0,0,0,.15);',
-    'border-radius:6px;background:transparent;color:inherit}',
-    '#shl-panel .shl-settings code{user-select:all;word-break:break-all;background:rgba(0,0,0,.05);padding:2px 4px}',
-    '#shl-panel .shl-primary{background:#3370ff!important;color:#fff!important;padding:6px 10px!important}',
-    '#shl-panel .shl-update{display:flex;gap:6px;align-items:center;padding:6px 10px;background:rgba(51,112,255,.1);',
-    'border-bottom:1px solid rgba(0,0,0,.08)}',
-    '#shl-panel .shl-update span{flex:1}',
-    '#shl-launcher.has-update{box-shadow:0 0 0 2px #f54a45,0 2px 6px rgba(0,0,0,.2)}',
-    '#shl-panel button:disabled{opacity:.6;cursor:default}',
-    '#shl-panel .shl-section{font-weight:600;margin-top:6px;padding-top:10px;border-top:1px solid rgba(0,0,0,.08)}',
-    '#shl-panel .shl-row{display:flex;gap:6px;flex-wrap:wrap}',
-    '#shl-panel .shl-diag-out{width:100%;box-sizing:border-box;min-height:140px;padding:6px;border-radius:6px;',
-    'border:1px solid rgba(0,0,0,.15);background:transparent;color:inherit;font:11px/1.4 ui-monospace,Menlo,monospace}',
-    '#shl-toast{position:fixed;z-index:2147483002;left:50%;bottom:96px;transform:translateX(-50%);max-width:420px;',
-    'background:rgba(31,35,41,.92);color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;display:none}',
-  ].join('');
+  // ---------------------------------------------------------------- shell
 
-  var root = {};
+  var root = { att: null, emojiButtons: [] };
+
+  function isTextField(node) {
+    var tag = String((node && node.tagName) || '').toLowerCase();
+    return tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'label';
+  }
+
+  // StickerHub 节点上的事件不冒泡到飞书（React 根容器与全局快捷键）；按钮上的 mousedown 不抢走输入框焦点，
+  // 与原生表情面板的行为一致
+  function isolate(node) {
+    ['mousedown', 'click', 'keydown', 'keyup', 'keypress', 'input'].forEach(function (type) {
+      node.addEventListener(type, function (e) {
+        e.stopPropagation();
+        if (type === 'mousedown' && !isTextField(e.target)) e.preventDefault();
+      });
+    });
+  }
 
   function mount() {
-    if (root.panel) return;
-    doc.head.appendChild(el('style', { text: CSS }));
-    root.launcher = el('button', { id: 'shl-launcher', title: 'StickerHub 贴纸（⌥⇧S）', text: '贴', onclick: toggle });
-    root.panel = el('div', { id: 'shl-panel' });
+    if (root.bar) return;
+    doc.head.appendChild(el('style', { text: SHL.panelCss() }));
+    doc.body.appendChild(rainbowDefs());
     root.toast = el('div', { id: 'shl-toast' });
-    // 面板内点击不冒泡到飞书，避免触发其「点外部关闭」等全局处理
-    ['mousedown', 'click', 'keydown'].forEach(function (type) {
-      root.panel.addEventListener(type, function (e) { e.stopPropagation(); });
-    });
-    doc.body.appendChild(root.launcher);
-    doc.body.appendChild(root.panel);
     doc.body.appendChild(root.toast);
+    root.tabs = el('div', { class: 'shl-tabs' });
+    root.tools = el('div', { class: 'shl-tools' });
+    root.bar = el('div', { class: 'shl-bar', 'data-stickerhub': 'bar' }, [root.tabs, root.tools]);
+    root.searchInput = el('input', { type: 'search', placeholder: '搜索 emoji 或包名' });
+    root.searchInput.addEventListener('input', function () {
+      state.query = root.searchInput.value;
+      renderContent();
+      renderBar();
+    });
+    root.search = el('div', { class: 'shl-search' }, [root.searchInput]);
+    root.banner = el('div', {});
+    root.content = el('div', { class: 'shl-content' });
+    root.overlay = el('div', { class: 'shl-overlay', 'data-stickerhub': 'overlay' }, [root.search, root.banner, root.content]);
+    isolate(root.bar);
+    isolate(root.overlay);
+  }
+
+  // 七彩线性渐变（方案 2）：隐藏的 <svg><defs> 供原生表情图标的 fill:url(#…) 引用
+  function rainbowDefs() {
+    var svg = doc.createElementNS(SVG_NS, 'svg');
+    svg.setAttribute('width', '0');
+    svg.setAttribute('height', '0');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.setAttribute('style', 'position:absolute;width:0;height:0;overflow:hidden');
+    var defs = doc.createElementNS(SVG_NS, 'defs');
+    var grad = doc.createElementNS(SVG_NS, 'linearGradient');
+    grad.setAttribute('id', SHL.RAINBOW_ID);
+    grad.setAttribute('x1', '0');
+    grad.setAttribute('y1', '0');
+    grad.setAttribute('x2', '1');
+    grad.setAttribute('y2', '1');
+    SHL.RAINBOW_STOPS.forEach(function (color, i) {
+      var stop = doc.createElementNS(SVG_NS, 'stop');
+      stop.setAttribute('offset', String(Math.round((i / (SHL.RAINBOW_STOPS.length - 1)) * 100)) + '%');
+      stop.setAttribute('stop-color', color);
+      grad.appendChild(stop);
+    });
+    defs.appendChild(grad);
+    svg.appendChild(defs);
+    return svg;
   }
 
   var toastTimer = null;
@@ -993,6 +1544,13 @@ function stickerhubLarkBoot(win, doc) {
     return out;
   }
 
+  function chatAreas() {
+    var all = doc.querySelectorAll(SHL.CHAT_AREA_SEL);
+    var out = [];
+    for (var i = 0; i < all.length; i++) if (visible(all[i])) out.push(all[i]);
+    return out;
+  }
+
   // 编辑器实例上的 editorUniqueId 用于识别会话；切换会话后缓存的发送入口失效
   function editorIdentity(editor) {
     var node = SHL.nearestFiber(editor);
@@ -1008,16 +1566,6 @@ function stickerhubLarkBoot(win, doc) {
       }
     }
     return '';
-  }
-
-  function placeLauncher() {
-    var editor = currentEditor();
-    if (!root.launcher) return;
-    if (!editor) { root.launcher.style.display = 'none'; return; }
-    var r = editor.getBoundingClientRect();
-    root.launcher.style.display = 'block';
-    root.launcher.style.top = Math.max(4, r.top - 34) + 'px';
-    root.launcher.style.left = Math.max(4, r.right - 34) + 'px';
   }
 
   // 返回 { fn, status }；fn 为空时 status 说明原因
@@ -1045,6 +1593,164 @@ function stickerhubLarkBoot(win, doc) {
     return SHL.peekSenderStatus(found, state.sendCache, editor, editorIdentity(editor), editor.isConnected);
   }
 
+  // ---------------------------------------------------------------- native emoji button（七彩图标）
+
+  function editorIn(area) {
+    try { return area.querySelector('.editor-kit-container'); } catch (e) { return null; }
+  }
+
+  // 给每个聊天输入区识别出的原生表情按钮加七彩样式，失效的旧按钮去掉样式
+  function markEmojiButtons() {
+    var hasUpdate = Boolean(pendingUpdate());
+    var next = [];
+    chatAreas().forEach(function (area) {
+      var found = SHL.findEmojiButton(area, editorIn(area), state.emojiSignature);
+      if (found) next.push(found);
+    });
+    root.emojiButtons.forEach(function (old) {
+      if (!next.some(function (n) { return n.node === old.node; })) SHL.setRainbow(old.node, false, false);
+    });
+    next.forEach(function (n) { SHL.setRainbow(n.node, true, hasUpdate); });
+    root.emojiButtons = next;
+  }
+
+  function emojiButtonForDiag() {
+    var editor = currentEditor();
+    var area = editor && editor.closest ? editor.closest(SHL.CHAT_AREA_SEL) : null;
+    var found = area ? SHL.findEmojiButton(area, editor, state.emojiSignature) : null;
+    return { method: found ? found.method : 'none', node: found ? found.node : null, learned: Boolean(state.emojiSignature) };
+  }
+
+  // 捕获阶段记录最近一次点击落在哪里，用于区分聊天输入框表情面板与消息 Reaction 浮层
+  function onDocClick(e) {
+    var t = e.target;
+    if (!t || t.nodeType !== 1) return;
+    if (SHL.isOwnTarget(t, [root.bar, root.overlay])) return;
+    if (root.att && SHL.isOwnTarget(t, [root.att.popup])) {
+      state.lastClick = { kind: 'panel', time: Date.now(), button: null };
+      return;
+    }
+    var area = t.closest && t.closest(SHL.CHAT_AREA_SEL);
+    var editor = area ? editorIn(area) : null;
+    var button = area && !(editor && editor.contains(t)) && t.closest('button, [role="button"]');
+    state.lastClick = button && area.contains(button) ?
+      { kind: 'toolbar', time: Date.now(), button: button, area: area } :
+      { kind: 'other', time: Date.now(), button: null, area: null };
+  }
+
+  // 点工具栏按钮后弹出了聊天表情面板：确认该按钮就是原生表情按钮，记下图标指纹供下次启动直接识别
+  function learnEmojiButton() {
+    var c = state.lastClick;
+    if (!c || c.kind !== 'toolbar' || !c.button || Date.now() - c.time > 3000) return;
+    var area = c.button.closest && c.button.closest(SHL.CHAT_AREA_SEL);
+    if (area && SHL.findEmojiButton(area, editorIn(area), state.emojiSignature)) return;
+    var sig = SHL.iconSignature(c.button);
+    if (!sig || sig === state.emojiSignature) return;
+    state.emojiSignature = sig;
+    save(LS_EMOJI_ICON, sig);
+  }
+
+  // ---------------------------------------------------------------- native emoji panel（二层 Tab 与覆盖层）
+
+  var decisions = typeof win.WeakMap === 'function' ? new win.WeakMap() : null;
+
+  function locateChatPanel() {
+    var areas = chatAreas().map(SHL.rectOf);
+    var list = SHL.describeEmojiPanels(doc, getStyle, areas, 3);
+    for (var i = 0; i < list.length; i++) {
+      var c = list[i];
+      if (!c.root) continue;
+      var kind = decisions && decisions.get(c.root);
+      if (!kind) {
+        kind = SHL.classifyPanel({ reaction: c.reaction, geometry: c.geometry, lastClick: state.lastClick, now: Date.now() });
+        // 'unknown' 可能只是弹出动画未结束，下次再判；确定的结论缓存到该面板卸载为止
+        if (kind !== 'unknown' && decisions) decisions.set(c.root, kind);
+      }
+      if (kind === 'chat') return c;
+    }
+    return null;
+  }
+
+  function onNativeClick() {
+    if (state.overlayOpen) setOverlay(false);
+  }
+
+  var settleTimers = [];
+  function areaInfos() {
+    return chatAreas().map(function (area) { return { node: area, rect: SHL.rectOf(area), editor: editorIn(area) }; });
+  }
+
+  function attach(found) {
+    // 面板绑定的发送目标在挂载前按打开面板的工具栏确定（不随之后的焦点变化）
+    var bound = SHL.bindPanelEditor(found.rect, areaInfos(), state.lastClick, Date.now());
+    root.att = SHL.attachToPanel(
+      { root: found.root, popup: found.popup, scroller: found.scroller },
+      { bar: root.bar, overlay: root.overlay }, getStyle, onNativeClick);
+    root.att.editor = bound;
+    root.scroller = found.scroller;
+    root.senderResolved = false;
+    state.overlayOpen = false;
+    state.searchOpen = false;
+    state.view = 'grid';
+    learnEmojiButton();
+    render();
+    // 飞书定位库可能在弹窗长高后重新定位，稍后再校正几次
+    settleTimers.forEach(clearTimeout);
+    settleTimers = [50, 200, 600].map(function (ms) { return setTimeout(settle, ms); });
+    syncPacks(false);
+  }
+
+  function settle() {
+    if (root.att && SHL.isAttached(root.att)) SHL.settlePanel(root.att, root.scroller);
+  }
+
+  function dropAttachment() {
+    SHL.detachFromPanel(root.att);
+    root.att = null;
+    root.scroller = null;
+    state.overlayOpen = false;
+    state.searchOpen = false;
+  }
+
+  function tick() {
+    markEmojiButtons();
+    var found = locateChatPanel();
+    if (!found) {
+      if (root.att) dropAttachment();
+      return;
+    }
+    if (!root.att || root.att.root !== found.root || !SHL.isAttached(root.att)) {
+      if (root.att) dropAttachment();
+      attach(found);
+    } else {
+      root.scroller = found.scroller;
+      settle();
+    }
+    // 原生表情面板打开时预先解析一次绑定输入框的发送入口
+    if (!root.senderResolved && root.att.editor) root.senderResolved = Boolean(resolveSender(root.att.editor).fn);
+  }
+
+  function setOverlay(open) {
+    state.overlayOpen = open;
+    if (!open) state.searchOpen = false;
+    render();
+    if (open) settle();
+  }
+
+  // 关闭原生表情面板：优先再点一次绑定输入区的原生表情按钮（与用户操作一致），否则发 Escape
+  function closeNativePanel(att) {
+    att.closedBySend = true;
+    var editor = att.editor;
+    var area = editor && editor.closest ? editor.closest(SHL.CHAT_AREA_SEL) : null;
+    var found = area ? SHL.findEmojiButton(area, editor, state.emojiSignature) : null;
+    var btn = found && found.node;
+    if (btn && btn.isConnected && typeof btn.click === 'function') { btn.click(); return; }
+    var target = editor || doc.body;
+    try {
+      target.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
+    } catch (e) { /* ignore */ }
+  }
+
   // ---------------------------------------------------------------- sync
 
   function currentFp() {
@@ -1054,7 +1760,7 @@ function stickerhubLarkBoot(win, doc) {
   function syncPacks(force) {
     var fp = currentFp();
     if (!fp) {
-      state.error = '请先在设置中填写后端地址与 Sync Token';
+      state.error = '请先点右下角 ⚙ 填写后端地址与 Sync Token';
       render();
       return Promise.resolve();
     }
@@ -1089,7 +1795,7 @@ function stickerhubLarkBoot(win, doc) {
       if (!SHL.shouldApplySync(seq, state.syncSeq, fp, currentFp())) return;
       state.cache = { fp: fp, fetchedAt: Date.now(), packs: parsed.packs, latestSidebar: parsed.latestSidebar };
       save(LS_CACHE, state.cache);
-      markLauncher();
+      markEmojiButtons();
       if (state.tab !== TAB_RECENT && !findPack(state.tab)) state.tab = TAB_RECENT;
     }).catch(function (e) {
       if (!SHL.shouldApplySync(seq, state.syncSeq, fp, currentFp())) return;
@@ -1119,10 +1825,10 @@ function stickerhubLarkBoot(win, doc) {
     return SHL.isNewerVersion(cache.latestSidebar, STICKERHUB_LARK_VERSION) ? cache.latestSidebar : '';
   }
 
-  function markLauncher() {
-    if (!root.launcher) return;
+  // 需要提示（红点 / 横幅）的新版本：用户点过「稍后」的版本不再提示
+  function pendingUpdate() {
     var latest = availableUpdate();
-    root.launcher.className = latest && latest !== state.updateDismissed ? 'has-update' : '';
+    return latest && latest !== state.updateDismissed ? latest : '';
   }
 
   function copyUpdateCommand() {
@@ -1137,23 +1843,23 @@ function stickerhubLarkBoot(win, doc) {
       toast('已复制更新命令：粘贴到 Mac「终端」执行，完成后飞书会自动重启', 4500);
     }, function () {
       state.view = 'settings';
-      render();
+      setOverlay(true);
       toast('无法写入剪贴板，请在设置页手动选中并复制更新命令', 4000);
     });
   }
 
   function renderUpdateBanner() {
-    var latest = availableUpdate();
-    if (!latest || latest === state.updateDismissed) return null;
+    var latest = pendingUpdate();
+    if (!latest) return null;
     return el('div', { class: 'shl-update' }, [
-      el('span', { text: '侧边栏有新版本 v' + latest + '（当前 v' + STICKERHUB_LARK_VERSION + '）' }),
+      el('span', { text: '新版本 v' + latest + '（当前 v' + STICKERHUB_LARK_VERSION + '）' }),
       el('button', { class: 'shl-primary', text: '复制更新命令', onclick: copyUpdateCommand }),
       el('button', {
         title: '这个版本先不提示', text: '稍后',
         onclick: function () {
           state.updateDismissed = latest;
           save(LS_UPDATE_DISMISSED, latest);
-          markLauncher();
+          markEmojiButtons();
           render();
         },
       }),
@@ -1172,7 +1878,10 @@ function stickerhubLarkBoot(win, doc) {
 
   var sendFlow = SHL.createSendFlow({
     snapshot: function () {
-      return { fp: currentFp(), server: state.settings.server, token: String(state.settings.token || '').trim() };
+      return {
+        fp: currentFp(), server: state.settings.server, token: String(state.settings.token || '').trim(),
+        panel: root.att, // 点击时所在的面板，用于「发送后关闭」只关这一个
+      };
     },
     currentFp: currentFp,
     upload: uploadItem,
@@ -1184,14 +1893,33 @@ function stickerhubLarkBoot(win, doc) {
   });
 
   // 点击贴纸：asImage=Shift（复制为图片），forceUpload=Alt（忽略已缓存的 key，重新上传）
+  // 发送目标核对：绑定输入框仍在页面上，且其输入区仍在当前面板正下方
+  function checkTarget() {
+    var att = root.att;
+    var editor = att && att.editor;
+    var area = editor && editor.closest ? editor.closest(SHL.CHAT_AREA_SEL) : null;
+    var scroller = root.scroller ? SHL.rectOf(root.scroller) : null;
+    return SHL.sendTargetStatus(att, {
+      attached: SHL.isPanelOpen(att, getStyle),
+      connected: Boolean(editor && editor.isConnected),
+      near: Boolean(area && SHL.isChatPanelGeometry(scroller, [SHL.rectOf(area)])),
+    });
+  }
+
   function sendItem(pack, item, asImage, forceUpload) {
-    var editor = currentEditor();
-    if (!editor) { toast('请先打开一个聊天'); return; }
     if (asImage) { copyAsImage(item, ''); return; }
+    var status = checkTarget();
+    if (status !== 'ok') {
+      toast(status === 'unbound' || status === 'moved'
+        ? '无法确认这个表情面板属于哪个会话：请关闭面板后在目标会话的输入框工具栏重新点开表情按钮'
+        : '表情面板已关闭，请重新点开表情按钮', 4000);
+      return;
+    }
+    var editor = root.att.editor;
     var resolved = resolveSender(editor);
     if (!resolved.fn) {
       toast(resolved.status === 'none'
-        ? '未找到发送入口：请先在要发送的会话中点开一次飞书原生表情面板（😊），再点贴纸'
+        ? '未找到发送入口：请关闭表情面板后重新点开一次，再点贴纸'
         : '无法确认要发送到哪个会话：请先点一下目标会话的输入框，再点贴纸', 4000);
       return;
     }
@@ -1201,8 +1929,12 @@ function stickerhubLarkBoot(win, doc) {
   function afterSend(ctx, pack, item) {
     state.recentStore = { fp: ctx.fp, list: SHL.pushRecent(recentList(), pack.id, item.id) };
     save(LS_RECENT, state.recentStore);
-    if (state.settings.closeAfterSend) setOpen(false);
-    else render();
+    var att = root.att;
+    if (state.settings.closeAfterSend && SHL.shouldClosePanel(ctx, att, SHL.isPanelOpen(att, getStyle))) {
+      closeNativePanel(att);
+    } else {
+      render();
+    }
   }
 
   // 读取原图并经飞书客户端上传，返回 { key, width, height }
@@ -1305,18 +2037,6 @@ function stickerhubLarkBoot(win, doc) {
 
   // ---------------------------------------------------------------- render
 
-  function setOpen(open) {
-    state.open = open;
-    if (!root.panel) return;
-    root.panel.className = open ? 'open' : '';
-    if (open) {
-      render();
-      syncPacks(false);
-    }
-  }
-
-  function toggle() { setOpen(!state.open); }
-
   function img(src, alt) {
     var node = el('img', { alt: alt || '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });
     node.addEventListener('error', function () {
@@ -1327,16 +2047,84 @@ function stickerhubLarkBoot(win, doc) {
     return node;
   }
 
+  function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+
   function render() {
-    if (!root.panel || !state.open) return;
-    var panel = root.panel;
+    if (!root.bar) return;
+    renderBar();
+    root.overlay.className = 'shl-overlay' + (state.overlayOpen ? ' open' : '');
+    if (!state.overlayOpen) return;
+    root.search.className = 'shl-search' + (state.searchOpen && state.view === 'grid' ? ' open' : '');
+    if (root.searchInput.value !== state.query) root.searchInput.value = state.query;
+    clear(root.banner);
+    var banner = state.view === 'grid' ? renderUpdateBanner() : null;
+    if (banner) root.banner.appendChild(banner);
+    renderContent();
+  }
+
+  // 二层 Tab 栏：左侧横向滚动的「最近」+ 各包封面，右侧固定搜索 / 刷新 / 设置
+  function renderBar() {
+    clear(root.tabs);
+    var gridActive = state.overlayOpen && state.view === 'grid' && !state.query;
+    root.tabs.appendChild(el('button', {
+      class: 'shl-tab' + (gridActive && state.tab === TAB_RECENT ? ' active' : ''),
+      title: 'StickerHub · 最近使用', text: '🕘',
+      onclick: function () { openTab(TAB_RECENT); },
+    }));
+    packs().forEach(function (pack) {
+      root.tabs.appendChild(el('button', {
+        class: 'shl-tab' + (gridActive && String(state.tab) === String(pack.id) ? ' active' : ''),
+        title: 'StickerHub · ' + pack.name + '（' + pack.items.length + '）',
+        onclick: function () { openTab(pack.id); },
+      }, [pack.coverUrl ? img(pack.coverUrl, pack.name) : el('span', { text: pack.name.slice(0, 2) })]));
+    });
+    clear(root.tools);
+    root.tools.appendChild(el('button', {
+      class: 'shl-tool' + (state.overlayOpen && state.searchOpen && state.view === 'grid' ? ' active' : ''),
+      title: '搜索 StickerHub 贴纸', text: '🔍', onclick: toggleSearch,
+    }));
+    root.tools.appendChild(el('button', {
+      class: 'shl-tool', title: '刷新同步', text: state.loading ? '…' : '⟳',
+      onclick: function () { syncPacks(true); },
+    }));
+    root.tools.appendChild(el('button', {
+      class: 'shl-tool' + (state.overlayOpen && state.view === 'settings' ? ' active' : '') +
+        (pendingUpdate() ? ' shl-dot' : ''),
+      title: pendingUpdate() ? 'StickerHub 设置（有新版本）' : 'StickerHub 设置', text: '⚙', onclick: toggleSettings,
+    }));
+  }
+
+  function openTab(tab) {
+    state.tab = tab;
+    state.query = '';
+    state.view = 'grid';
+    setOverlay(true);
+  }
+
+  function toggleSearch() {
+    if (state.overlayOpen && state.view === 'grid' && state.searchOpen) {
+      state.searchOpen = false;
+      state.query = '';
+      render();
+      return;
+    }
+    state.view = 'grid';
+    state.searchOpen = true;
+    setOverlay(true);
+    try { root.searchInput.focus(); } catch (e) { /* ignore */ }
+  }
+
+  function toggleSettings() {
+    if (state.overlayOpen && state.view === 'settings') { state.view = 'grid'; render(); return; }
+    state.view = 'settings';
+    setOverlay(true);
+  }
+
+  function renderContent() {
+    var content = root.content;
     root.diag = null;
-    while (panel.firstChild) panel.removeChild(panel.firstChild);
-    if (state.view === 'settings') { panel.appendChild(renderHead(false)); panel.appendChild(renderSettings()); return; }
-    panel.appendChild(renderHead(true));
-    var banner = renderUpdateBanner();
-    if (banner) panel.appendChild(banner);
-    panel.appendChild(renderTabs());
+    clear(content);
+    if (state.view === 'settings') { content.appendChild(renderSettings()); return; }
     var grid = el('div', { class: 'shl-grid' });
     var entries;
     if (state.query) {
@@ -1351,7 +2139,7 @@ function stickerhubLarkBoot(win, doc) {
     else if (state.loading && !packs().length) grid.appendChild(el('div', { class: 'shl-msg', text: '同步中…' }));
     else if (!entries.length) {
       var hint = state.query ? '没有匹配的贴纸' :
-        state.tab === TAB_RECENT ? (packs().length ? '还没有最近使用的贴纸，切换到上方的包选一个吧' :
+        state.tab === TAB_RECENT ? (packs().length ? '还没有最近使用的贴纸，点下方的贴纸包选一个吧' :
           '暂无贴纸包：在 Telegram 机器人登记表情包，并在 Web 控制台启用同步') : '这个包里没有可用的贴纸';
       grid.appendChild(el('div', { class: 'shl-msg', text: hint }));
     }
@@ -1364,50 +2152,7 @@ function stickerhubLarkBoot(win, doc) {
       }, [img(e.item.thumbUrl, e.item.emoji)]);
       grid.appendChild(cell);
     });
-    panel.appendChild(grid);
-  }
-
-  function renderHead(withSearch) {
-    var head = el('div', { class: 'shl-head' });
-    if (withSearch) {
-      var input = el('input', { type: 'search', placeholder: '搜索 emoji 或包名', value: state.query });
-      input.addEventListener('input', function () {
-        state.query = input.value;
-        render();
-        var again = root.panel.querySelector('.shl-head input');
-        if (again) { again.focus(); again.setSelectionRange(again.value.length, again.value.length); }
-      });
-      head.appendChild(input);
-      head.appendChild(el('button', {
-        title: '刷新同步', text: state.loading ? '…' : '⟳', onclick: function () { syncPacks(true); },
-      }));
-    } else {
-      head.appendChild(el('div', { style: 'flex:1;font-weight:600', text: 'StickerHub 设置' }));
-    }
-    head.appendChild(el('button', {
-      title: state.view === 'settings' ? '返回' : '设置',
-      text: state.view === 'settings' ? '←' : '⚙',
-      onclick: function () { state.view = state.view === 'settings' ? 'grid' : 'settings'; render(); },
-    }));
-    head.appendChild(el('button', { title: '关闭（Esc）', text: '✕', onclick: function () { setOpen(false); } }));
-    return head;
-  }
-
-  function renderTabs() {
-    var tabs = el('div', { class: 'shl-tabs' });
-    tabs.appendChild(el('button', {
-      class: 'shl-tab' + (state.tab === TAB_RECENT && !state.query ? ' active' : ''),
-      title: '最近使用', text: '🕘',
-      onclick: function () { state.tab = TAB_RECENT; state.query = ''; render(); },
-    }));
-    packs().forEach(function (pack) {
-      tabs.appendChild(el('button', {
-        class: 'shl-tab' + (String(state.tab) === String(pack.id) && !state.query ? ' active' : ''),
-        title: pack.name + '（' + pack.items.length + '）',
-        onclick: function () { state.tab = pack.id; state.query = ''; render(); },
-      }, [pack.coverUrl ? img(pack.coverUrl, pack.name) : el('span', { text: pack.name.slice(0, 2) })]));
-    });
-    return tabs;
+    content.appendChild(grid);
   }
 
   function renderSettings() {
@@ -1416,11 +2161,14 @@ function stickerhubLarkBoot(win, doc) {
     var token = el('input', { type: 'password', placeholder: '在 Web 控制台签发的 Sync Token', value: state.settings.token || '' });
     var close = el('input', { type: 'checkbox' });
     close.checked = Boolean(state.settings.closeAfterSend);
+    box.appendChild(el('div', { style: 'font-weight:600', text: 'StickerHub 设置' }));
+    var banner = renderUpdateBanner();
+    if (banner) box.appendChild(banner);
     box.appendChild(el('label', { text: '后端地址（只填协议与主机）' }));
     box.appendChild(server);
     box.appendChild(el('label', { text: 'Sync Token' }));
     box.appendChild(token);
-    box.appendChild(el('label', {}, [close, doc.createTextNode(' 发送后自动关闭侧边栏')]));
+    box.appendChild(el('label', {}, [close, doc.createTextNode(' 发送后自动关闭表情面板')]));
     box.appendChild(el('button', {
       class: 'shl-primary', text: '保存并同步',
       onclick: function () {
@@ -1440,21 +2188,22 @@ function stickerhubLarkBoot(win, doc) {
           state.tab = TAB_RECENT;
         }
         state.view = 'grid';
+        render();
         syncPacks(true);
       },
     }));
     box.appendChild(el('div', {
-      style: 'opacity:.7',
+      class: 'shl-hint',
       text: '侧边栏只凭 Sync Token 访问后端，后端无需配置跨域白名单（WEB_CORS_ALLOWED_ORIGINS）。',
     }));
     box.appendChild(el('div', {
-      text: '使用说明：点击贴纸直接发送原生贴纸（首次发送会先经飞书客户端上传，之后复用）；Alt+点击重新上传后发送；' +
-        'Shift+点击把贴纸复制为图片（⌘V 粘贴）。快捷键 ⌥⇧S 开关侧边栏。' +
-        '首次发送若提示未找到发送入口，先点开一次飞书原生表情面板。',
+      text: '使用说明：点输入框工具栏的表情按钮（七彩图标表示 StickerHub 已注入），在表情面板底部的 StickerHub 栏' +
+        '选「最近」或贴纸包；点飞书原生 Tab 回到原生表情。点击贴纸直接发送原生贴纸（首次发送会先经飞书客户端上传，' +
+        '之后复用）；Alt+点击重新上传后发送；Shift+点击把贴纸复制为图片（⌘V 粘贴）。',
     }));
     var latest = availableUpdate();
     box.appendChild(el('div', {
-      style: 'opacity:.6',
+      class: 'shl-hint',
       text: 'StickerHub Lark Sidebar v' + STICKERHUB_LARK_VERSION +
         (latest ? '（后端已提供 v' + latest + '）' : (state.cache && state.cache.latestSidebar ? '（已是最新）' : '')),
     }));
@@ -1475,10 +2224,10 @@ function stickerhubLarkBoot(win, doc) {
   function renderDiagnostics(box) {
     box.appendChild(el('div', { class: 'shl-section', text: '诊断信息' }));
     box.appendChild(el('div', {
-      style: 'opacity:.7',
-      text: '采集飞书界面结构（元素类名、位置、样式、工具栏图标与主题色），用于适配新版飞书。只读，' +
-        '不含聊天内容、昵称、会话名、后端地址、Token 或图片地址。采集原生表情面板时请用「3 秒后采集」，' +
-        '点击后立即点开飞书原生表情面板并切到贴纸页。',
+      class: 'shl-hint',
+      text: '采集飞书界面结构（元素类名、位置、样式、工具栏图标、表情面板外层容器与主题色），用于适配新版飞书。只读，' +
+        '不含聊天内容、昵称、会话名、后端地址、Token 或图片地址。需要采集原生贴纸页时请用「3 秒后采集」，' +
+        '点击后立即切到飞书原生贴纸 Tab。',
     }));
     var delayBtn = el('button', { class: 'shl-primary', onclick: function () { runDiagnostics(3); } });
     var nowBtn = el('button', { text: '立即采集并复制', onclick: function () { runDiagnostics(0); } });
@@ -1494,8 +2243,7 @@ function stickerhubLarkBoot(win, doc) {
     var d = root.diag;
     if (!d) return;
     var busy = diag.countdown > 0;
-    d.delayBtn.textContent = busy ? diag.countdown + ' 秒后采集：请立即点开飞书原生表情面板并切到贴纸页' :
-      '3 秒后采集并复制';
+    d.delayBtn.textContent = busy ? diag.countdown + ' 秒后采集：请立即切到飞书原生贴纸 Tab' : '3 秒后采集并复制';
     d.delayBtn.disabled = busy;
     d.nowBtn.disabled = busy;
     while (d.out.firstChild) d.out.removeChild(d.out.firstChild);
@@ -1503,7 +2251,7 @@ function stickerhubLarkBoot(win, doc) {
     var area = el('textarea', { class: 'shl-diag-out', readonly: 'readonly', spellcheck: 'false' });
     area.value = diag.output;
     area.addEventListener('focus', function () { area.select(); });
-    d.out.appendChild(el('div', { style: 'opacity:.7', text: '无法写入剪贴板，请全选下面的内容复制：' }));
+    d.out.appendChild(el('div', { class: 'shl-hint', text: '无法写入剪贴板，请全选下面的内容复制：' }));
     d.out.appendChild(area);
   }
 
@@ -1511,7 +2259,7 @@ function stickerhubLarkBoot(win, doc) {
     if (diag.countdown > 0) return;
     if (!delaySec) { finishDiagnostics(); return; }
     diag.countdown = delaySec;
-    toast('请立即点开飞书原生表情面板并切到贴纸页', delaySec * 1000);
+    toast('请立即切到飞书原生贴纸 Tab', delaySec * 1000);
     paintDiagnostics();
     diag.timer = setInterval(function () {
       diag.countdown--;
@@ -1533,10 +2281,13 @@ function stickerhubLarkBoot(win, doc) {
       version: STICKERHUB_LARK_VERSION,
       viewport: { width: win.innerWidth, height: win.innerHeight, dpr: win.devicePixelRatio || 1 },
       doc: doc,
-      getStyle: function (node) { return win.getComputedStyle(node); },
+      getStyle: getStyle,
       editors: visibleEditors(),
       editor: editor,
       senderStatus: status,
+      areaRects: chatAreas().map(SHL.rectOf),
+      emojiButton: emojiButtonForDiag(),
+      attached: Boolean(root.att && SHL.isAttached(root.att)),
     });
     return JSON.stringify(report, null, 2);
   }
@@ -1563,17 +2314,6 @@ function stickerhubLarkBoot(win, doc) {
 
   // ---------------------------------------------------------------- wiring
 
-  function onKey(e) {
-    if (e.altKey && e.shiftKey && !e.metaKey && !e.ctrlKey && (e.code === 'KeyS' || e.key === 'S' || e.key === 's')) {
-      if (!currentEditor()) return;
-      e.preventDefault();
-      e.stopPropagation();
-      toggle();
-    } else if (e.key === 'Escape' && state.open) {
-      setOpen(false);
-    }
-  }
-
   function start() {
     if (!doc.body || !doc.head) return false;
     mount();
@@ -1581,28 +2321,21 @@ function stickerhubLarkBoot(win, doc) {
       var ed = e.target && e.target.closest && e.target.closest(EDITOR_SEL);
       if (ed) state.lastEditor = ed;
     }, true);
-    win.addEventListener('keydown', onKey, true);
-    // 原生表情面板打开时（其贴纸格出现）预先解析一次发送入口
+    doc.addEventListener('click', onDocClick, true);
     var pending = false;
-    var nativePanelResolved = false;
-    new win.MutationObserver(function () {
+    var schedule = function () {
       if (pending) return;
       pending = true;
       win.requestAnimationFrame(function () {
         pending = false;
-        placeLauncher();
-        var panelOpen = Boolean(doc.querySelector(NATIVE_STICKER_SEL));
-        if (panelOpen && !nativePanelResolved) {
-          var editor = currentEditor();
-          if (editor) nativePanelResolved = Boolean(resolveSender(editor).fn);
-        } else if (!panelOpen) {
-          nativePanelResolved = false;
-        }
+        tick();
       });
-    }).observe(doc.body, { childList: true, subtree: true });
-    win.addEventListener('resize', placeLauncher);
-    placeLauncher();
-    markLauncher();
+    };
+    // 面板挂载/卸载靠 DOM 变更触发；弹出动画结束、按钮类名被 React 重写等不产生节点变更的情况靠低频轮询兜底
+    new win.MutationObserver(schedule).observe(doc.body, { childList: true, subtree: true });
+    win.setInterval(schedule, POLL_MS);
+    win.addEventListener('resize', schedule);
+    schedule();
     return true;
   }
 

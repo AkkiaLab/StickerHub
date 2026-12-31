@@ -113,7 +113,7 @@ export function LarkSidebarPage() {
                 在「<a href="#/token">Sync Token</a>」页签发令牌。
               </li>
               <li>
-                打开飞书任一聊天，点输入框旁的「贴」按钮（或 ⌥⇧S）→「⚙ 设置」，填入后端地址{" "}
+                打开飞书任一聊天，点输入框工具栏的表情按钮，在表情面板底部 StickerHub 栏点「⚙」，填入后端地址{" "}
                 <code>{origin}</code> 与 Sync Token，点「保存并同步」。
               </li>
               <li>
