@@ -88,7 +88,11 @@ class PackStore:
         return {str(row["tg_file_unique_id"]): _row_to_item(row) for row in rows}
 
     async def upsert_item(self, pack_id: int, item: PackItemRecord) -> None:
-        """写入贴纸条目；用户维护的 is_disabled 在更新时保持不变。"""
+        """写入贴纸条目；用户维护的 is_disabled 在更新时保持不变。
+
+        新值的 feishu_image_key 为空时保留已有 key：侧边栏可能在同步进行中上报了 key，
+        同步开始时读到的旧记录不能把它覆盖掉。
+        """
         now = int(time.time())
         async with self._lock:
             with self._connect() as conn:
@@ -110,7 +114,9 @@ class PackStore:
                         width = excluded.width,
                         height = excluded.height,
                         is_animated = excluded.is_animated,
-                        feishu_image_key = excluded.feishu_image_key,
+                        feishu_image_key = COALESCE(
+                            excluded.feishu_image_key, pack_items.feishu_image_key
+                        ),
                         is_removed = excluded.is_removed,
                         updated_at = excluded.updated_at
                     """,
@@ -307,6 +313,23 @@ class PackStore:
                         AND pack_id IN (SELECT id FROM packs WHERE user_id = ?)
                     """,
                     (int(is_disabled), now, item_id, pack_id, user_id),
+                )
+                conn.commit()
+        return cursor.rowcount > 0
+
+    async def set_item_feishu_key(self, user_id: int, item_id: int, image_key: str) -> bool:
+        """缓存侧边栏上传得到的飞书 key；只更新账号名下、侧边栏可见（启用包内未屏蔽未移除）的条目。"""
+        now = int(time.time())
+        async with self._lock:
+            with self._connect() as conn:
+                cursor = conn.execute(
+                    """
+                    UPDATE pack_items SET feishu_image_key = ?, updated_at = ?
+                    WHERE id = ? AND is_removed = 0 AND is_disabled = 0
+                        AND file_path IS NOT NULL
+                        AND pack_id IN (SELECT id FROM packs WHERE user_id = ? AND is_enabled = 1)
+                    """,
+                    (image_key, now, item_id, user_id),
                 )
                 conn.commit()
         return cursor.rowcount > 0

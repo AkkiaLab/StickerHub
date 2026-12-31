@@ -354,3 +354,35 @@ def test_cancel_during_last_batch_skips_removal(tmp_path: Path) -> None:
 
     asyncio.run(_flow())
     assert _items(tmp_path)["s2"]["is_removed"] == 0
+
+
+def test_resync_without_uploader_keeps_sidebar_reported_key(tmp_path: Path) -> None:
+    """默认不经开放平台上传：侧边栏上报的 key 在重新同步（含重新下载）后保持不变。"""
+    library = _build(tmp_path, None)
+    counter = FetchCounter()
+
+    async def _flow() -> None:
+        await library.initialize()
+        first = await library.sync_pack("telegram", "tg_owner", _remote(counter, ["s1", "s2"]))
+        assert first.upload_failed == 0 and first.status == "ok"
+        user_id = await library._binding_service.get_user_id(  # pylint: disable=protected-access
+            "telegram", "tg_owner"
+        )
+        items = _items(tmp_path)
+        for unique_id in ("s1", "s2"):
+            assert await library.set_item_feishu_key(
+                user_id, items[unique_id]["id"], f"img_v3_fake_{unique_id}"
+            )
+        # 删除 s2 的本地素材，迫使重新下载
+        (
+            default_sticker_storage_dir(str(tmp_path / "stickerhub.db")) / items["s2"]["file_path"]
+        ).unlink()
+        second = await library.sync_pack(
+            "telegram", "tg_owner", _remote(counter, ["s2", "s1"])  # 顺序变化也会触发更新
+        )
+        assert second.upload_failed == 0 and second.updated == 2
+
+    asyncio.run(_flow())
+    items = _items(tmp_path)
+    assert items["s1"]["feishu_image_key"] == "img_v3_fake_s1"
+    assert items["s2"]["feishu_image_key"] == "img_v3_fake_s2"

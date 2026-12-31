@@ -233,7 +233,7 @@ def test_sticker_message_relay_ok_has_no_failure_notice(
 
 def test_relay_failure_message_uses_user_facing_reason() -> None:
     text = _format_relay_failure(UserFacingError("素材过大"), pack_offer=True)
-    assert text.startswith("⚠️ 转发到飞书失败：素材过大") and "/packs" in text
+    assert text.startswith("⚠️ 转发到飞书失败：素材过大") and "飞书侧边栏" in text
 
 
 # ---- 整包登记：飞书故障时素材完整入库，恢复后补传 image_key ----
