@@ -24,6 +24,8 @@
 - `src/stickerhub/adapters/` 仅放平台 SDK、HTTP、I/O 细节。
 - `src/stickerhub/main.py` 仅负责依赖装配与启动。
 - `lark_sidebar/` 是运行在用户 macOS 上的飞书侧边栏注入工具（只用 Python 标准库 + 原生 JS），不属于服务端包，不得从 `src/` 引用；它只读取飞书页面的 React Fiber，不写入 `LarkAPI`/`ShellAPI` 等只读对象，后端地址与 Sync Token 只来自用户本机配置。
+- `lark_sidebar/build_bundle.py` 把注入工具确定性打包为补丁包，Docker 镜像内置（`/app/lark-sidebar`），发版 workflow 从镜像取出同一份产物上传到 GitHub Release；修改 `sidebar.js` 或 `stickerhub_lark.py` 时必须同步提升两者的版本号，侧边栏只按版本号提示更新。
+- 侧边栏不得下载或执行任何远程脚本（包括热更新），更新只提示用户在终端执行本地拼出的安装命令。
 - 扩展能力优先走端口抽象，不要在适配器中堆跨平台硬编码分支。
 
 ## 不可破坏的业务行为
@@ -50,6 +52,7 @@
 - 管理接口只认会话 Cookie，侧边栏同步接口只认 Sync Token，两者不得互通。
 - 所有查询与写入必须带 `user_id` 条件做账号隔离，新增接口需补跨账号访问测试。
 - 令牌、会话与绑定码只存哈希；日志中不得输出明文令牌、密码或带签名的素材 URL。
+- 侧边栏补丁包接口（`/api/lark-sidebar*`）匿名只读、按 IP 限流、不开放跨域；补丁包与安装脚本不得包含任何实例地址或配置。
 - 监听地址、端口、Base URL、注册开关与 CORS 来源只能通过环境变量配置，代码与文档不得写入实际部署的域名或主机。
 
 ## 数据库规则
