@@ -651,9 +651,53 @@ def test_sync_packs_reports_bundled_sidebar_version(tmp_path: Path) -> None:
     assert body["lark_sidebar"] == {"version": bundle.version}
 
 
+def test_lark_sidebar_hot_update_endpoints(tmp_path: Path) -> None:
+    bundle = _bundle(tmp_path)
+    env = _build(tmp_path, lark_sidebar=bundle)
+    anon = TestClient(env.client.app, base_url=BASE_URL)
+
+    meta = anon.get("/api/lark-sidebar/hot")
+    assert meta.status_code == 200
+    assert meta.json() == {
+        "protocol": bundle.hot_protocol,
+        "version": bundle.version,
+        "size": bundle.sidebar_size,
+        "sha256": bundle.sidebar_sha256,
+    }
+    assert meta.headers["cache-control"] == "no-store"
+
+    script = anon.get(f"/api/lark-sidebar/sidebar.js?v={bundle.version}")
+    assert script.status_code == 200
+    assert script.headers["content-type"] == "text/javascript; charset=utf-8"
+    assert script.headers["cache-control"] == "no-store"
+    assert len(script.content) == bundle.sidebar_size
+    assert hashlib.sha256(script.content).hexdigest() == bundle.sidebar_sha256
+    assert f"var STICKERHUB_LARK_VERSION = '{bundle.version}';" in script.text
+    # 与公开源码一致，不含实例地址；不开放跨域
+    assert BASE_URL not in script.text
+    cross = anon.get("/api/lark-sidebar/hot", headers={"Origin": SIDEBAR_ORIGIN})
+    assert "access-control-allow-origin" not in cross.headers
+
+
+def test_lark_sidebar_hot_update_rate_limited(tmp_path: Path) -> None:
+    limits = RateLimits(sidebar_hot_ip=SlidingWindowRateLimiter(2, 60))
+    env = _build(tmp_path, limits=limits, lark_sidebar=_bundle(tmp_path))
+    assert env.client.get("/api/lark-sidebar/hot").status_code == 200
+    assert env.client.get("/api/lark-sidebar/sidebar.js").status_code == 200
+    assert env.client.get("/api/lark-sidebar/hot").status_code == 429
+    # 与补丁包下载分开计数
+    assert env.client.get("/api/lark-sidebar").status_code == 200
+
+
 def test_lark_sidebar_endpoints_404_without_bundle(tmp_path: Path) -> None:
     env = _build(tmp_path)
-    for path in ("/api/lark-sidebar", "/api/lark-sidebar/download", "/api/lark-sidebar/install.sh"):
+    for path in (
+        "/api/lark-sidebar",
+        "/api/lark-sidebar/download",
+        "/api/lark-sidebar/install.sh",
+        "/api/lark-sidebar/hot",
+        "/api/lark-sidebar/sidebar.js",
+    ):
         assert env.client.get(path).status_code == 404
 
 

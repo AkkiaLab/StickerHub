@@ -23,12 +23,19 @@
  * - 发送用的 key 一律去掉首尾空白与引号，否则网关会以 call kite service fail 拒绝。
  * - 后端地址与 Sync Token 只来自本机配置（侧边栏设置，保存在飞书渲染层 localStorage），
  *   脚本内不写死任何域名。
- * - 版本检测只读取同步接口返回的补丁版本号，不下载或执行任何远程脚本；有新版本时提示用户
- *   复制本地拼出的更新命令到终端执行（改写 App 包需要终端的「App 管理」权限，渲染层无法完成）。
+ * - 热更新（渲染层，免终端、免改 App 包）：注入到 lark-api.asar 的本脚本同时是 Loader 与内置兜底版。
+ *   运行中的侧边栏在后台向本机配置的后端固定路径（/api/lark-sidebar/hot 与 /api/lark-sidebar/sidebar.js）
+ *   检查并下载更高版本的 sidebar.js，缓存到 localStorage，下次打开飞书时由内置 Loader 执行；
+ *   未开启热更新、缓存缺失、协议不符或执行出错时运行内置版本（出错的版本记为失败，不再重试）。
+ *   传输安全由用户选择的 HTTP/HTTPS 承担，与同步接口一致；响应中的任何 URL 一律不使用。
+ * - 注入工具本身（Loader）需要更新时，提示用户复制本地拼出的更新命令到终端执行
+ *   （改写 App 包需要终端的「App 管理」权限，渲染层无法完成）。
  *
- * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中启动 UI。
+ * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.5.0';
+var STICKERHUB_LARK_VERSION = '1.6.0';
+// 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
+var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
 
 var SHL = (function () {
@@ -2335,6 +2342,146 @@ var SHL = (function () {
   }
 
 
+
+  // ---------------------------------------------------------------- hot update（热更新）
+
+  var STORAGE_KEYS = { settings: 'stickerhub_lark_settings', hot: 'stickerhub_lark_hot' };
+  var HOT_META_PATH = '/api/lark-sidebar/hot';
+  var HOT_SCRIPT_PATH = '/api/lark-sidebar/sidebar.js';
+  // 注入块上限 640 KiB，远程脚本同样不应超过
+  var HOT_SCRIPT_MAX_BYTES = 640 * 1024;
+  var HOT_VERSION_LINE_RE = /^var STICKERHUB_LARK_VERSION = '(\d+\.\d+\.\d+)';$/m;
+  var HOT_PROTOCOL_LINE_RE = /^var STICKERHUB_LARK_HOT_PROTOCOL = (\d+);$/m;
+
+  // 热更新开关：注入时 --no-hot-update 写入的配置优先；侧边栏设置未显式保存时默认开启
+  function hotUpdateEnabled(settings, config) {
+    if (config && typeof config === 'object' && config.hotUpdate === false) return false;
+    var v = settings && typeof settings === 'object' ? settings.hotUpdate : undefined;
+    return typeof v === 'boolean' ? v : true;
+  }
+
+  // 元信息与脚本只从本机配置的后端固定路径获取
+  function hotMetaUrl(server) {
+    var srv = normalizeServer(server);
+    return srv ? srv + HOT_META_PATH : '';
+  }
+
+  function hotScriptUrl(server, version) {
+    var srv = normalizeServer(server);
+    return srv && VERSION_RE.test(String(version || '')) ? srv + HOT_SCRIPT_PATH + '?v=' + version : '';
+  }
+
+  // 整理 /api/lark-sidebar/hot 的响应：{ protocol, version, size }；其他字段（含任何 URL）一律忽略
+  function parseHotMeta(json) {
+    if (!json || typeof json !== 'object') throw new Error('热更新元信息格式无效');
+    var version = typeof json.version === 'string' ? json.version : '';
+    if (!VERSION_RE.test(version)) throw new Error('热更新元信息版本号无效');
+    var size = json.size;
+    if (typeof size !== 'number' || Math.floor(size) !== size || size <= 0 || size > HOT_SCRIPT_MAX_BYTES) {
+      throw new Error('热更新元信息脚本大小无效');
+    }
+    var protocol = typeof json.protocol === 'number' && Math.floor(json.protocol) === json.protocol ? json.protocol : 0;
+    return { protocol: protocol, version: version, size: size };
+  }
+
+  // 后台检查的下一步：'download' 需要下载；其余为不下载的原因
+  function planHotUpdate(meta, store, server, bundledVersion, protocol) {
+    if (!meta || meta.protocol !== protocol) return 'protocol';
+    if (!isNewerVersion(meta.version, bundledVersion)) return 'not_newer';
+    var srv = normalizeServer(server);
+    var failed = store && typeof store === 'object' ? store.failed : null;
+    if (failed && failed.version === meta.version && store.server === srv) return 'failed_before';
+    if (store && store.server === srv && store.version === meta.version && typeof store.source === 'string') {
+      return 'cached';
+    }
+    return 'download';
+  }
+
+  // UTF-8 字节数（与后端按字节计的 size 对齐）
+  function utf8Length(text) {
+    var n = 0;
+    for (var i = 0; i < text.length; i++) {
+      var c = text.charCodeAt(i);
+      if (c < 0x80) n += 1;
+      else if (c < 0x800) n += 2;
+      else if (c >= 0xd800 && c < 0xdc00 && i + 1 < text.length) { n += 4; i++; } else n += 3;
+    }
+    return n;
+  }
+
+  // 校验下载的脚本与元信息一致（防截断与缓存错位）；通过返回空串，否则返回原因码
+  function validateHotScript(source, meta, protocol) {
+    if (typeof source !== 'string' || !source) return 'empty';
+    if (utf8Length(source) !== meta.size) return 'size_mismatch';
+    var v = HOT_VERSION_LINE_RE.exec(source);
+    if (!v || v[1] !== meta.version) return 'version_mismatch';
+    var p = HOT_PROTOCOL_LINE_RE.exec(source);
+    if (!p || parseInt(p[1], 10) !== protocol) return 'protocol_mismatch';
+    return '';
+  }
+
+  function hotStoreEntry(server, meta, source, protocol, nowMs) {
+    return {
+      server: normalizeServer(server),
+      version: meta.version,
+      protocol: protocol,
+      size: meta.size,
+      fetchedAt: nowMs,
+      source: source,
+    };
+  }
+
+  // 执行失败的版本：丢弃脚本正文，只记录版本与原因，直到后端提供另一个版本才会再次下载
+  function markHotFailed(store, reason, nowMs) {
+    return {
+      server: store && store.server ? store.server : '',
+      failed: { version: store && store.version ? String(store.version) : '', reason: String(reason || ''), at: nowMs },
+    };
+  }
+
+  // 启动时选择要执行的缓存版本：返回 { entry } 或 { reason }
+  function hotCandidate(store, opts) {
+    if (!opts.enabled) return { reason: 'disabled' };
+    if (!store || typeof store !== 'object' || typeof store.source !== 'string' || !store.source) {
+      return { reason: store && store.failed ? 'failed_before' : 'no_cache' };
+    }
+    var srv = normalizeServer(opts.server);
+    if (!srv || store.server !== srv) return { reason: 'server_changed' };
+    if (store.protocol !== opts.protocol) return { reason: 'protocol' };
+    if (!isNewerVersion(store.version, opts.bundledVersion)) return { reason: 'not_newer' };
+    return { entry: store };
+  }
+
+  /*
+   * 执行远程脚本但不启动：脚本末尾的 stickerhubLarkMain 发现 win.__STICKERHUB_LARK_HOT__.pending 时
+   * 只导出 { protocol, version, boot }。形参 module 遮蔽渲染层可能存在的 CommonJS 全局，
+   * 避免远程脚本走单测导出分支。
+   */
+  function evaluateHotScript(source, win, doc) {
+    var slot = { pending: true, exported: null };
+    var had = Object.prototype.hasOwnProperty.call(win, '__STICKERHUB_LARK_HOT__');
+    var prev = win.__STICKERHUB_LARK_HOT__;
+    win.__STICKERHUB_LARK_HOT__ = slot;
+    try {
+      // eslint-disable-next-line no-new-func
+      new Function('module', 'window', 'document', source)(undefined, win, doc);
+    } finally {
+      if (had) win.__STICKERHUB_LARK_HOT__ = prev;
+      else delete win.__STICKERHUB_LARK_HOT__;
+    }
+    var exp = slot.exported;
+    if (!exp || typeof exp.boot !== 'function') throw new Error('热更新脚本未按约定导出启动入口');
+    return exp;
+  }
+
+  // 设置页与诊断用的热更新状态文案
+  function hotStatusText(loader) {
+    var info = loader || {};
+    if (info.source === 'remote') return '当前运行热更新版本 v' + info.running + '（内置 v' + info.bundled + '）';
+    if (info.source === 'fallback') return '热更新版本执行失败，已回退内置版本 v' + info.bundled;
+    return '当前运行内置版本 v' + (info.bundled || '');
+  }
+
   return {
     BAR_HEIGHT: BAR_HEIGHT,
     GRID_COLUMNS: GRID_COLUMNS,
@@ -2434,6 +2581,19 @@ var SHL = (function () {
     nativeRecent: nativeRecent,
     resolveRecent: resolveRecent,
     closeAfterSendEnabled: closeAfterSendEnabled,
+    STORAGE_KEYS: STORAGE_KEYS,
+    hotUpdateEnabled: hotUpdateEnabled,
+    hotMetaUrl: hotMetaUrl,
+    hotScriptUrl: hotScriptUrl,
+    parseHotMeta: parseHotMeta,
+    planHotUpdate: planHotUpdate,
+    utf8Length: utf8Length,
+    validateHotScript: validateHotScript,
+    hotStoreEntry: hotStoreEntry,
+    markHotFailed: markHotFailed,
+    hotCandidate: hotCandidate,
+    evaluateHotScript: evaluateHotScript,
+    hotStatusText: hotStatusText,
     nativeStickerFromTree: nativeStickerFromTree,
     buildNativeStickerPayload: buildNativeStickerPayload,
     NATIVE_STICKER_SEL: NATIVE_STICKER_SEL,
@@ -2449,13 +2609,22 @@ var SHL = (function () {
 
 // ==================================================================== UI（仅飞书渲染层）
 
-function stickerhubLarkBoot(win, doc) {
+// config：注入时写入的配置；热更新脚本由内置 Loader 传入内置版本的配置（远程脚本自身的占位符为 null）
+function stickerhubLarkBoot(win, doc, config) {
   'use strict';
   if (win.__STICKERHUB_LARK__) return;
   win.__STICKERHUB_LARK__ = { version: STICKERHUB_LARK_VERSION };
 
-  var CONFIG = STICKERHUB_LARK_CONFIG || {};
-  var LS_SETTINGS = 'stickerhub_lark_settings';
+  var CONFIG = config || STICKERHUB_LARK_CONFIG || {};
+  // 内置 Loader 记录的运行来源；缺失时（如旧 Loader）视为内置版本
+  var LOADER = win.__STICKERHUB_LARK_LOADER__ || {
+    bundled: STICKERHUB_LARK_VERSION, protocol: STICKERHUB_LARK_HOT_PROTOCOL,
+    source: 'bundled', running: STICKERHUB_LARK_VERSION, reason: '',
+  };
+  var LS_SETTINGS = SHL.STORAGE_KEYS.settings;
+  var LS_HOT = SHL.STORAGE_KEYS.hot;
+  var HOT_FIRST_CHECK_MS = 15 * 1000;
+  var HOT_CHECK_INTERVAL_MS = 6 * 3600 * 1000;
   var LS_CACHE = 'stickerhub_lark_cache';
   var LS_RECENT = 'stickerhub_lark_recent';
   var LS_UPDATE_DISMISSED = 'stickerhub_lark_update_dismissed';
@@ -2981,9 +3150,14 @@ function stickerhubLarkBoot(win, doc) {
   function renderUpdateBanner() {
     var latest = pendingUpdate();
     if (!latest) return null;
+    var ready = hotDownloaded(latest);
     return el('div', { class: 'shl-update' }, [
-      el('span', { text: '新版本 v' + latest + '（当前 v' + STICKERHUB_LARK_VERSION + '）' }),
-      el('button', { class: 'shl-primary', text: '复制更新命令', onclick: copyUpdateCommand }),
+      el('span', {
+        text: ready
+          ? '新版本 v' + latest + ' 已通过热更新下载，重新打开飞书后生效'
+          : '新版本 v' + latest + '（当前 v' + STICKERHUB_LARK_VERSION + '）',
+      }),
+      ready ? null : el('button', { class: 'shl-primary', text: '复制更新命令', onclick: copyUpdateCommand }),
       el('button', {
         title: '这个版本先不提示', text: '稍后',
         onclick: function () {
@@ -2994,6 +3168,165 @@ function stickerhubLarkBoot(win, doc) {
         },
       }),
     ]);
+  }
+
+  // ---------------------------------------------------------------- hot update
+
+  var hot = { busy: false, status: '', latest: '', checkedAt: 0 };
+
+  function hotStore() { return load(LS_HOT, null); }
+
+  // 该版本是否已下载到本机且对应当前后端地址（下次打开飞书生效）
+  function hotDownloaded(version) {
+    var store = hotStore();
+    return Boolean(
+      version && store && typeof store.source === 'string' && store.version === version &&
+      store.server === SHL.normalizeServer(state.settings.server) &&
+      SHL.hotUpdateEnabled(state.settings, CONFIG)
+    );
+  }
+
+  function hotError(code) {
+    var err = new Error(code);
+    err.code = code;
+    return err;
+  }
+
+  var HOT_STATUS_TEXT = {
+    disabled: '热更新已关闭（安全模式）',
+    no_server: '未配置后端地址',
+    protocol: '后端版本需要重新执行终端更新命令才能使用',
+    not_newer: '已是最新',
+    current: '已是最新（正在运行热更新版本）',
+    failed_before: '后端当前版本执行失败过，等待后端提供新版本',
+    cached: '新版本已下载，重新打开飞书后生效',
+    downloaded: '新版本已下载，重新打开飞书后生效',
+    unavailable: '后端未提供热更新',
+    rate_limited: '检查过于频繁，稍后再试',
+    network: '网络请求失败',
+    storage_full: '本地存储空间不足，无法缓存新版本',
+  };
+
+  function hotStatusLine() {
+    if (hot.busy) return '正在检查热更新…';
+    if (!hot.status) return '';
+    var text = HOT_STATUS_TEXT[hot.status] || ('检查失败（' + hot.status + '）');
+    return (hot.latest ? '后端 v' + hot.latest + '：' : '') + text;
+  }
+
+  function hotFetch(url) {
+    return win.fetch(url, { method: 'GET', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' })
+      .then(function (resp) {
+        if (resp.status === 404) throw hotError('unavailable');
+        if (resp.status === 429) throw hotError('rate_limited');
+        if (!resp.ok) throw hotError('http_' + resp.status);
+        return resp;
+      }, function () { throw hotError('network'); });
+  }
+
+  // 后台检查并下载新版本到 localStorage；不执行下载的脚本（下次启动由内置 Loader 执行）
+  function checkHotUpdate(manual) {
+    if (hot.busy) return Promise.resolve();
+    hot.latest = '';
+    var server = SHL.normalizeServer(state.settings.server);
+    var skip = !SHL.hotUpdateEnabled(state.settings, CONFIG) ? 'disabled' : (!server ? 'no_server' : '');
+    if (skip) {
+      hot.status = skip;
+      paintHot();
+      if (manual) toast(hotStatusLine(), 3000);
+      return Promise.resolve();
+    }
+    hot.busy = true;
+    paintHot();
+    var meta = null;
+    return hotFetch(SHL.hotMetaUrl(server)).then(function (resp) {
+      return resp.json();
+    }).then(function (json) {
+      meta = SHL.parseHotMeta(json);
+      hot.latest = meta.version;
+      var store = hotStore();
+      var plan = SHL.planHotUpdate(meta, store, server, LOADER.bundled, LOADER.protocol);
+      if (plan === 'not_newer' && store) {
+        // 后端版本不高于内置版本：清掉旧缓存，避免将来误用
+        try { win.localStorage.removeItem(LS_HOT); } catch (e) { /* ignore */ }
+      }
+      if (plan === 'cached' && LOADER.source === 'remote' && LOADER.running === meta.version) plan = 'current';
+      if (plan !== 'download') { hot.status = plan; return null; }
+      return hotFetch(SHL.hotScriptUrl(server, meta.version)).then(function (resp) {
+        return resp.text();
+      }).then(function (source) {
+        var bad = SHL.validateHotScript(source, meta, LOADER.protocol);
+        if (bad) throw hotError(bad);
+        if (SHL.normalizeServer(state.settings.server) !== server) return;
+        try {
+          win.localStorage.setItem(LS_HOT, JSON.stringify(SHL.hotStoreEntry(server, meta, source, LOADER.protocol, Date.now())));
+        } catch (e) { throw hotError('storage_full'); }
+        hot.status = 'downloaded';
+        toast('StickerHub v' + meta.version + ' 已下载，重新打开飞书后生效', 4000);
+        markEmojiButtons();
+        render();
+      });
+    }).catch(function (e) {
+      hot.status = (e && e.code) || 'invalid_meta';
+    }).then(function () {
+      hot.busy = false;
+      hot.checkedAt = Date.now();
+      paintHot();
+      if (manual && hot.status !== 'downloaded') toast(hotStatusLine(), 3000);
+    });
+  }
+
+  function clearHotCache() {
+    try { win.localStorage.removeItem(LS_HOT); } catch (e) { /* ignore */ }
+    hot.status = '';
+    hot.latest = '';
+    paintHot();
+    toast('已清除下载的热更新版本，重新打开飞书后运行内置版本', 3500);
+  }
+
+  function hotSummary() {
+    var store = hotStore();
+    return {
+      enabled: SHL.hotUpdateEnabled(state.settings, CONFIG),
+      lockedOff: Boolean(CONFIG.hotUpdate === false),
+      source: String(LOADER.source || ''),
+      running: String(LOADER.running || STICKERHUB_LARK_VERSION),
+      bundled: String(LOADER.bundled || ''),
+      protocol: LOADER.protocol,
+      reason: String(LOADER.reason || ''),
+      error: String(LOADER.error || ''),
+      cachedVersion: store && typeof store.source === 'string' ? String(store.version || '') : '',
+      failedVersion: store && store.failed ? String(store.failed.version || '') : '',
+      lastStatus: hot.status,
+    };
+  }
+
+  function paintHot() {
+    var line = root.hotLine;
+    if (!line) return;
+    line.textContent = hotStatusLine();
+    line.style.display = line.textContent ? '' : 'none';
+  }
+
+  function renderHotSettings(box, hotBox) {
+    box.appendChild(el('div', { class: 'shl-section', text: '热更新' }));
+    var locked = CONFIG.hotUpdate === false;
+    if (locked) hotBox.disabled = true;
+    box.appendChild(el('label', {}, [hotBox, doc.createTextNode(' 启用热更新（自动从后端获取新版侧边栏）')]));
+    box.appendChild(el('div', {
+      class: 'shl-hint',
+      text: (locked ? '注入时已用 --no-hot-update 关闭热更新，重新执行更新命令（不带该参数）可再次开启。' :
+        '新版本在后台下载，下次打开飞书生效；关闭即安全模式，只运行注入时的内置版本。热更新版本出错时自动回退内置版本。') +
+        ' ' + SHL.hotStatusText(LOADER) + '。',
+    }));
+    root.hotLine = el('div', { class: 'shl-hint' });
+    box.appendChild(root.hotLine);
+    var store = hotStore();
+    box.appendChild(el('div', { class: 'shl-row' }, [
+      el('button', { text: '检查热更新', onclick: function () { checkHotUpdate(true); } }),
+      store ? el('button', { text: '清除已下载版本', onclick: clearHotCache }) : null,
+    ]));
+    paintHot();
   }
 
   function recentList() { return SHL.recentForConfig(state.recentStore, currentFp()); }
@@ -3336,6 +3669,8 @@ function stickerhubLarkBoot(win, doc) {
     var token = el('input', { type: 'password', placeholder: '在 Web 控制台签发的 Sync Token', value: state.settings.token || '' });
     var close = el('input', { type: 'checkbox' });
     close.checked = SHL.closeAfterSendEnabled(state.settings);
+    var hotBox = el('input', { type: 'checkbox' });
+    hotBox.checked = SHL.hotUpdateEnabled(state.settings, CONFIG);
     box.appendChild(el('div', { style: 'font-weight:600', text: 'StickerHub 设置' }));
     var banner = renderUpdateBanner();
     if (banner) box.appendChild(banner);
@@ -3344,14 +3679,22 @@ function stickerhubLarkBoot(win, doc) {
     box.appendChild(el('label', { text: 'Sync Token' }));
     box.appendChild(token);
     box.appendChild(el('label', {}, [close, doc.createTextNode(' 发送后自动关闭表情面板')]));
+    renderHotSettings(box, hotBox);
     box.appendChild(el('button', {
       class: 'shl-primary', text: '保存并同步',
       onclick: function () {
         var s = SHL.normalizeServer(server.value);
         if (!s) { toast('后端地址无效：只填 http(s)://主机[:端口]'); return; }
         var prevFp = currentFp();
-        state.settings = { server: s, token: String(token.value || '').trim(), closeAfterSend: close.checked };
+        var prevHot = SHL.hotUpdateEnabled(state.settings, CONFIG);
+        var nextSettings = { server: s, token: String(token.value || '').trim(), closeAfterSend: close.checked };
+        // 注入时锁定关闭的情况下保留用户原有选择，不写入被禁用复选框的状态
+        nextSettings.hotUpdate = CONFIG.hotUpdate === false ? state.settings.hotUpdate !== false : hotBox.checked;
+        state.settings = nextSettings;
         save(LS_SETTINGS, state.settings);
+        if (SHL.hotUpdateEnabled(state.settings, CONFIG) !== prevHot) {
+          toast(prevHot ? '已关闭热更新：重新打开飞书后只运行内置版本' : '已开启热更新：新版本下载后重新打开飞书生效', 3500);
+        }
         if (currentFp() !== prevFp) {
           // 地址或凭据变化：丢弃旧账号的缓存、最近记录与进行中的请求结果
           dropCache();
@@ -3380,6 +3723,7 @@ function stickerhubLarkBoot(win, doc) {
     box.appendChild(el('div', {
       class: 'shl-hint',
       text: 'StickerHub Lark Sidebar v' + STICKERHUB_LARK_VERSION +
+        (LOADER.source === 'remote' ? '（热更新，内置 v' + LOADER.bundled + '）' : '') +
         (latest ? '（后端已提供 v' + latest + '）' : (state.cache && state.cache.latestSidebar ? '（已是最新）' : '')),
     }));
     var cmd = SHL.updateCommand(state.settings.server);
@@ -3536,6 +3880,7 @@ function stickerhubLarkBoot(win, doc) {
       nativeClick: state.nativeClick || null,
       runtimeProbe: runtime || null,
     });
+    try { report.hotUpdate = hotSummary(); } catch (e) { report.hotUpdate = { error: 'section_failed' }; }
     return JSON.stringify(report, null, 2);
   }
 
@@ -3603,14 +3948,89 @@ function stickerhubLarkBoot(win, doc) {
     win.setInterval(schedule, POLL_MS);
     win.addEventListener('resize', schedule);
     schedule();
+    win.setTimeout(function () { checkHotUpdate(false); }, HOT_FIRST_CHECK_MS);
+    win.setInterval(function () { checkHotUpdate(false); }, HOT_CHECK_INTERVAL_MS);
     return true;
   }
 
   if (!start()) doc.addEventListener('DOMContentLoaded', start, { once: true });
 }
 
+// ==================================================================== Loader（仅飞书渲染层）
+
+/*
+ * 内置 Loader：注入到 lark-api.asar 的本脚本启动时，若开启热更新且本地缓存了后端提供的更高版本
+ * （后端地址一致、协议一致），先执行缓存版本；缓存缺失、执行出错或未按约定导出时运行内置版本，
+ * 出错的版本记为失败（不再执行，等后端提供新版本）。不发起任何网络请求，下载由运行中的侧边栏完成。
+ */
+function stickerhubLarkLoad(win, doc) {
+  'use strict';
+  if (win.__STICKERHUB_LARK__) return;
+  var config = STICKERHUB_LARK_CONFIG || {};
+  var loader = {
+    bundled: STICKERHUB_LARK_VERSION, protocol: STICKERHUB_LARK_HOT_PROTOCOL,
+    source: 'bundled', running: STICKERHUB_LARK_VERSION, reason: '', error: '',
+  };
+  win.__STICKERHUB_LARK_LOADER__ = loader;
+
+  function read(key) {
+    try {
+      var raw = win.localStorage.getItem(key);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) { return null; }
+  }
+
+  var settings = read(SHL.STORAGE_KEYS.settings) || {};
+  var store = read(SHL.STORAGE_KEYS.hot);
+  var pick = SHL.hotCandidate(store, {
+    enabled: SHL.hotUpdateEnabled(settings, config),
+    server: settings.server || config.defaultServer || '',
+    bundledVersion: STICKERHUB_LARK_VERSION,
+    protocol: STICKERHUB_LARK_HOT_PROTOCOL,
+  });
+  if (pick.entry) {
+    try {
+      var exp = SHL.evaluateHotScript(pick.entry.source, win, doc);
+      if (exp.version !== pick.entry.version || exp.protocol !== STICKERHUB_LARK_HOT_PROTOCOL) {
+        throw new Error('热更新脚本版本或协议与缓存记录不符');
+      }
+      exp.boot(win, doc, config);
+      if (!win.__STICKERHUB_LARK__) throw new Error('热更新脚本没有启动');
+      loader.source = 'remote';
+      loader.running = exp.version;
+      return;
+    } catch (e) {
+      try { delete win.__STICKERHUB_LARK__; } catch (_) { win.__STICKERHUB_LARK__ = undefined; }
+      loader.source = 'fallback';
+      loader.reason = 'exec_error';
+      loader.error = String((e && e.name) || 'Error');
+      try { win.localStorage.setItem(SHL.STORAGE_KEYS.hot, JSON.stringify(SHL.markHotFailed(pick.entry, loader.error, Date.now()))); } catch (_) { /* ignore */ }
+      try { console.error('[StickerHub] 热更新版本执行失败，已回退内置版本', e); } catch (_) { /* ignore */ }
+    }
+  } else {
+    loader.reason = pick.reason;
+  }
+  stickerhubLarkBoot(win, doc, config);
+}
+
+// 被内置 Loader 当作热更新脚本执行时只导出启动入口（协议 1），否则作为 Loader 启动
+function stickerhubLarkMain(win, doc) {
+  var slot = win.__STICKERHUB_LARK_HOT__;
+  if (slot && slot.pending) {
+    slot.pending = false;
+    slot.exported = {
+      protocol: STICKERHUB_LARK_HOT_PROTOCOL,
+      version: STICKERHUB_LARK_VERSION,
+      boot: stickerhubLarkBoot,
+    };
+    return;
+  }
+  stickerhubLarkLoad(win, doc);
+}
+
 if (typeof module === 'object' && module && module.exports) {
   module.exports = SHL;
+  module.exports.stickerhubLarkMain = stickerhubLarkMain;
 } else if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-  stickerhubLarkBoot(window, document);
+  stickerhubLarkMain(window, document);
 }

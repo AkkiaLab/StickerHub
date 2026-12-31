@@ -127,6 +127,32 @@ def test_install_keeps_server_from_previous_state(env) -> None:
     assert b"https://a.example.com" in lark.injected_js(asar_path(app).read_bytes())
 
 
+def test_hot_update_switch_is_persisted_and_written_to_config(env) -> None:
+    app, home = env
+    lark.cmd_install(opts(app, home, server="https://a.example.com"))
+    js = lark.injected_js(asar_path(app).read_bytes())
+    assert b'"hotUpdate"' not in js
+    assert json.loads((home / "state.json").read_text())["hotUpdate"] is True
+
+    lark.cmd_install(opts(app, home, hot_update=False))
+    assert b'"hotUpdate": false' in lark.injected_js(asar_path(app).read_bytes())
+    assert lark.cmd_status(opts(app, home))["hotUpdate"] is False
+
+    # 重注沿用上次的选择，显式 --hot-update 才重新开启
+    lark.cmd_reinject(opts(app, home))
+    assert b'"hotUpdate": false' in lark.injected_js(asar_path(app).read_bytes())
+    lark.cmd_install(opts(app, home, hot_update=True))
+    assert b'"hotUpdate"' not in lark.injected_js(asar_path(app).read_bytes())
+
+
+def test_parse_args_hot_update_flags() -> None:
+    assert lark.parse_args(["install"])[1].hot_update is None
+    assert lark.parse_args(["install", "--no-hot-update"])[1].hot_update is False
+    assert lark.parse_args(["reinject", "--hot-update"])[1].hot_update is True
+    with pytest.raises(SystemExit):
+        lark.parse_args(["install", "--hot-update", "--no-hot-update"])
+
+
 def test_restore_is_byte_exact(env) -> None:
     app, home = env
     original = asar_path(app).read_bytes()

@@ -2346,3 +2346,247 @@ test('diagnostics sender check reads sendStickerMessage only from data propertie
   const peek = /function peekSender\(editor\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(peek.includes('dataOnly: true'));
 });
+
+// ---------------------------------------------------------------- hot update
+
+const fs = require('node:fs');
+const SIDEBAR_PATH = path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js');
+const SIDEBAR_SOURCE = fs.readFileSync(SIDEBAR_PATH, 'utf8');
+const BUNDLED_VERSION = /^var STICKERHUB_LARK_VERSION = '([^']+)';$/m.exec(SIDEBAR_SOURCE)[1];
+// 以下后端地址均为虚构测试数据
+const HOT_SERVER = 'https://sticker.example.test';
+
+function memoryStorage(initial) {
+  const data = new Map(Object.entries(initial || {}));
+  return {
+    getItem: (k) => (data.has(k) ? data.get(k) : null),
+    setItem: (k, v) => { data.set(k, String(v)); },
+    removeItem: (k) => { data.delete(k); },
+    data,
+  };
+}
+
+// 按协议 1 导出启动入口的最小远程脚本（虚构版本）
+function fakeRemote(version, body) {
+  return [
+    `var STICKERHUB_LARK_VERSION = '${version}';`,
+    'var STICKERHUB_LARK_HOT_PROTOCOL = 1;',
+    body || '',
+    'var slot = window.__STICKERHUB_LARK_HOT__;',
+    'slot.pending = false;',
+    `slot.exported = { protocol: 1, version: '${version}', boot: function (w, d, c) {`,
+    `  w.__STICKERHUB_LARK__ = { version: '${version}', config: c, doc: d };`,
+    '} };',
+  ].join('\n');
+}
+
+function hotStoreFor(source, version, extra) {
+  return Object.assign({
+    server: HOT_SERVER, version, protocol: 1, size: SHL.utf8Length(source), fetchedAt: 1, source,
+  }, extra || {});
+}
+
+test('hotUpdateEnabled defaults on, honours settings and injector lock', () => {
+  assert.equal(SHL.hotUpdateEnabled({}, {}), true);
+  assert.equal(SHL.hotUpdateEnabled(null, null), true);
+  assert.equal(SHL.hotUpdateEnabled({ hotUpdate: false }, {}), false);
+  assert.equal(SHL.hotUpdateEnabled({ hotUpdate: true }, {}), true);
+  assert.equal(SHL.hotUpdateEnabled({ hotUpdate: 'no' }, {}), true);
+  assert.equal(SHL.hotUpdateEnabled({ hotUpdate: true }, { hotUpdate: false }), false);
+});
+
+test('hot update URLs only use the configured server and fixed paths', () => {
+  assert.equal(SHL.hotMetaUrl(HOT_SERVER + '/'), HOT_SERVER + '/api/lark-sidebar/hot');
+  assert.equal(SHL.hotMetaUrl('javascript:alert(1)'), '');
+  assert.equal(SHL.hotScriptUrl(HOT_SERVER, '1.6.0'), HOT_SERVER + '/api/lark-sidebar/sidebar.js?v=1.6.0');
+  assert.equal(SHL.hotScriptUrl(HOT_SERVER, '1.6.0&x=1'), '');
+  assert.equal(SHL.hotScriptUrl('', '1.6.0'), '');
+});
+
+test('parseHotMeta keeps protocol/version/size and ignores URLs', () => {
+  const meta = SHL.parseHotMeta({
+    protocol: 1, version: '1.6.0', size: 1234, sha256: 'ab', script: 'https://evil.example.test/x.js',
+  });
+  assert.deepEqual(meta, { protocol: 1, version: '1.6.0', size: 1234 });
+  assert.equal(SHL.parseHotMeta({ version: '1.6.0', size: 1 }).protocol, 0);
+  assert.throws(() => SHL.parseHotMeta(null));
+  assert.throws(() => SHL.parseHotMeta({ protocol: 1, version: '1.6', size: 1 }));
+  assert.throws(() => SHL.parseHotMeta({ protocol: 1, version: '1.6.0', size: 0 }));
+  assert.throws(() => SHL.parseHotMeta({ protocol: 1, version: '1.6.0', size: 1.5 }));
+  assert.throws(() => SHL.parseHotMeta({ protocol: 1, version: '1.6.0', size: 10 * 1024 * 1024 }));
+});
+
+test('planHotUpdate decides whether to download', () => {
+  const meta = { protocol: 1, version: '1.6.0', size: 10 };
+  assert.equal(SHL.planHotUpdate(meta, null, HOT_SERVER, '1.5.0', 1), 'download');
+  assert.equal(SHL.planHotUpdate(Object.assign({}, meta, { protocol: 2 }), null, HOT_SERVER, '1.5.0', 1), 'protocol');
+  assert.equal(SHL.planHotUpdate(meta, null, HOT_SERVER, '1.6.0', 1), 'not_newer');
+  assert.equal(SHL.planHotUpdate(meta, null, HOT_SERVER, '1.7.0', 1), 'not_newer');
+  const cached = { server: HOT_SERVER, version: '1.6.0', source: 'x' };
+  assert.equal(SHL.planHotUpdate(meta, cached, HOT_SERVER, '1.5.0', 1), 'cached');
+  // 换了后端地址、或后端回滚到另一个版本时重新下载
+  assert.equal(SHL.planHotUpdate(meta, cached, 'https://other.example.test', '1.5.0', 1), 'download');
+  assert.equal(SHL.planHotUpdate(Object.assign({}, meta, { version: '1.5.1' }), cached, HOT_SERVER, '1.5.0', 1), 'download');
+  const failed = { server: HOT_SERVER, failed: { version: '1.6.0', reason: 'TypeError', at: 1 } };
+  assert.equal(SHL.planHotUpdate(meta, failed, HOT_SERVER, '1.5.0', 1), 'failed_before');
+  assert.equal(SHL.planHotUpdate(Object.assign({}, meta, { version: '1.6.1' }), failed, HOT_SERVER, '1.5.0', 1), 'download');
+});
+
+test('utf8Length matches Buffer byte length', () => {
+  for (const text of ['abc', '中文贴纸', '😺 emoji', SIDEBAR_SOURCE]) {
+    assert.equal(SHL.utf8Length(text), Buffer.byteLength(text, 'utf8'));
+  }
+});
+
+test('validateHotScript checks size, version line and protocol line', () => {
+  const src = fakeRemote('1.6.0');
+  const meta = { protocol: 1, version: '1.6.0', size: Buffer.byteLength(src) };
+  assert.equal(SHL.validateHotScript(src, meta, 1), '');
+  assert.equal(SHL.validateHotScript('', meta, 1), 'empty');
+  assert.equal(SHL.validateHotScript(src.slice(0, -1), meta, 1), 'size_mismatch');
+  const other = fakeRemote('1.6.1');
+  assert.equal(SHL.validateHotScript(other, Object.assign({}, meta, { size: Buffer.byteLength(other) }), 1), 'version_mismatch');
+  const p2 = src.replace('HOT_PROTOCOL = 1;', 'HOT_PROTOCOL = 2;');
+  assert.equal(SHL.validateHotScript(p2, Object.assign({}, meta, { size: Buffer.byteLength(p2) }), 1), 'protocol_mismatch');
+  // 真实 sidebar.js 本身满足校验
+  const real = { protocol: 1, version: BUNDLED_VERSION, size: Buffer.byteLength(SIDEBAR_SOURCE) };
+  assert.equal(SHL.validateHotScript(SIDEBAR_SOURCE, real, 1), '');
+});
+
+test('hotCandidate only picks an enabled, matching, newer cache', () => {
+  const src = fakeRemote('9.0.0');
+  const store = hotStoreFor(src, '9.0.0');
+  const base = { enabled: true, server: HOT_SERVER, bundledVersion: '1.5.0', protocol: 1 };
+  assert.equal(SHL.hotCandidate(store, base).entry, store);
+  assert.equal(SHL.hotCandidate(store, Object.assign({}, base, { enabled: false })).reason, 'disabled');
+  assert.equal(SHL.hotCandidate(null, base).reason, 'no_cache');
+  assert.equal(SHL.hotCandidate(store, Object.assign({}, base, { server: 'https://other.example.test' })).reason, 'server_changed');
+  assert.equal(SHL.hotCandidate(store, Object.assign({}, base, { protocol: 2 })).reason, 'protocol');
+  assert.equal(SHL.hotCandidate(store, Object.assign({}, base, { bundledVersion: '9.0.0' })).reason, 'not_newer');
+  const failed = SHL.markHotFailed(store, 'TypeError', 5);
+  assert.deepEqual(failed, { server: HOT_SERVER, failed: { version: '9.0.0', reason: 'TypeError', at: 5 } });
+  assert.equal(SHL.hotCandidate(failed, base).reason, 'failed_before');
+});
+
+test('hotStoreEntry normalizes server and keeps the source', () => {
+  const entry = SHL.hotStoreEntry(HOT_SERVER + '/', { version: '1.6.0', size: 3 }, 'abc', 1, 42);
+  assert.deepEqual(entry, { server: HOT_SERVER, version: '1.6.0', protocol: 1, size: 3, fetchedAt: 42, source: 'abc' });
+});
+
+test('evaluateHotScript defines the real sidebar.js without booting it', () => {
+  const win = {};
+  const exp = SHL.evaluateHotScript(SIDEBAR_SOURCE, win, {});
+  assert.equal(exp.version, BUNDLED_VERSION);
+  assert.equal(exp.protocol, 1);
+  assert.equal(typeof exp.boot, 'function');
+  assert.equal(win.__STICKERHUB_LARK__, undefined);
+  assert.equal('__STICKERHUB_LARK_HOT__' in win, false);
+});
+
+test('evaluateHotScript rejects scripts that do not export the boot entry', () => {
+  const win = { __STICKERHUB_LARK_HOT__: 'keep' };
+  assert.throws(() => SHL.evaluateHotScript('var x = 1;', win, {}), /未按约定导出/);
+  assert.equal(win.__STICKERHUB_LARK_HOT__, 'keep');
+  assert.throws(() => SHL.evaluateHotScript('throw new TypeError("boom")', {}, {}), TypeError);
+});
+
+test('hotStatusText describes the running source', () => {
+  assert.match(SHL.hotStatusText({ source: 'remote', running: '1.6.0', bundled: '1.5.0' }), /热更新版本 v1\.6\.0.*内置 v1\.5\.0/);
+  assert.match(SHL.hotStatusText({ source: 'fallback', bundled: '1.5.0' }), /回退内置版本 v1\.5\.0/);
+  assert.match(SHL.hotStatusText({ source: 'bundled', bundled: '1.5.0' }), /内置版本 v1\.5\.0/);
+});
+
+// Loader 端到端：fake window / document（document 没有 body 时内置版本只登记 DOMContentLoaded，不操作 DOM）
+function loaderEnv(storage) {
+  const listeners = [];
+  const doc = { body: null, head: null, addEventListener: (type) => listeners.push(type) };
+  const win = { localStorage: memoryStorage(storage) };
+  return { win, doc, listeners };
+}
+
+function hotStorage(store, settings) {
+  const out = { [SHL.STORAGE_KEYS.settings]: JSON.stringify(settings || { server: HOT_SERVER }) };
+  if (store) out[SHL.STORAGE_KEYS.hot] = JSON.stringify(store);
+  return out;
+}
+
+test('loader boots the bundled version when nothing is cached', () => {
+  const { win, doc, listeners } = loaderEnv(hotStorage(null));
+  SHL.stickerhubLarkMain(win, doc);
+  assert.equal(win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
+  assert.equal(win.__STICKERHUB_LARK_LOADER__.source, 'bundled');
+  assert.equal(win.__STICKERHUB_LARK_LOADER__.reason, 'no_cache');
+  assert.deepEqual(listeners, ['DOMContentLoaded']);
+});
+
+test('loader runs a newer cached version and passes the bundled config', () => {
+  const src = fakeRemote('99.0.0');
+  const { win, doc } = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
+  SHL.stickerhubLarkMain(win, doc);
+  assert.equal(win.__STICKERHUB_LARK__.version, '99.0.0');
+  assert.equal(win.__STICKERHUB_LARK__.doc, doc);
+  assert.deepEqual(win.__STICKERHUB_LARK__.config, {});
+  assert.equal(win.__STICKERHUB_LARK_LOADER__.source, 'remote');
+  assert.equal(win.__STICKERHUB_LARK_LOADER__.running, '99.0.0');
+  assert.equal(win.__STICKERHUB_LARK_LOADER__.bundled, BUNDLED_VERSION);
+});
+
+test('loader ignores the cache when hot update is off (safe mode)', () => {
+  const src = fakeRemote('99.0.0');
+  const { win, doc } = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0'), { server: HOT_SERVER, hotUpdate: false }));
+  SHL.stickerhubLarkMain(win, doc);
+  assert.equal(win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
+  assert.equal(win.__STICKERHUB_LARK_LOADER__.reason, 'disabled');
+});
+
+test('loader falls back to bundled and marks the version failed when the cache throws', () => {
+  const src = fakeRemote('99.0.0', 'throw new TypeError("broken");');
+  const { win, doc } = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
+  const errors = [];
+  const origError = console.error;
+  console.error = (...args) => errors.push(args);
+  try {
+    SHL.stickerhubLarkMain(win, doc);
+  } finally {
+    console.error = origError;
+  }
+  assert.equal(win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
+  assert.equal(win.__STICKERHUB_LARK_LOADER__.source, 'fallback');
+  assert.equal(win.__STICKERHUB_LARK_LOADER__.error, 'TypeError');
+  assert.equal(errors.length, 1);
+  const stored = JSON.parse(win.localStorage.getItem(SHL.STORAGE_KEYS.hot));
+  assert.equal(stored.source, undefined);
+  assert.equal(stored.failed.version, '99.0.0');
+  assert.equal(stored.failed.reason, 'TypeError');
+});
+
+test('loader falls back when the cached script boots nothing or reports another version', () => {
+  const silent = [
+    "var STICKERHUB_LARK_VERSION = '99.0.0';", 'var STICKERHUB_LARK_HOT_PROTOCOL = 1;',
+    "window.__STICKERHUB_LARK_HOT__.exported = { protocol: 1, version: '99.0.0', boot: function () {} };",
+  ].join('\n');
+  for (const src of [silent, fakeRemote('98.0.0')]) {
+    const { win, doc } = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
+    const origError = console.error;
+    console.error = () => {};
+    try {
+      SHL.stickerhubLarkMain(win, doc);
+    } finally {
+      console.error = origError;
+    }
+    assert.equal(win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
+    assert.equal(win.__STICKERHUB_LARK_LOADER__.source, 'fallback');
+  }
+});
+
+test('loader can run the real sidebar.js as a hot update script', () => {
+  // 把真实脚本改成更高版本当作远程版本：应按协议 1 导出并由 Loader 启动
+  const src = SIDEBAR_SOURCE.replace(
+    `var STICKERHUB_LARK_VERSION = '${BUNDLED_VERSION}';`, "var STICKERHUB_LARK_VERSION = '99.0.0';",
+  );
+  const { win, doc, listeners } = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
+  SHL.stickerhubLarkMain(win, doc);
+  assert.equal(win.__STICKERHUB_LARK__.version, '99.0.0');
+  assert.equal(win.__STICKERHUB_LARK_LOADER__.source, 'remote');
+  assert.deepEqual(listeners, ['DOMContentLoaded']);
+});

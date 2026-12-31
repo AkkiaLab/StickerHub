@@ -64,8 +64,9 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 | `PUT /api/sync/items/{item_id}/feishu-key` | `Authorization: Bearer <Sync Token>` | 侧边栏上报经飞书客户端上传得到的 key（`{"image_key": "..."}`，仅字母、数字、`_`、`-`，最长 128）；只能写自己启用包内未屏蔽的贴纸，其他情况一律 404 |
 | `GET /api/media/{item_id}` | 签名 URL / Sync Token / 会话 | 读取素材原图；同步接口返回的 URL 自带短期签名，可直接用于 `<img>` |
 | `GET /api/lark-sidebar`、`/download`、`/install.sh` | 无 | 内置的飞书侧边栏补丁包：版本与 SHA-256、补丁包下载、安装脚本；未内置时返回 404 |
+| `GET /api/lark-sidebar/hot`、`/sidebar.js` | 无 | 侧边栏热更新：元信息（热更新协议版本、版本号、`sidebar.js` 字节数与 SHA-256，不含任何 URL）与 `sidebar.js` 原文；未内置时返回 404 |
 
-`GET /api/sync/packs` 的响应带 `lark_sidebar.version`（后端内置的补丁版本，未内置时为 `null`），侧边栏据此提示更新。侧边栏补丁包接口不需要登录：补丁包内容与本仓库 `lark_sidebar/` 源码一致，不含后端地址、令牌等任何实例配置（后端地址由安装命令参数传入），匿名可下载才能用终端一行命令安装；这些接口按 IP 限流，不开放跨域。
+`GET /api/sync/packs` 的响应带 `lark_sidebar.version`（后端内置的补丁版本，未内置时为 `null`），侧边栏据此提示更新。侧边栏补丁包接口不需要登录：补丁包内容与本仓库 `lark_sidebar/` 源码一致，不含后端地址、令牌等任何实例配置（后端地址由安装命令参数传入），匿名可下载才能用终端一行命令安装；这些接口按 IP 限流（热更新接口单独计数），不开放跨域。
 
 ### Web 控制台（浏览器）
 
@@ -120,7 +121,7 @@ npm run typecheck && npm test && npm run build
 
 **安装**
 
-补丁包随 StickerHub 发版构建：Docker 镜像内置当前版本，GitHub Release 附同一份 `stickerhub-lark-sidebar-<版本>.tar.gz`、`.sha256` 与版本清单 `manifest.json`（版本、文件名、大小、补丁包与安装脚本的 SHA-256）。登录 Web 控制台打开「飞书侧边栏」页，可以看到版本号与 SHA-256、下载补丁包并复制命令。两种安装方式任选其一，**之后的更新、重注、还原请沿用同一种方式**：
+补丁包随 StickerHub 发版构建：Docker 镜像内置当前版本，GitHub Release 附同一份 `stickerhub-lark-sidebar-<版本>.tar.gz`、`.sha256` 与版本清单 `manifest.json`（版本、文件名、大小、补丁包与安装脚本的 SHA-256，以及供热更新的 `sidebar.js` 大小、SHA-256 与热更新协议版本）。登录 Web 控制台打开「飞书侧边栏」页，可以看到版本号与 SHA-256、下载补丁包并复制命令。两种安装方式任选其一，**之后的更新、重注、还原请沿用同一种方式**：
 
 方式一：一行安装（推荐）。复制控制台中已填好当前访问地址的命令，在 Mac 本机终端执行：
 
@@ -151,7 +152,14 @@ python3 stickerhub_lark.py install --server https://sticker.example.com
 
 侧边栏每次同步时读取后端内置的补丁版本；比当前注入的版本新时，七彩表情图标与二层栏的 `⚙` 出现红点，StickerHub 内容区与设置页顶部提示新版本，点「复制更新命令」后粘贴到终端执行即可（即方式一的安装命令，已注入时会更新脚本并保留原有备份），飞书重启后提示消失；「稍后」只隐藏当前这个版本的提示。设置页也会显示当前版本与更新命令。手动安装的用户按方式二下载新版本后重新 `install`。
 
-侧边栏不会下载或执行任何远程脚本，更新命令由本机配置的后端地址在本地拼出；改写 App 包需要终端的「App 管理」权限，所以更新必须在终端执行。修改 `sidebar.js` 或 `stickerhub_lark.py` 时需同步提升两者的版本号（`build_bundle.py` 会校验一致），侧边栏只按版本号判断是否有更新。
+**热更新（v1.6.0 起，默认开启）**：注入的 `sidebar.js` 同时是极简 Loader 与内置兜底版。运行中的侧边栏启动约 15 秒后及之后每 6 小时，向本机配置的后端固定路径 `/api/lark-sidebar/hot` 查询；后端版本高于内置版本且热更新协议一致时，从 `/api/lark-sidebar/sidebar.js` 下载脚本，校验字节数与脚本内的版本号、协议号后缓存到飞书本地 localStorage，**下次打开飞书时**由内置 Loader 执行，不用终端、不用重启改包。传输安全与同步接口一样由所配后端地址的 HTTP/HTTPS 承担；元信息里的任何 URL 一律不使用，脚本只从本机配置的后端拉取。
+
+- 缓存版本执行出错或未按约定导出启动入口时，自动回退内置版本并把该版本记为失败（不再执行，等后端提供另一个版本）；缓存与后端地址绑定，换地址后不再使用；后端版本回退到不高于内置版本时清除缓存
+- 设置页「热更新」：开关（关闭即安全模式，只运行注入时的内置版本，重新打开飞书后生效）、当前运行来源、「检查热更新」与「清除已下载版本」；诊断信息附带热更新状态摘要（不含脚本内容与地址）
+- 注入时加 `--no-hot-update`（如 `sh -s -- --server <后端地址> --no-hot-update`）可在本机彻底关闭热更新，设置页不能再开启；之后的 `install` / `reinject` 沿用该选择，加 `--hot-update` 重新开启；`status` 输出 `hotUpdate`
+- 热更新协议（Loader 与远程脚本之间的约定，`STICKERHUB_LARK_HOT_PROTOCOL`）变化或注入工具本身需要更新时，仍按上面的方式在终端执行更新命令
+
+更新命令由本机配置的后端地址在本地拼出；改写 App 包需要终端的「App 管理」权限，所以注入工具的更新必须在终端执行。修改 `sidebar.js` 或 `stickerhub_lark.py` 时需同步提升两者的版本号（`build_bundle.py` 会校验一致），侧边栏只按版本号判断是否有更新。
 
 **飞书更新后重注、查看状态与还原**
 
