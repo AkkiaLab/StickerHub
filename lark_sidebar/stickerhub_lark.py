@@ -34,7 +34,7 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_JS = os.path.join(HERE, "sidebar.js")
 DEFAULT_HOME = os.path.expanduser("~/.stickerhub-lark")
@@ -727,7 +727,9 @@ def _do_inject(opts: Options, server: str) -> str:
     if not opts.no_restart:
         open_lark(lark.app)
         if is_macos():
-            print("已重启飞书。打开任一聊天，按 ⌥⇧S 或点输入框旁的「贴」按钮打开侧边栏。")
+            print(
+                "已重启飞书。打开任一聊天，点输入框工具栏的表情按钮，在表情面板底部的 StickerHub 栏使用贴纸。"
+            )
     return "injected"
 
 

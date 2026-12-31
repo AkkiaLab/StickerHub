@@ -773,3 +773,366 @@ test('diagnostics UI uses the read-only sender check, never resolveSender', () =
   const peek = /function peekSender\(editor\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(!/sendCache\s*=/.test(peek));
 });
+
+// ---- 原生表情面板融合（假 DOM，几何取自实机诊断：内容区 420×364，底边到聊天输入区 45px） ----
+
+function dom(tag, attrs, children, opts) {
+  const o = opts || {};
+  const node = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    attrs: { ...(attrs || {}) },
+    children: [],
+    parentElement: null,
+    style: {}, // 内联样式（被注入代码改写）
+    computed: o.computed || {}, // 计算样式
+    listeners: [],
+    textContent: o.text || '',
+  };
+  Object.defineProperty(node, 'className', {
+    get: () => node.attrs.class || '',
+    set: (v) => { node.attrs.class = v; },
+  });
+  const tokens = () => String(node.attrs.class || '').split(/\s+/).filter(Boolean);
+  node.classWrites = 0;
+  node.classList = {
+    contains: (c) => tokens().includes(c),
+    add: (c) => { node.classWrites++; if (!tokens().includes(c)) node.attrs.class = tokens().concat(c).join(' '); },
+    remove: (c) => { node.classWrites++; node.attrs.class = tokens().filter((t) => t !== c).join(' '); },
+  };
+  node.getAttribute = (name) => (name in node.attrs ? node.attrs[name] : null);
+  node.getBoundingClientRect = () => {
+    const r = typeof o.rect === 'function' ? o.rect(node) : (o.rect || { x: 0, y: 0, w: 10, h: 10 });
+    return { left: r.x, top: r.y, width: r.w, height: r.h };
+  };
+  Object.defineProperty(node, 'childElementCount', { get: () => node.children.length });
+  node.descendants = () => node.children.flatMap((c) => [c, ...c.descendants()]);
+  node.contains = (other) => other === node || node.descendants().includes(other);
+  node.querySelectorAll = (sel) => node.descendants().filter((n) => matches(n, sel));
+  node.querySelector = (sel) => node.querySelectorAll(sel)[0] || null;
+  node.closest = (sel) => {
+    for (let cur = node; cur; cur = cur.parentElement) if (matches(cur, sel)) return cur;
+    return null;
+  };
+  node.appendChild = (child) => {
+    if (child.parentElement) child.parentElement.removeChild(child);
+    child.parentElement = node;
+    node.children.push(child);
+    return child;
+  };
+  node.removeChild = (child) => {
+    const i = node.children.indexOf(child);
+    if (i === -1) throw new Error('not a child');
+    node.children.splice(i, 1);
+    child.parentElement = null;
+    return child;
+  };
+  node.addEventListener = (type, fn, capture) => node.listeners.push({ type, fn, capture: Boolean(capture) });
+  node.removeEventListener = (type, fn, capture) => {
+    node.listeners = node.listeners.filter((l) => !(l.type === type && l.fn === fn && l.capture === Boolean(capture)));
+  };
+  (children || []).forEach((c) => node.appendChild(c));
+  return node;
+}
+
+// 只模拟捕获阶段：从外到内触发祖先上的捕获监听
+function clickOn(target) {
+  const chain = [];
+  for (let cur = target; cur; cur = cur.parentElement) chain.unshift(cur);
+  const event = { type: 'click', target };
+  chain.forEach((n) => n.listeners.filter((l) => l.type === 'click' && l.capture).forEach((l) => l.fn(event)));
+}
+
+function px2n(v) { return parseFloat(v) || 0; }
+
+/*
+ * 飞书原生表情面板：popup（absolute，按 top 定位）> root > [内容区 .emoji-panel-scroller, 原生底部 Tab 栏]；
+ * 聊天输入区在 y=926。opts.fixedRoot：根容器固定高度（追加节点不会自动长高）；opts.popupClass：外层类名。
+ */
+function emojiPage(opts) {
+  const o = opts || {};
+  const own = (n) => n.attrs['data-stickerhub'];
+  let root;
+  const rootHeight = () => (o.fixedRoot ? (px2n(root.style.height) || 409) : 409 + (root.children.some(own) ? 38 : 0));
+  const popupTop = () => 471 + px2n(popup.style.marginTop);
+  const scroller = dom('div', { class: 'emoji-panel-scroller' }, [
+    dom('div', { class: 'sticker-swipe-wrapper lark__editor--new' }, [
+      dom('div', { class: 'sticker-img-wrapper' }, [dom('img', { src: SECRET_URL, alt: SECRET_NAME })]),
+    ], { rect: () => ({ x: 803, y: popupTop() + 46, w: 840, h: 364 }) }),
+  ], { rect: () => ({ x: 803, y: popupTop() + 46, w: 420, h: 364 }), computed: { overflow: 'hidden auto' } });
+  const tabbar = dom('div', { class: 'emoji-panel-tabs' }, [dom('span', { class: 'tab' }, [], { text: SECRET_TEXT })], {
+    rect: () => ({ x: 803, y: popupTop() + 46 + 364, w: 420, h: 45 }),
+  });
+  root = dom('div', { class: 'emoji-panel-root' }, [scroller, tabbar], {
+    rect: () => ({ x: 803, y: popupTop() + 46 - (rootHeight() - 409), w: 420, h: rootHeight() }),
+    computed: { position: 'static' },
+  });
+  const popup = dom('div', { class: o.popupClass || 'ud__popover' }, [root], {
+    rect: () => ({ x: 803, y: popupTop(), w: 420, h: rootHeight() + 46 }),
+    computed: { position: 'absolute', transform: 'none', marginTop: '0px' },
+  });
+  // 按 top 定位的弹窗：内容变高时向下长；把 root/scroller 的 y 也跟随 popupTop
+  root.getBoundingClientRect = () => {
+    const h = rootHeight();
+    return { left: 803, top: popupTop() + 46, width: 420, height: h };
+  };
+  scroller.getBoundingClientRect = () => ({ left: 803, top: popupTop() + 46, width: 420, height: 364 });
+  const area = dom('div', { class: 'lark__editor--chat' }, [], { rect: { x: 20, y: 926, w: 1219, h: 48 } });
+  const body = dom('body', {}, [popup, area]);
+  const doc = { body, documentElement: dom('html', {}, [body]), querySelectorAll: (sel) => body.querySelectorAll(sel) };
+  return { doc, popup, root, scroller, tabbar, area };
+}
+
+const computedOf = (n) => n.computed;
+const AREA_RECT = { x: 20, y: 926, w: 1219, h: 48 };
+
+test('the chat emoji panel is located from .emoji-panel-scroller with its root and outer popup', () => {
+  const page = emojiPage();
+  const [c] = SHL.describeEmojiPanels(page.doc, computedOf, [AREA_RECT]);
+  assert.equal(c.scroller, page.scroller);
+  assert.equal(c.root, page.root);
+  assert.equal(c.rootDepth, 1);
+  assert.equal(c.popup, page.popup);
+  assert.equal(c.popupDepth, 1);
+  assert.deepEqual(c.rect, { x: 803, y: 517, w: 420, h: 364 });
+  assert.equal(c.geometry, true); // 底边 881 到输入区 926 相距 45px
+  assert.equal(c.reaction, false);
+  assert.equal(SHL.classifyPanel({ ...c, lastClick: { kind: 'toolbar', time: 1000 }, now: 1500 }), 'chat');
+});
+
+test('message reaction popovers and far-away panels are never treated as the chat emoji panel', () => {
+  const reaction = emojiPage({ popupClass: 'message-reaction-popover' });
+  const [c] = SHL.describeEmojiPanels(reaction.doc, computedOf, [AREA_RECT]);
+  assert.equal(c.reaction, true);
+  assert.equal(SHL.classifyPanel({ ...c, now: 0 }), 'reaction');
+  // 输入区上方很远处（如消息列表中间）的面板
+  assert.equal(SHL.isChatPanelGeometry({ x: 803, y: 100, w: 420, h: 364 }, [AREA_RECT]), false);
+  assert.equal(SHL.isChatPanelGeometry({ x: 803, y: 517, w: 420, h: 364 }, [{ x: 0, y: 926, w: 500, h: 48 }]), false);
+  assert.equal(SHL.classifyPanel({ reaction: false, geometry: false, now: 0 }), 'unknown');
+  // 面板打开前最近一次点击在聊天工具栏之外（例如消息上的 Reaction 按钮）
+  const info = { reaction: false, geometry: true, now: 10000 };
+  assert.equal(SHL.classifyPanel({ ...info, lastClick: { kind: 'other', time: 9000 } }), 'reaction');
+  assert.equal(SHL.classifyPanel({ ...info, lastClick: { kind: 'other', time: 1000 } }), 'chat');
+  assert.equal(SHL.classifyPanel({ ...info, lastClick: { kind: 'panel', time: 9000 } }), 'chat');
+  assert.equal(SHL.classifyPanel(null), 'reaction');
+});
+
+test('reaction class names far above the popup do not block injection', () => {
+  const page = emojiPage();
+  let outer = page.popup;
+  for (let i = 0; i < 6; i++) outer = dom('div', { class: i === 5 ? 'app-layout reaction-enabled' : 'lvl' + i }, [outer]);
+  const body = dom('body', {}, [outer, page.area]);
+  const doc = { body, querySelectorAll: (sel) => body.querySelectorAll(sel) };
+  const [c] = SHL.describeEmojiPanels(doc, computedOf, [AREA_RECT]);
+  assert.equal(c.reaction, false);
+  assert.equal(SHL.inReactionContext(page.scroller, 20), true);
+});
+
+test('hidden scrollers and panels without a native tab bar below are skipped', () => {
+  const page = emojiPage();
+  page.scroller.computed.display = 'none';
+  assert.deepEqual(SHL.describeEmojiPanels(page.doc, computedOf, [AREA_RECT]), []);
+  // 外层与内容区一样高（没有包含下方的原生 Tab 栏）时不认作面板根容器
+  const lone = dom('div', { class: 'emoji-panel-scroller' }, [], { rect: { x: 0, y: 0, w: 420, h: 364 } });
+  dom('body', {}, [dom('div', {}, [lone], { rect: { x: 0, y: 0, w: 420, h: 364 } })]);
+  assert.equal(SHL.panelRootOf(lone), null);
+});
+
+function ownNodes() {
+  return {
+    bar: dom('div', { class: 'shl-bar', 'data-stickerhub': 'bar' }, [dom('button', { class: 'shl-tab' })]),
+    overlay: dom('div', { class: 'shl-overlay', 'data-stickerhub': 'overlay' }, [dom('div', { class: 'shl-content' })]),
+  };
+}
+
+test('second-row tab bar is appended under the native tab bar without touching React nodes', () => {
+  const page = emojiPage();
+  const own = ownNodes();
+  const before = page.root.children.slice();
+  let nativeClicks = 0;
+  const att = SHL.attachToPanel({ root: page.root, popup: page.popup, scroller: page.scroller }, own, computedOf,
+    () => { nativeClicks++; });
+  // 原有子节点同一对象、同一顺序保留，StickerHub 节点追加在最后
+  assert.deepEqual(page.root.children.slice(0, 2), before);
+  assert.deepEqual(page.root.children.slice(2), [own.bar, own.overlay]);
+  assert.equal(page.tabbar.parentElement, page.root);
+  assert.equal(SHL.isAttached(att), true);
+  assert.equal(page.root.style.position, 'relative'); // 静态定位的根容器作为覆盖层的定位参照
+  assert.equal(page.root.style.height, undefined); // 根容器会自然长高，不写死高度
+  // 按 top 定位的弹窗向下长了 38px：上移 38px，让底边保持原位（整体向上长高、不遮挡工具栏）
+  assert.equal(page.popup.style.marginTop, '-38px');
+  const pr = page.popup.getBoundingClientRect();
+  assert.equal(pr.top + pr.height, 471 + 455);
+  assert.equal(pr.height, 455 + 38); // 弹窗整体长高 38px，原生内容区仍是 364px
+  assert.equal(page.scroller.getBoundingClientRect().height, 364);
+  // 覆盖层与原生内容区等宽等高
+  assert.equal(own.overlay.style.left, '0px');
+  assert.equal(own.overlay.style.top, '0px');
+  assert.equal(own.overlay.style.width, '420px');
+  assert.equal(own.overlay.style.height, '364px');
+  // 点原生 Tab（或原生贴纸）回调隐藏覆盖层；点 StickerHub 自己的节点不回调
+  clickOn(page.tabbar.children[0]);
+  assert.equal(nativeClicks, 1);
+  clickOn(own.bar.children[0]);
+  clickOn(own.overlay.children[0]);
+  assert.equal(nativeClicks, 1);
+  // 再次校正时已收敛，不会继续位移
+  SHL.settlePanel(att, page.scroller);
+  assert.equal(page.popup.style.marginTop, '-38px');
+
+  SHL.detachFromPanel(att);
+  assert.deepEqual(page.root.children, before);
+  assert.equal(page.root.style.position, undefined);
+  assert.equal(page.popup.style.marginTop, undefined);
+  assert.equal(page.root.listeners.length, 0);
+  clickOn(page.tabbar);
+  assert.equal(nativeClicks, 1);
+  assert.equal(SHL.isAttached(att), false);
+});
+
+test('a fixed-height panel root is grown by exactly the 38px bar', () => {
+  const page = emojiPage({ fixedRoot: true });
+  page.root.style.height = '409px';
+  const att = SHL.attachToPanel({ root: page.root, popup: page.popup, scroller: page.scroller }, ownNodes(),
+    computedOf, () => {});
+  assert.equal(page.root.style.height, '447px');
+  SHL.detachFromPanel(att);
+  assert.equal(page.root.style.height, '409px');
+});
+
+test('panel geometry helpers keep the popup anchored and clamp runaway shifts', () => {
+  assert.equal(SHL.BAR_HEIGHT, 38);
+  assert.equal(SHL.needsRootHeight(409, 447, 38), false);
+  assert.equal(SHL.needsRootHeight(409, 409, 38), true);
+  assert.equal(SHL.nextShift(0, 964, 926), -38);
+  assert.equal(SHL.nextShift(-38, 926, 926), -38);
+  assert.equal(SHL.nextShift(-38, 926.6, 926), -38); // 1px 内的抖动不追
+  assert.equal(SHL.nextShift(-70, 1000, 926), -76); // 定位库与校正互相抵消时最多上移 2 个栏高
+  assert.deepEqual(SHL.overlayBox({ x: 803, y: 479, w: 420, h: 364 }, { x: 803, y: 479, w: 420, h: 447 }),
+    { left: 0, top: 0, width: 420, height: 364 });
+  assert.equal(SHL.overlayBox(null, {}), null);
+  assert.equal(SHL.isOwnTarget(null, []), false);
+});
+
+// 聊天输入区：6 个无标签的图标按钮 + 发送 / 定时发送按钮，图标均为 24×24 单 path（与实机一致）
+function toolbarPage(opts) {
+  const o = opts || {};
+  const icon = (d) => dom('svg', { viewBox: '0 0 24 24' }, [dom('path', { d, fill: 'currentColor' })]);
+  const buttons = ['M1 1h2', 'M2 2h3', 'M3 3h4', 'M4 4h5', 'M5 5h6', o.dupe ? 'M5 5h6' : 'M6 6h7']
+    .map((d, i) => dom('button', { class: 'ud__button ud__button--icon' }, [
+      dom('span', { class: o.hint === i ? 'ud-icon emoji-icon' : 'ud-icon' }, [icon(d)]),
+    ]));
+  const send = dom('div', { class: 'send-button-container' }, [dom('button', { class: 'ud__button' }, [icon('M9 9')])]);
+  const schedule = dom('div', { class: 'schedule-button-container' }, [dom('button', { class: 'ud__button' }, [icon('M8 8')])]);
+  const inner = dom('button', { class: 'mention-chip' });
+  const editor = dom('div', { class: 'editor-kit-container', contenteditable: 'true' }, [inner]);
+  const area = dom('div', { class: 'lark__editor--chat' }, [
+    dom('div', { class: 'toolbar' }, buttons), editor, send, schedule,
+  ]);
+  return { area, editor, buttons, send, schedule, inner };
+}
+
+test('the native emoji button is found by semantic hints or a learned icon signature, never by index', () => {
+  const page = toolbarPage();
+  const list = SHL.toolbarButtonsOf(page.area, page.editor);
+  assert.deepEqual(list, page.buttons); // 跳过输入框内部与发送/定时发送按钮
+  assert.equal(SHL.findEmojiButton(page.area, page.editor, ''), null); // 首次没有任何特征时不猜
+  const sig = SHL.iconSignature(page.buttons[2]);
+  assert.match(sig, /^v1:[0-9a-f]+:1$/);
+  assert.notEqual(sig, SHL.iconSignature(page.buttons[3]));
+  assert.deepEqual(SHL.findEmojiButton(page.area, page.editor, sig), { node: page.buttons[2], method: 'signature' });
+  // 新渲染出的同一图标（新的 DOM 节点）仍能匹配
+  const again = toolbarPage();
+  assert.equal(SHL.findEmojiButton(again.area, again.editor, sig).node, again.buttons[2]);
+  // 指纹命中多个按钮时放弃
+  const dupe = toolbarPage({ dupe: true });
+  assert.equal(SHL.findEmojiButton(dupe.area, dupe.editor, SHL.iconSignature(dupe.buttons[4])), null);
+  // 语义类名（子级 span）恰好命中一个时直接采用
+  const hinted = toolbarPage({ hint: 4 });
+  assert.deepEqual(SHL.findEmojiButton(hinted.area, hinted.editor, sig), { node: hinted.buttons[4], method: 'semantic' });
+  assert.equal(SHL.iconSignature(dom('button')), '');
+  assert.deepEqual(SHL.toolbarButtonsOf(null, null), []);
+});
+
+test('rainbow icon and update dot are applied by class only and without redundant writes', () => {
+  const btn = dom('button', { class: 'ud__button' });
+  SHL.setRainbow(btn, true, false);
+  assert.equal(btn.className, 'ud__button shl-rainbow');
+  const writes = btn.classWrites;
+  SHL.setRainbow(btn, true, false);
+  assert.equal(btn.classWrites, writes); // 已是目标状态时不写，避免触发属性变更
+  SHL.setRainbow(btn, true, true);
+  assert.equal(btn.className, 'ud__button shl-rainbow shl-has-update');
+  SHL.setRainbow(btn, false, true);
+  assert.equal(btn.className, 'ud__button');
+  assert.equal(btn.children.length, 0); // 不改按钮内部结构
+  SHL.setRainbow(null, true, true);
+});
+
+test('panel styles follow native theme variables, a 5-column grid, collapsed search and rainbow scheme 2', () => {
+  const css = SHL.panelCss();
+  assert.equal(SHL.GRID_COLUMNS, 5);
+  assert.ok(css.includes('grid-template-columns:repeat(5,1fr)'));
+  assert.ok(css.includes('.shl-bar{') && css.includes('height:38px'));
+  assert.ok(css.includes('.shl-search{display:none'));
+  assert.ok(css.includes('.shl-search.open{display:flex}'));
+  for (const v of ['--bg-float', '--line-divider-default', '--text-title', '--text-caption', '--fill-hover',
+    '--fill-selected', '--primary-pri-500', '--icon-n2', '--line-border-component', '--text-placeholder']) {
+    assert.ok(new RegExp('var\\(' + v + ',[^)]').test(css), v); // 都带 fallback
+  }
+  assert.equal(SHL.RAINBOW_STOPS.length, 7);
+  assert.ok(css.includes('fill:url(#' + SHL.RAINBOW_ID + ')'));
+  assert.ok(css.includes('linear-gradient(135deg,' + SHL.RAINBOW_STOPS.join(',') + ')'));
+  assert.ok(/\.shl-rainbow::before\{[^}]*opacity:\.16/.test(css)); // 极淡柔光微底
+  assert.ok(/\.shl-rainbow::before\{[^}]*pointer-events:none/.test(css)); // 点击透传
+  assert.ok(css.includes('.shl-rainbow.shl-has-update::after'));
+  assert.ok(!css.includes('shl-launcher'));
+});
+
+test('the floating launcher and the option-shift-S shortcut are gone; settings keep diagnostics', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  for (const gone of ['shl-launcher', 'placeLauncher', '⌥⇧S', "'KeyS'", "text: '贴'", 'shl-panel']) {
+    assert.ok(!js.includes(gone), gone);
+  }
+  const settings = /function renderSettings\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(settings.includes('renderDiagnostics(box)'));
+  assert.ok(/searchOpen: false/.test(js)); // 搜索默认收起
+});
+
+test('diagnostics report emoji panel candidates and the emoji button without leaking content', () => {
+  const page = emojiPage();
+  const tb = toolbarPage();
+  page.area.appendChild(tb.area.children[0]);
+  const btn = page.area.children[0].children[2];
+  const report = SHL.collectDiagnostics({
+    version: '9.9.9', viewport: {}, doc: page.doc, getStyle: computedOf, editors: [], editor: null,
+    areaRects: [AREA_RECT], attached: true,
+    emojiButton: { method: 'signature', node: btn, learned: true },
+  });
+  assert.equal(report.emojiPanel.attached, true);
+  const [c] = report.emojiPanel.candidates;
+  assert.equal(c.rootDepth, 1);
+  assert.equal(c.popupDepth, 1);
+  assert.equal(c.chatGeometry, true);
+  assert.equal(c.reaction, false);
+  assert.equal(c.root.cls, 'emoji-panel-root');
+  assert.deepEqual(c.root.childrenCls, ['div.emoji-panel-scroller', 'div.emoji-panel-tabs']);
+  assert.equal(c.popup.cls, 'ud__popover');
+  assert.equal(c.ancestors[0].cls, 'emoji-panel-scroller');
+  assert.deepEqual(report.emojiButton, {
+    method: 'signature', learned: true, rect: { x: 0, y: 0, w: 10, h: 10 }, parentCls: 'div.toolbar',
+  });
+  const json = JSON.stringify(report);
+  for (const secret of [SECRET_TEXT, SECRET_NAME, SECRET_URL, 'sig=', 'M3 3h4']) assert.ok(!json.includes(secret), secret);
+  const odd = SHL.collectDiagnostics({ version: '1', doc: page.doc, getStyle: computedOf, emojiButton: { method: 'x<y' } });
+  assert.equal(odd.emojiButton.method, 'none');
+  assert.deepEqual(odd.emojiPanel.candidates[0].chatGeometry, false);
+});
+
+test('toolbar diagnostics include the outer wrapper and child structure of each button', () => {
+  const page = chatPage(false);
+  const [emoji] = diagnose(page).toolbarButtons;
+  assert.equal(emoji.parentCls, 'div.toolbar');
+  assert.deepEqual(emoji.childrenCls, ['span.ud-icon']);
+});
