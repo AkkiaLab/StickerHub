@@ -470,8 +470,10 @@ var SHL = (function () {
         return Promise.resolve(onFail(e));
       }
       // afterSend（最近记录、可选关闭面板）只在本次发送确认成功后调用一次：
-      // 异步被拒后的重传成功只由重传那一次调用，失败时不调用
+      // 异步被拒后的重传成功只由重传那一次调用，失败或配置已切换时不调用
+      // 异步成功时配置可能已切换：此时丢弃最近记录、持久化与关窗等全部副作用
       var succeed = function () {
+        if (!live(ctx)) return 'stale';
         deps.afterSend(ctx, pack, item);
         return 'sent';
       };
@@ -966,10 +968,11 @@ var SHL = (function () {
     return 'ok';
   }
 
-  // 「发送后关闭表情面板」：只关闭点击时的那个面板，且它仍打开、还没因本功能关过
-  function shouldClosePanel(ctx, currentAtt, attached) {
+  // 「发送后关闭表情面板」：只关闭点击时的那个面板，且它此刻仍打开（open 由 isPanelOpen 同步得出）、
+  // 还没因本功能关过
+  function shouldClosePanel(ctx, currentAtt, open) {
     var panel = ctx && ctx.panel;
-    return Boolean(panel && panel === currentAtt && attached && !panel.closedBySend);
+    return Boolean(panel && panel === currentAtt && open === true && !panel.closedBySend);
   }
 
   // 页面上所有可见的原生表情面板候选（最多 limit 个），附带定位结果，供注入与诊断共用
@@ -1184,6 +1187,18 @@ var SHL = (function () {
     att.popup.style.marginTop = att.saved.marginTop;
   }
 
+  /*
+   * 面板此刻是否真的仍打开：同步检查根容器与外层弹窗仍在文档中且可见（有尺寸、未 display:none /
+   * visibility:hidden），且 StickerHub 节点仍挂在根容器下。用户关闭面板后到下一帧清理前，
+   * 子节点父级关系仍在，不能只看 isAttached。
+   */
+  function isPanelOpen(att, getStyle) {
+    if (!att || !isAttached(att)) return false;
+    return [att.root, att.popup].every(function (n) {
+      return n && n.isConnected === true && isVisibleNode(n, getStyle);
+    });
+  }
+
   function isAttached(att) {
     return Boolean(att && att.own.bar.parentElement === att.root && att.own.overlay.parentElement === att.root);
   }
@@ -1317,6 +1332,7 @@ var SHL = (function () {
     settlePanel: settlePanel,
     detachFromPanel: detachFromPanel,
     isAttached: isAttached,
+    isPanelOpen: isPanelOpen,
     panelCss: panelCss,
     collectDiagnostics: collectDiagnostics,
     findNativePanel: findNativePanel,
@@ -1884,7 +1900,7 @@ function stickerhubLarkBoot(win, doc) {
     var area = editor && editor.closest ? editor.closest(SHL.CHAT_AREA_SEL) : null;
     var scroller = root.scroller ? SHL.rectOf(root.scroller) : null;
     return SHL.sendTargetStatus(att, {
-      attached: Boolean(att && SHL.isAttached(att)),
+      attached: SHL.isPanelOpen(att, getStyle),
       connected: Boolean(editor && editor.isConnected),
       near: Boolean(area && SHL.isChatPanelGeometry(scroller, [SHL.rectOf(area)])),
     });
@@ -1914,7 +1930,7 @@ function stickerhubLarkBoot(win, doc) {
     state.recentStore = { fp: ctx.fp, list: SHL.pushRecent(recentList(), pack.id, item.id) };
     save(LS_RECENT, state.recentStore);
     var att = root.att;
-    if (state.settings.closeAfterSend && SHL.shouldClosePanel(ctx, att, Boolean(att && SHL.isAttached(att)))) {
+    if (state.settings.closeAfterSend && SHL.shouldClosePanel(ctx, att, SHL.isPanelOpen(att, getStyle))) {
       closeNativePanel(att);
     } else {
       render();

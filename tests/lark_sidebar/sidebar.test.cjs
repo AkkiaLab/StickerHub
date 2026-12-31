@@ -808,6 +808,10 @@ function dom(tag, attrs, children, opts) {
   Object.defineProperty(node, 'childElementCount', { get: () => node.children.length });
   node.descendants = () => node.children.flatMap((c) => [c, ...c.descendants()]);
   node.contains = (other) => other === node || node.descendants().includes(other);
+  // 祖先链顶端是 <html> 才算在文档中
+  Object.defineProperty(node, 'isConnected', {
+    get: () => { let top = node; while (top.parentElement) top = top.parentElement; return top.tagName === 'HTML'; },
+  });
   node.querySelectorAll = (sel) => node.descendants().filter((n) => matches(n, sel));
   node.querySelector = (sel) => node.querySelectorAll(sel)[0] || null;
   node.closest = (sel) => {
@@ -1258,4 +1262,64 @@ test('closing during upload or switching to another panel is never undone by a l
   await Promise.all([a, b]);
   assert.equal(h3.toggles, 1);
   assert.equal(SHL.shouldClosePanel({}, h3.current, true), false);
+});
+
+test('closing after send re-checks synchronously that the panel root is still connected and visible', () => {
+  const page = emojiPage();
+  const att = SHL.attachToPanel({ root: page.root, popup: page.popup, scroller: page.scroller }, ownNodes(),
+    computedOf, () => {});
+  const ctx = { panel: att };
+  assert.equal(SHL.isPanelOpen(att, computedOf), true);
+  assert.equal(SHL.shouldClosePanel(ctx, att, SHL.isPanelOpen(att, computedOf)), true);
+  // 用户已关闭面板：弹窗脱离文档，但下一帧清理尚未执行（att 仍是当前面板，子节点父级关系仍在）
+  page.doc.body.removeChild(page.popup);
+  assert.equal(SHL.isAttached(att), true);
+  assert.equal(page.root.isConnected, false);
+  assert.equal(SHL.isPanelOpen(att, computedOf), false);
+  assert.equal(SHL.shouldClosePanel(ctx, att, SHL.isPanelOpen(att, computedOf)), false);
+  // 弹窗仍在文档中但被隐藏（display:none / visibility:hidden / 尺寸为 0）
+  page.doc.body.appendChild(page.popup);
+  assert.equal(SHL.isPanelOpen(att, computedOf), true);
+  page.popup.computed.display = 'none';
+  assert.equal(SHL.isPanelOpen(att, computedOf), false);
+  page.popup.computed.display = 'block';
+  page.root.computed.visibility = 'hidden';
+  assert.equal(SHL.isPanelOpen(att, computedOf), false);
+  page.root.computed.visibility = 'visible';
+  const rect = page.root.getBoundingClientRect;
+  page.root.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+  assert.equal(SHL.isPanelOpen(att, computedOf), false);
+  page.root.getBoundingClientRect = rect;
+  assert.equal(SHL.isPanelOpen(att, computedOf), true);
+  assert.equal(SHL.shouldClosePanel(ctx, att, 1), false); // 只接受同步检查得出的 true
+  assert.equal(SHL.isPanelOpen(null, computedOf), false);
+  // checkTarget 与关窗共用同步检查
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  assert.ok(/shouldClosePanel\(ctx, att, SHL\.isPanelOpen\(att, getStyle\)\)/.test(js));
+  assert.ok(/attached: SHL\.isPanelOpen\(att, getStyle\)/.test(js));
+});
+
+test('a send that succeeds only after switching from config A to B leaves B untouched', async () => {
+  const h = closeHarness();
+  const pending = deferred();
+  const done = h.flow.send(() => pending.promise, { id: 1 }, { id: 21, key: 'img_v3_a' }, false);
+  h.switchTo('fpB'); // A 已发出、结果未返回时切到 B
+  pending.resolve();
+  assert.equal(await done, 'stale');
+  assert.deepEqual([h.recent, h.toggles, h.open], [[], 0, true]); // 不写最近记录、不持久化、不关窗
+
+  // 重传路径：缓存 key 被拒 → 重新上传 → 再次发送期间切到 B → 成功
+  const h2 = closeHarness();
+  const second = deferred();
+  let calls = 0;
+  const fn = () => { calls += 1; return calls === 1 ? Promise.reject(new Error('kite fail')) : second.promise; };
+  const done2 = h2.flow.send(fn, { id: 1 }, { id: 22, key: 'img_v3_old' }, false);
+  await tick();
+  h2.uploads[0].d.resolve({ key: 'img_v3_fake_new' });
+  await tick();
+  h2.switchTo('fpB');
+  second.resolve();
+  assert.equal(await done2, 'stale');
+  assert.deepEqual([h2.recent, h2.toggles], [[], 0]);
 });
