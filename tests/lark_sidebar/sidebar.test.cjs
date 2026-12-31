@@ -596,7 +596,7 @@ test('diagnostics walks up from the native sticker grid with node summaries', ()
 });
 
 test('ancestor chain is capped and class names are truncated', () => {
-  let node = fakeEl('div', { class: 'leaf ' + 'x'.repeat(300) });
+  let node = fakeEl('div', { class: 'leaf ' + Array.from({ length: 40 }, (_, i) => 'cls' + i).join(' ') });
   for (let i = 0; i < 20; i++) node = fakeEl('div', { class: 'lvl' + i }, [node]);
   let leaf = node;
   while (leaf.children.length) leaf = leaf.children[0];
@@ -767,7 +767,7 @@ test('peekSenderStatus matches resolveSender outcomes without touching the send 
 test('diagnostics UI uses the read-only sender check, never resolveSender', () => {
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
-  const body = /function diagnosticsText\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const body = /function diagnosticsText\(runtime\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(body.includes('peekSender('));
   assert.ok(!body.includes('resolveSender('));
   const peek = /function peekSender\(editor\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
@@ -1541,7 +1541,7 @@ test('recent tab UI wires native capture, remove button and native resend', () =
   assert.ok(remove.includes('ev.stopPropagation()') && remove.includes('SHL.removeRecent('));
   assert.ok(remove.includes('save(LS_RECENT'));
   assert.ok(!remove.includes('sendItem'));
-  const capture = /function recordNativeSticker\(target\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const capture = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(capture.includes('SHL.NATIVE_STICKER_SEL') && capture.includes('SHL.pushRecentEntry('));
   assert.ok(capture.includes('SHL.nativeStickerFromTree(') && capture.includes('SHL.currentRootOf('));
   const placeholder = /function nativeImg\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
@@ -1552,4 +1552,616 @@ test('recent tab UI wires native capture, remove button and native resend', () =
   const css = SHL.panelCss();
   assert.ok(css.includes('.shl-cell:hover .shl-remove{display:block}'));
   assert.ok(/\.shl-remove\{display:none;position:absolute;top:0;right:0/.test(css));
+});
+
+// ---- 设置页诊断扩展：原生贴纸 Fiber 结构与渲染层能力探测（AKKIA-792） ----
+
+const PROBE_SECRET_KEY = 'img_v3_0abcSECRETkey_9z';
+const PROBE_SECRET_URL = 'https://cdn.example.test/secret-path/o.png?token=t0ps3cret';
+
+function secretSticker() {
+  return { image: { origin: { key: PROBE_SECRET_KEY, urls: [PROBE_SECRET_URL], width: 120, height: 120 }, thumbnail: { urls: [PROBE_SECRET_URL] } } };
+}
+
+function visibleCell(cls, fiberNode) {
+  const node = {
+    nodeType: 1, tagName: 'DIV', className: cls, textContent: '私密聊天内容',
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 60, height: 60 }),
+    querySelectorAll: () => [], parentNode: null,
+  };
+  if (fiberNode) node['__reactFiber$probe'] = fiberNode;
+  return node;
+}
+
+// 复现疑似根因：贴纸数据在外层宿主节点之上的组件里（当前实现在第一个外层宿主处停止）
+function outerDataTree(cell) {
+  const hostRoot = fiber(3);
+  hostRoot.stateNode = { current: hostRoot };
+  function StickerItem() {}
+  const item = fiber(0, { data: secretSticker(), index: 3, onClick: () => {} });
+  item.type = StickerItem;
+  const wrap = fiber(5, { className: 'sticker-wrap' }, { nodeType: 1, tagName: 'DIV', className: 'sticker-wrap' });
+  wrap.type = 'div';
+  const host = fiber(5, { className: 'sticker-img-wrapper', children: [{ $$typeof: 1, props: { src: PROBE_SECRET_URL } }] }, cell);
+  host.type = 'div';
+  link(hostRoot, [item]);
+  link(item, [wrap]);
+  link(wrap, [host]);
+  return { hostRoot, host };
+}
+
+function probeDoc(cells) {
+  return { querySelectorAll: (sel) => (sel === '.sticker-img-wrapper' ? cells : []) };
+}
+
+test('native lookup reports why a click was not recorded with the same verdict as nativeStickerFromTree', () => {
+  const cell = cellDom('c');
+  const { hostRoot } = outerDataTree(cell);
+  const r = SHL.nativeStickerLookup(hostRoot, cell);
+  assert.deepEqual([r.reason, r.hasRoot, r.hasPath, r.depth, r.found], ['outer_host', true, true, 1, null]);
+  const trace = {};
+  assert.equal(SHL.nativeStickerFromTree(hostRoot, cell, '', { trace }), null);
+  assert.deepEqual(trace, { reason: 'outer_host', hasRoot: true, hasPath: true });
+  assert.equal(SHL.nativeStickerLookup(null, cell).reason, 'no_root');
+  assert.equal(SHL.nativeStickerLookup(hostRoot, cellDom('gone')).reason, 'no_path');
+  const okTrace = {};
+  const ok = nativeTree([cell], [nativeSticker('img_v3_ok', '')]);
+  assert.equal(SHL.nativeStickerFromTree(ok, cell, '', { trace: okTrace }).key, 'img_v3_ok');
+  assert.equal(okTrace.reason, 'found');
+  const emoji = nativeTree([cell], [{ key: 'SMILE' }]);
+  assert.equal(SHL.nativeStickerLookup(emoji, cell).reason, 'outer_host');
+  const bareRoot = fiber(3);
+  const comp = fiber(0, {});
+  link(bareRoot, [comp]);
+  link(comp, [fiber(5, {}, cell)]);
+  assert.deepEqual([SHL.nativeStickerLookup(bareRoot, cell).reason, SHL.nativeStickerLookup(bareRoot, cell).depth], ['host_root', 2]);
+  const amb = nativeTree([cell], [nativeSticker('img_v3_x', '')]);
+  amb.child.child.memoizedProps.other = nativeSticker('img_v3_y', '');
+  assert.equal(SHL.nativeStickerLookup(amb, cell).reason, 'ambiguous');
+  const deepRoot = fiber(3);
+  let top = fiber(0, {});
+  link(deepRoot, [top]);
+  for (let i = 0; i < 20; i++) { const f = fiber(0, {}); link(top, [f]); top = f; }
+  link(top, [fiber(5, {}, cell)]);
+  assert.equal(SHL.nativeStickerLookup(deepRoot, cell).reason, 'depth_limit');
+});
+
+test('nativeStickerProbe walks 15 committed fibers past outer hosts and only outputs key paths, never values', () => {
+  const cells = [visibleCell('sticker-img-wrapper'), visibleCell('sticker-img-wrapper'), visibleCell('sticker-img-wrapper')];
+  const trees = cells.map((c) => outerDataTree(c));
+  cells.forEach((c, i) => { c['__reactFiber$probe'] = trees[i].host; });
+  const probe = SHL.probeNativeStickers(probeDoc(cells), () => ({ display: 'block' }));
+  assert.equal(probe.selector, '.sticker-img-wrapper');
+  assert.equal(probe.visibleCount, 3);
+  assert.equal(probe.samples.length, 2); // 只取前 2 个样本
+  const s0 = probe.samples[0];
+  assert.equal(s0.source, 'committed');
+  assert.deepEqual(s0.lookup, { stopReason: 'outer_host', hasRoot: true, hasPath: true, foundKey: false });
+  assert.deepEqual(s0.chain.map((n) => [n.depth, n.tag, n.typeName, n.hostTag]), [
+    [0, 5, 'div', 'div'], [1, 5, 'div', 'div'], [2, 0, 'StickerItem', ''], [3, 3, '', ''],
+  ]);
+  assert.equal(s0.chain[1].hostCls, 'sticker-wrap');
+  assert.deepEqual(s0.chain[2].propKeys, ['data', 'index', 'onClick']);
+  assert.deepEqual(s0.chain[2].imageKeyLocations, [
+    { path: 'prop.data.image.origin.key', length: PROBE_SECRET_KEY.length, prefix: 'img_v3', validKey: true },
+  ]);
+  assert.deepEqual(s0.chain[0].imageKeyLocations, []); // children（React 元素）不展开
+  const text = JSON.stringify(probe);
+  for (const leak of [PROBE_SECRET_KEY, 'SECRETkey', PROBE_SECRET_URL, 'cdn.example.test', 't0ps3cret', '私密聊天内容']) {
+    assert.ok(!text.includes(leak), leak);
+  }
+});
+
+test('nativeStickerProbe caps the chain at 15 fibers and falls back to the DOM return chain', () => {
+  const cell = visibleCell('sticker-img-wrapper');
+  const deepRoot = fiber(3);
+  let top = fiber(0, {});
+  link(deepRoot, [top]);
+  for (let i = 0; i < 25; i++) { const f = fiber(0, {}); link(top, [f]); top = f; }
+  const host = fiber(5, {}, cell);
+  link(top, [host]);
+  cell['__reactFiber$probe'] = host;
+  // 根节点没有 FiberRoot：无法确认已提交的树，退回 return 链
+  const probe = SHL.probeNativeStickers(probeDoc([cell]), () => ({}));
+  assert.equal(probe.samples[0].source, 'return');
+  assert.equal(probe.samples[0].lookup.stopReason, 'no_root');
+  assert.equal(probe.samples[0].chain.length, 15);
+  deepRoot.stateNode = { current: deepRoot };
+  const committed = SHL.probeNativeStickers(probeDoc([cell]), () => ({}));
+  assert.equal(committed.samples[0].source, 'committed');
+  assert.equal(committed.samples[0].chain.length, 15);
+  assert.equal(committed.samples[0].lookup.stopReason, 'depth_limit');
+  // 没有 Fiber、没有可见格子
+  const bare = SHL.probeNativeStickers(probeDoc([visibleCell('sticker-img-wrapper')]), () => ({}));
+  assert.deepEqual([bare.samples[0].hasFiber, bare.samples[0].source, bare.samples[0].chain], [false, 'none', []]);
+  const hidden = visibleCell('sticker-img-wrapper');
+  hidden.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+  assert.deepEqual(SHL.probeNativeStickers(probeDoc([hidden]), () => ({})), { selector: '', visibleCount: 0, samples: [] });
+});
+
+test('image key locations mask data-like prop names and bound recursion', () => {
+  const cyclic = { a: {} };
+  cyclic.a.self = cyclic;
+  const locs = SHL.imageKeyLocations({
+    [PROBE_SECRET_KEY]: { key: PROBE_SECRET_KEY },
+    m1234567: { imageKey: 'abc' },
+    list: [{ origin: { key: 'img_v2_x' } }, 1, 2, { key: 'skipped' }],
+    plain: 'img_v3_value_under_any_name',
+    title: '私密聊天内容',
+    cyclic,
+    dom: { nodeType: 1, nodeName: 'DIV', key: 'x' },
+  });
+  assert.deepEqual(locs.map((l) => l.path), [
+    'prop.*.key', 'prop.*.imageKey', 'prop.list[0].origin.key', 'prop.plain',
+  ]);
+  assert.deepEqual(locs[2], { path: 'prop.list[0].origin.key', length: 8, prefix: 'img_v2', validKey: true });
+  assert.ok(!JSON.stringify(locs).includes('img_v3_value') && !JSON.stringify(locs).includes(PROBE_SECRET_KEY));
+  assert.deepEqual(SHL.imageKeyLocations(null), []);
+  const fiberNode = fiber(0, { [PROBE_SECRET_KEY]: 1, 'bad name': 2, ok: 3 });
+  fiberNode.type = { displayName: 'Sticker<script>' };
+  const sum = SHL.summarizeFiber(fiberNode, 4);
+  assert.deepEqual([sum.typeName, sum.propKeys], ['', ['*', 'ok']]);
+});
+
+test('native click summary only keeps selector constants, booleans and known reason codes', () => {
+  const at = 1000;
+  // 只有约定的五个字段：时间、层数等其他数据一律不保存、不导出
+  assert.deepEqual(SHL.summarizeNativeClick({
+    matchedSelector: '.sticker-img-wrapper', hasRoot: true, hasPath: true, stopReason: 'outer_host', foundKey: false,
+    depth: 1, at, key: PROBE_SECRET_KEY, preview: PROBE_SECRET_URL,
+  }), {
+    matchedSelector: '.sticker-img-wrapper', hasRoot: true, hasPath: true, stopReason: 'outer_host', foundKey: false,
+  });
+  const odd = SHL.summarizeNativeClick({ matchedSelector: PROBE_SECRET_URL, stopReason: PROBE_SECRET_KEY });
+  assert.deepEqual(Object.keys(odd), ['matchedSelector', 'hasRoot', 'hasPath', 'stopReason', 'foundKey']);
+  assert.deepEqual([odd.matchedSelector, odd.stopReason], ['', 'error']);
+  assert.equal(SHL.summarizeNativeClick(null), null);
+  // 选择器按优先级匹配，只返回内置常量
+  const target = { closest: (sel) => (sel === '[class*="sticker-item"]' ? { cell: true } : null) };
+  assert.equal(SHL.matchNativeCell(target).selector, '[class*="sticker-item"]');
+  assert.equal(SHL.matchNativeCell({ closest: () => null }), null);
+  assert.equal(SHL.DIAG_NATIVE_CELL_SELECTORS[0], SHL.NATIVE_STICKER_SEL);
+});
+
+test('collectDiagnostics adds nativeStickerProbe with the last click and passes runtimeProbe through', () => {
+  const cell = visibleCell('sticker-img-wrapper');
+  const { host } = outerDataTree(cell);
+  cell['__reactFiber$probe'] = host;
+  const doc = { ...probeDoc([cell]), documentElement: null, body: null };
+  const report = SHL.collectDiagnostics({
+    version: '1.4.2', doc, getStyle: () => ({}), editors: [], editor: null,
+    nativeClick: { matchedSelector: '.sticker-img-wrapper', stopReason: 'outer_host', hasRoot: true, hasPath: true, at: 0 },
+    runtimeProbe: { csp: { meta: [] } },
+  });
+  assert.equal(report.nativeStickerProbe.samples[0].lookup.stopReason, 'outer_host');
+  assert.deepEqual(report.nativeStickerProbe.lastClick, {
+    matchedSelector: '.sticker-img-wrapper', hasRoot: true, hasPath: true, stopReason: 'outer_host', foundKey: false,
+  });
+  assert.deepEqual(report.runtimeProbe, { csp: { meta: [] } });
+  assert.ok(!JSON.stringify(report).includes(PROBE_SECRET_KEY) && !JSON.stringify(report).includes('cdn.example.test'));
+  const none = SHL.collectDiagnostics({ version: '1', doc: probeDoc([]), getStyle: () => ({}), editors: [] });
+  assert.deepEqual([none.nativeStickerProbe.lastClick, none.runtimeProbe], [null, null]);
+});
+
+function fakeProbeEnv(opts) {
+  const o = opts || {};
+  const listeners = {};
+  const win = { Function, setTimeout, clearTimeout };
+  const appended = [];
+  const head = {
+    appendChild(node) {
+      node.parentNode = head;
+      appended.push(node);
+      if (node.textContent && o.inline) new Function('window', node.textContent)(win);
+      if (node.src !== undefined && node.src) {
+        setTimeout(() => {
+          if (o.blob === 'ok') { win.__stickerhub_lark_probe__ = 'blob'; node.onload(); }
+          else if (o.blob === 'error') {
+            (listeners.securitypolicyviolation || []).forEach((fn) => fn({ effectiveDirective: 'script-src-elem', blockedURI: PROBE_SECRET_URL }));
+            node.onerror();
+          }
+        }, 1);
+      }
+    },
+    removeChild(node) { node.parentNode = null; appended.splice(appended.indexOf(node), 1); },
+  };
+  const revoked = [];
+  if (o.blob) {
+    win.Blob = function Blob() {};
+    win.URL = { createObjectURL: () => 'blob:file:///probe', revokeObjectURL: (u) => revoked.push(u) };
+  }
+  const doc = {
+    head,
+    createElement: () => ({ textContent: '', src: '' }),
+    querySelectorAll: () => (o.csp ? [{ getAttribute: (n) => (n === 'http-equiv' ? 'Content-Security-Policy' : o.csp) }] : []),
+    addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
+    removeEventListener: (t, fn) => { listeners[t] = (listeners[t] || []).filter((f) => f !== fn); },
+  };
+  if (o.noFunction) win.Function = function () { const e = new Error('blocked'); e.name = 'EvalError'; throw e; };
+  return { win, doc, appended, revoked, listeners };
+}
+
+function fakeStorage(limit) {
+  const data = new Map();
+  return {
+    data,
+    setItem(k, v) { if (v.length > limit) { const e = new Error('full'); e.name = 'QuotaExceededError'; throw e; } data.set(k, v); },
+    removeItem(k) { data.delete(k); },
+  };
+}
+
+test('runtime probe measures CSP, 200 KB storage and cleans up every artefact', async () => {
+  const env = fakeProbeEnv({ inline: true, blob: 'ok', csp: "script-src 'self'" });
+  env.win.LarkAPI = { openUrl() {}, transport: { callSdkApi() {}, shellOpenExternal: 1 }, version: '8' };
+  const storage = fakeStorage(1e7);
+  const res = await SHL.runRuntimeProbe({ win: env.win, doc: env.doc, storage, windowOpen: SHL.windowOpenOutcome(null), anchorClicks: 2 });
+  assert.deepEqual(res.csp.meta, ["script-src 'self'"]);
+  assert.deepEqual(res.csp.newFunction, { allowed: true, errorName: '' });
+  assert.deepEqual(res.csp.inlineScript, { allowed: true, errorName: '' });
+  assert.deepEqual(res.csp.blobScript, { allowed: true, errorName: '' });
+  assert.deepEqual(res.localStorage200k, { ok: true, errorName: '' });
+  assert.equal(storage.data.size, 0); // 测试键已删除
+  assert.deepEqual(env.appended, []); // 探测脚本已移除
+  assert.deepEqual(env.revoked, ['blob:file:///probe']);
+  assert.ok(!('__stickerhub_lark_probe__' in env.win));
+  assert.deepEqual((env.listeners.securitypolicyviolation || []), []);
+  assert.deepEqual(res.externalLinkApis.LarkAPI.candidates, [
+    { path: 'LarkAPI.openUrl', type: 'function' }, { path: 'LarkAPI.transport.shellOpenExternal', type: 'number' },
+  ]);
+  assert.equal(res.externalLinkApis.ShellAPI.type, 'undefined');
+  assert.deepEqual(res.windowOpenResult, { called: true, returnType: 'null', errorName: '' });
+  assert.equal(res.anchorTestClicks, 2);
+});
+
+test('runtime probe reports blocked scripts, quota errors and missing APIs without leaking URLs', async () => {
+  const env = fakeProbeEnv({ inline: false, blob: 'error', noFunction: true });
+  let called = 0;
+  env.win.ShellAPI = new Proxy({}, {
+    ownKeys: () => { throw new Error('nope'); },
+    get: () => { called++; return undefined; },
+  });
+  const res = await SHL.runRuntimeProbe({ win: env.win, doc: env.doc, storage: fakeStorage(1000) });
+  assert.deepEqual(res.csp.newFunction, { allowed: false, errorName: 'EvalError' });
+  assert.deepEqual(res.csp.inlineScript, { allowed: false, errorName: 'blocked' });
+  assert.deepEqual(res.csp.blobScript, { allowed: false, errorName: 'load_error' });
+  assert.deepEqual(res.csp.violatedDirectives, ['script-src-elem']);
+  assert.deepEqual(res.localStorage200k, { ok: false, errorName: 'QuotaExceededError' });
+  assert.deepEqual(res.externalLinkApis.ShellAPI.candidates, []);
+  assert.equal(res.windowOpenResult, null);
+  assert.ok(!JSON.stringify(res).includes(PROBE_SECRET_URL));
+  // blob 不可用 / 超时
+  const none = await SHL.runRuntimeProbe({ win: fakeProbeEnv({}).win, doc: fakeProbeEnv({}).doc, storage: null });
+  assert.deepEqual(none.csp.blobScript, { allowed: false, errorName: 'unsupported' });
+  assert.deepEqual(none.localStorage200k, { ok: false, errorName: 'unavailable' });
+  const slow = fakeProbeEnv({ blob: 'never' });
+  const timed = await SHL.runRuntimeProbe({ win: slow.win, doc: slow.doc, storage: null, blobTimeoutMs: 5 });
+  assert.deepEqual(timed.csp.blobScript, { allowed: false, errorName: 'timeout' });
+  assert.deepEqual(slow.appended, []);
+  // 页面对象缺失时逐项降级为异常名，不抛出、不中断
+  const broken = await SHL.runRuntimeProbe({ win: {}, doc: null, storage: null });
+  assert.deepEqual(broken.csp.inlineScript, { allowed: false, errorName: 'TypeError' });
+  assert.deepEqual(broken.csp.blobScript, { allowed: false, errorName: 'unsupported' });
+  assert.deepEqual(broken.csp.meta, []);
+});
+
+test('external API enumeration is read-only, never calls functions and masks odd names', () => {
+  let calls = 0;
+  const spy = () => { calls++; };
+  const win = { LarkAPI: { openExternal: spy, [PROBE_SECRET_URL]: spy, nested: { deeper: { browserOpen: spy, more: { linkX: spy } } } } };
+  const out = SHL.probeExternalApis(win);
+  assert.deepEqual(out.LarkAPI.candidates.map((c) => c.path), ['LarkAPI.openExternal', 'LarkAPI.nested.deeper.browserOpen']);
+  assert.equal(calls, 0);
+  assert.ok(!JSON.stringify(out).includes('cdn.example.test'));
+  const throwing = { get LarkAPI() { throw new Error('x'); } };
+  assert.equal(SHL.probeExternalApis(throwing).LarkAPI.type, 'accessor'); // window 上的 getter 也不执行
+});
+
+test('external link tests only target the configured backend root or example.com, never a token', () => {
+  assert.equal(SHL.externalTestUrl('https://sticker.example.com/'), 'https://sticker.example.com/');
+  assert.equal(SHL.externalTestUrl('https://sticker.example.com/api?token=abc'), 'https://example.com');
+  assert.equal(SHL.externalTestUrl(''), 'https://example.com');
+  assert.equal(SHL.externalTestUrl('javascript:alert(1)'), 'https://example.com');
+  assert.deepEqual(SHL.windowOpenOutcome({}, null), { called: true, returnType: 'object', errorName: '' });
+  const err = new Error('denied: ' + PROBE_SECRET_URL);
+  err.name = 'SecurityError';
+  assert.deepEqual(SHL.windowOpenOutcome(undefined, err), { called: true, returnType: 'throws', errorName: 'SecurityError' });
+  const odd = new Error('x');
+  odd.name = 'Bad Name <x>';
+  assert.equal(SHL.windowOpenOutcome(undefined, odd).errorName, 'Error');
+});
+
+test('settings diagnostics wire the external link tests, async probe and native click trace', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const render = /function renderDiagnostics\(box\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(render.includes("target: '_blank'") && render.includes("rel: 'noopener noreferrer'"));
+  assert.ok(render.includes('SHL.externalTestUrl(state.settings.server)'));
+  assert.ok(render.includes('测试 <a> 打开浏览器') && render.includes('测试 window.open'));
+  const open = /function testWindowOpen\(url\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(open.includes("win.open(url, '_blank', 'noopener,noreferrer')"));
+  assert.ok(open.includes('SHL.windowOpenOutcome('));
+  const text = /function diagnosticsText\(runtime\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(text.includes('nativeClick: state.nativeClick') && text.includes('runtimeProbe: runtime'));
+  assert.ok(!text.includes('state.settings')); // 不把后端地址与 Token 放进诊断
+  const capture = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(capture.includes('{ trace: lookup }') && capture.includes("'outside_popup'") && capture.includes("'no_config'"));
+  // 内存里只保存五字段摘要，查找过程的临时数据留在局部变量
+  assert.ok(/state\.nativeClick = SHL\.summarizeNativeClick\(\{[\s\S]*?\}\);/.test(capture));
+  assert.ok(!/state\.nativeClick = (lookup|trace)\b/.test(capture) && !capture.includes('Date.now()'));
+});
+
+test('probes never run getters on Fiber props or LarkAPI while enumerating', () => {
+  let calls = 0;
+  const trap = () => { calls++; return { image: { origin: { key: PROBE_SECRET_KEY } } }; };
+  const props = { data: {}, index: 1 };
+  Object.defineProperty(props, 'sticker', { get: trap, enumerable: true });
+  Object.defineProperty(props, 'imageKey', { get: () => { calls++; return PROBE_SECRET_KEY; }, enumerable: true });
+  Object.defineProperty(props.data, 'image', { get: trap, enumerable: true });
+  Object.defineProperty(props.data, '$$typeof', { get: () => { calls++; return undefined; }, enumerable: false });
+  const cell = visibleCell('sticker-img-wrapper');
+  const hostRoot = fiber(3);
+  hostRoot.stateNode = { current: hostRoot };
+  const comp = fiber(0, props);
+  comp.type = Object.defineProperty(function Item() {}, 'displayName', { get: () => { calls++; return 'X'; } });
+  const host = fiber(5, {}, cell);
+  link(hostRoot, [comp]);
+  link(comp, [host]);
+  cell['__reactFiber$probe'] = host;
+  const probe = SHL.probeNativeStickers(probeDoc([cell]), () => ({}));
+  assert.equal(calls, 0);
+  const layer = probe.samples[0].chain[1];
+  assert.deepEqual(layer.propKeys, ['data', 'index', 'sticker', 'imageKey']);
+  assert.deepEqual(layer.imageKeyLocations, [{ path: 'prop.imageKey', accessor: true }]);
+  assert.equal(layer.typeName, 'Item');
+  assert.equal(probe.samples[0].lookup.stopReason, 'host_root'); // 诊断查找只看数据属性
+  // 记录路径（非诊断）照常读取数据，行为不变
+  const plain = nativeTree([cellDom('p')], [nativeSticker('img_v3_plain', '')]);
+  assert.equal(SHL.nativeStickerLookup(plain, plain.child.child.child.stateNode).reason, 'found');
+
+  let apiCalls = 0;
+  const api = { transport: {} };
+  Object.defineProperty(api, 'openUrl', { get: () => { apiCalls++; return () => {}; }, enumerable: true });
+  Object.defineProperty(api.transport, 'shellLink', { get: () => { apiCalls++; return {}; }, enumerable: true });
+  Object.defineProperty(api.transport, 'nodeType', { get: () => { apiCalls++; return 1; } });
+  const win = { LarkAPI: api };
+  Object.defineProperty(win, 'ShellAPI', { get: () => { apiCalls++; return {}; } });
+  const out = SHL.probeExternalApis(win);
+  assert.equal(apiCalls, 0);
+  assert.deepEqual(out.LarkAPI.candidates, [
+    { path: 'LarkAPI.openUrl', type: 'accessor' }, { path: 'LarkAPI.transport.shellLink', type: 'accessor' },
+  ]);
+  assert.equal(out.ShellAPI.type, 'accessor');
+});
+
+test('class names drop tokens carrying keys, URLs or long ids in the full diagnostics JSON', () => {
+  const dirty = 'sticker-img-wrapper ' + PROBE_SECRET_KEY + ' ' + PROBE_SECRET_URL + ' bg-[url(https://x.example.test/a.png)] ' +
+    'id-12345678 css-1a2b3c _wrap_x9';
+  const cell = visibleCell(dirty);
+  const { hostRoot, host } = outerDataTree(cell);
+  host.child = null;
+  const wrapDom = hostRoot.child.child.stateNode;
+  wrapDom.className = 'sticker-wrap ' + PROBE_SECRET_URL + ' img_v2_abcdef';
+  cell['__reactFiber$probe'] = host;
+  const probe = SHL.probeNativeStickers(probeDoc([cell]), () => ({}));
+  assert.equal(probe.samples[0].cellCls, 'sticker-img-wrapper css-1a2b3c _wrap_x9');
+  assert.equal(probe.samples[0].chain[0].hostCls, 'sticker-img-wrapper css-1a2b3c _wrap_x9');
+  assert.equal(probe.samples[0].chain[1].hostCls, 'sticker-wrap');
+  const doc = { ...probeDoc([cell]), documentElement: null, body: null };
+  const report = SHL.collectDiagnostics({
+    version: '1.4.2', doc, getStyle: () => ({}), editors: [], editor: null,
+    nativeClick: { matchedSelector: '.sticker-img-wrapper', stopReason: 'outer_host', hasRoot: true, hasPath: true },
+    runtimeProbe: null,
+  });
+  const text = JSON.stringify(report);
+  for (const leak of [PROBE_SECRET_KEY, 'SECRETkey', 'cdn.example.test', 't0ps3cret', 'x.example.test', '12345678', 'img_v2_abcdef', '://']) {
+    assert.ok(!text.includes(leak), leak);
+  }
+});
+
+function consoleHarness(FunctionCtor) {
+  const forwarded = [];
+  let changes = 0;
+  const nativeConsole = {
+    log: (...a) => forwarded.push(['log', ...a]), warn: (...a) => forwarded.push(['warn', ...a]),
+    error: (...a) => forwarded.push(['error', ...a]), info: (...a) => forwarded.push(['info', ...a]),
+  };
+  const runner = SHL.createConsoleRunner({ FunctionCtor, nativeConsole, onChange: () => { changes++; }, maxLines: 6 });
+  return { runner, forwarded, changes: () => changes };
+}
+
+test('debug console shows expression results, statements, local console output and forwards to native console', async () => {
+  const h = consoleHarness();
+  await h.runner.run('1 + 2');
+  await h.runner.run('const a = { n: 1, list: [1, 2], nested: { deep: { deeper: 1 } } };\nreturn a');
+  await h.runner.run('console.log("hi", { k: 1 }); console.warn("w"); console.error(new TypeError("bad"))');
+  // maxLines = 6：只保留最近 6 行，较早的行计数丢弃
+  assert.deepEqual(h.runner.lines().map((l) => [l.level, l.text]), [
+    ['result', '← {n: 1, list: [1, 2], nested: {deep: [Object]}}'],
+    ['input', '› console.log("hi", { k: 1 }); console.warn("w"); console.error(new TypeError("bad"))'],
+    ['log', 'hi {k: 1}'],
+    ['warn', 'w'],
+    ['error', 'TypeError: bad'],
+    ['result', '← undefined'],
+  ]);
+  assert.match(h.runner.text(), /^…已丢弃较早的 3 行\n← \{n: 1/);
+  assert.deepEqual(h.forwarded.map((f) => f.slice(0, 2)), [['log', 'hi'], ['warn', 'w'], ['error', h.forwarded[2][1]]]);
+  assert.ok(h.forwarded[2][1] instanceof TypeError); // 原生 console 收到原始参数
+  assert.ok(h.changes() > 0);
+  h.runner.clear();
+  assert.deepEqual([h.runner.lines(), h.runner.text()], [[], '']);
+});
+
+test('debug console reports errors, Promise results and rejections without throwing', async () => {
+  const h = consoleHarness();
+  const texts = async (code) => { await h.runner.run(code); return h.runner.lines().map((l) => l.text).filter((t) => !t.startsWith('›')); };
+  assert.equal((await texts('throw new RangeError("nope")')).at(-1), '✖ RangeError: nope');
+  assert.deepEqual((await texts('Promise.resolve({ ok: true })')).slice(-2), ['⏳ Promise 等待中…', '← Promise 完成：{ok: true}']);
+  assert.deepEqual((await texts('Promise.reject(new Error("late"))')).slice(-2), ['⏳ Promise 等待中…', '✖ Promise 拒绝：Error: late']);
+  assert.match((await texts('return (')).at(-1), /^语法错误：SyntaxError/);
+  const before = h.runner.lines().length;
+  await h.runner.run('   '); // 空输入不产生输出
+  assert.equal(h.runner.lines().length, before);
+});
+
+test('debug console explains a CSP block on new Function instead of crashing', async () => {
+  const blocked = function () {
+    const e = new Error("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source");
+    e.name = 'EvalError';
+    throw e;
+  };
+  const h = consoleHarness(blocked);
+  await h.runner.run('1');
+  assert.equal(h.runner.lines().at(-1).text, SHL.CONSOLE_CSP_HINT);
+  assert.match(SHL.CONSOLE_CSP_HINT, /CSP[\s\S]*new Function/);
+  assert.equal(SHL.compileConsoleCode('1', blocked).cspBlocked, true);
+  assert.equal(SHL.compileConsoleCode('return (', Function).cspBlocked, false);
+});
+
+test('console formatting handles cycles, long output, special values and DOM nodes', () => {
+  const cyc = { a: 1 };
+  cyc.self = cyc;
+  assert.equal(SHL.formatConsoleValue(cyc, 1), '{a: 1, self: [Circular]}');
+  assert.equal(SHL.formatConsoleValue([1, 'x', null, undefined], 1), '[1, "x", null, undefined]');
+  assert.equal(SHL.formatConsoleValue(function named() {}, 1), 'ƒ named()');
+  assert.equal(SHL.formatConsoleValue(10n, 1), '10n');
+  assert.equal(SHL.formatConsoleValue(new Date(0), 1), '1970-01-01T00:00:00.000Z');
+  assert.equal(SHL.formatConsoleValue(Array.from({ length: 60 }, (_, i) => i), 1).endsWith('…10 more]'), true);
+  assert.equal(SHL.formatConsoleValue({ nodeType: 1, nodeName: 'DIV', tagName: 'DIV', className: 'a b' }, 1), '<div.a.b>');
+  class Foo { constructor() { this.x = 1; } }
+  assert.equal(SHL.formatConsoleValue(new Foo(), 1), 'Foo {x: 1}');
+  const bad = {};
+  Object.defineProperty(bad, 'boom', { get() { throw new Error('x'); }, enumerable: true });
+  assert.equal(SHL.formatConsoleValue(bad, 1), '{boom: [Throws]}');
+  const h = consoleHarness();
+  return h.runner.run('"y".repeat(' + (SHL.CONSOLE_LINE_MAX + 50) + ')').then(() => {
+    const line = h.runner.lines().at(-1).text;
+    assert.ok(line.length < SHL.CONSOLE_LINE_MAX + 20 && /…（已截断 \d+ 字符）$/.test(line));
+  });
+});
+
+test('settings render a collapsed debug console with key isolation, run/clear/copy and scrolling output', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const render = /function renderDiagnostics\(box\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(render.includes('renderConsole(box)'));
+  const con = /function renderConsole\(box\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(con.includes('SHL.buildConsoleView(') && con.includes('requestAnimationFrame(paintConsole)'));
+  const runner = /function consoleRunner\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(runner.includes('nativeConsole: win.console') && runner.includes('FunctionCtor: win.Function'));
+  const paint = /function paintConsole\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(!paint.includes('isConnected')); // 未挂载时也写入输出
+  const css = SHL.panelCss();
+  assert.ok(/\.shl-console-out\{[^}]*max-height:220px;overflow:auto/.test(css));
+});
+
+// 最小假 DOM：只实现 buildConsoleView 用到的接口
+function fakeFactory() {
+  return function el(tag, attrs, children) {
+    const node = {
+      tag, attrs: {}, children: [], listeners: {}, textContent: '', value: '', open: false,
+      appendChild(c) { this.children.push(c); return c; },
+      addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+      fire(t, ev) { (this.listeners[t] || []).forEach((fn) => fn(ev)); },
+    };
+    Object.keys(attrs || {}).forEach((k) => {
+      if (k === 'text') node.textContent = attrs[k];
+      else if (k.startsWith('on')) node.addEventListener(k.slice(2), attrs[k]);
+      else node.attrs[k] = attrs[k];
+    });
+    (children || []).forEach((c) => node.appendChild(c));
+    return node;
+  };
+}
+
+function findAll(node, pred, acc = []) {
+  if (pred(node)) acc.push(node);
+  node.children.forEach((c) => findAll(c, pred, acc));
+  return acc;
+}
+
+test('debug console keeps visible output, code and open state when settings are re-rendered', async () => {
+  const el = fakeFactory();
+  const runner = SHL.createConsoleRunner({});
+  const st = { code: '', open: false };
+  let runs = 0;
+  const onRun = () => { runs++; return runner.run(st.code); };
+  const first = SHL.buildConsoleView({ el, runner, state: st, onRun, onCopy: () => {} });
+  assert.equal(first.details.open, false); // 默认收起
+  assert.equal(findAll(first.details, (n) => n.tag === 'summary')[0].textContent, '调试控制台（高级）');
+  assert.deepEqual(findAll(first.details, (n) => n.tag === 'button').map((b) => b.textContent), ['运行', '清空', '复制输出']);
+  first.input.value = '6 * 7';
+  first.input.fire('input');
+  first.details.open = true;
+  first.details.fire('toggle');
+  // 按键全部阻止冒泡；⌘+Enter 运行
+  const stopped = [];
+  const key = (type, extra) => first.input.fire(type, { key: 'a', stopPropagation: () => stopped.push(type), preventDefault() {}, ...extra });
+  key('keyup');
+  key('keypress');
+  key('keydown', { key: 'Enter', metaKey: true });
+  assert.deepEqual(stopped, ['keyup', 'keypress', 'keydown']);
+  assert.equal(runs, 1);
+  await Promise.resolve();
+  assert.equal(runner.text(), '› 6 * 7\n← 42');
+  // 切到其他视图再返回设置页：重新构建（尚未挂载）时输出、代码与展开状态都在
+  const second = SHL.buildConsoleView({ el, runner, state: st, onRun, onCopy: () => {} });
+  assert.equal(second.out.textContent, '› 6 * 7\n← 42');
+  assert.equal(second.input.value, '6 * 7');
+  assert.equal(second.details.open, true);
+  // 清空按钮清空缓冲
+  findAll(second.details, (n) => n.textContent === '清空')[0].fire('click');
+  assert.equal(runner.text(), '');
+});
+
+test('read-only probes never trigger array element getters or implicit key conversions', () => {
+  let calls = 0;
+  const list = [];
+  Object.defineProperty(list, '0', { get: () => { calls++; return { key: 'img_v3_x' }; }, enumerable: true, configurable: true });
+  Object.defineProperty(list, '1', { get: () => { throw new Error('boom'); }, enumerable: true, configurable: true });
+  list[2] = { origin: { key: 'img_v2_ok' } };
+  const keyObj = {};
+  Object.defineProperty(keyObj, 'toString', { get: () => { calls++; return () => 'img_v3_from_tostring'; } });
+  Object.defineProperty(keyObj, 'valueOf', { get: () => { calls++; return () => 'img_v3_from_valueof'; } });
+  keyObj[Symbol.toPrimitive] = () => { calls++; return 'img_v3_from_primitive'; };
+  const props = { list, sticker: { image: { key: keyObj, origin: { key: keyObj } } } };
+  const cell = visibleCell('sticker-img-wrapper');
+  const hostRoot = fiber(3);
+  hostRoot.stateNode = { current: hostRoot };
+  const comp = fiber(0, props);
+  const host = fiber(5, {}, cell);
+  link(hostRoot, [comp]);
+  link(comp, [host]);
+  cell['__reactFiber$probe'] = host;
+  let summary;
+  let probe;
+  assert.doesNotThrow(() => { summary = SHL.summarizeFiber(comp, 1); });
+  assert.doesNotThrow(() => { probe = SHL.probeNativeStickers(probeDoc([cell]), () => ({})); });
+  assert.doesNotThrow(() => SHL.nativeStickerLookup(hostRoot, cell, { dataOnly: true }));
+  assert.equal(calls, 0);
+  assert.deepEqual(summary.imageKeyLocations.map((l) => l.path), ['prop.list[2].origin.key']);
+  // 对象型 key 在只读诊断中视为没有 key，不做字符串转换
+  assert.equal(probe.samples[0].lookup.stopReason, 'host_root');
+  assert.equal(probe.samples[0].lookup.foundKey, false);
+  assert.ok(!JSON.stringify(probe).includes('from_'));
+});
+
+test('diagnostics sender check reads sendStickerMessage only from data properties', () => {
+  const editor = { nodeType: 1 };
+  let calls = 0;
+  const props = {};
+  Object.defineProperty(props, 'sendStickerMessage', { get: () => { calls++; return () => {}; }, enumerable: true });
+  const root = fiber(3);
+  const comp = fiber(0, props);
+  const hostNode = fiber(5, {}, { nodeType: 1, contains: (o) => o === editor });
+  link(root, [comp]);
+  link(comp, [hostNode]);
+  assert.equal(SHL.findSendStickerMessage(root, editor, { dataOnly: true }).status, 'none');
+  assert.equal(calls, 0);
+  // 发送路径不传 dataOnly，读取方式不变
+  assert.equal(SHL.findSendStickerMessage(root, editor).status, 'ok');
+  assert.ok(calls > 0);
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const peek = /function peekSender\(editor\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(peek.includes('dataOnly: true'));
 });
