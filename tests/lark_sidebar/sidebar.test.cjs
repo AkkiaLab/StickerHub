@@ -1136,3 +1136,126 @@ test('toolbar diagnostics include the outer wrapper and child structure of each 
   assert.equal(emoji.parentCls, 'div.toolbar');
   assert.deepEqual(emoji.childrenCls, ['span.ud-icon']);
 });
+
+// ---- 评审回归：发送目标绑定与「发送后关闭」只关一次 ----
+
+test('the panel is bound to the editor whose toolbar opened it, not the previously focused one', () => {
+  const scroller = { x: 803, y: 479, w: 420, h: 364 };
+  const edA = { id: 'A' };
+  const edB = { id: 'B' };
+  const areaA = { node: { id: 'areaA' }, rect: { x: 20, y: 926, w: 1219, h: 48 }, editor: edA };
+  const areaB = { node: { id: 'areaB' }, rect: { x: 700, y: 926, w: 539, h: 48 }, editor: edB };
+  const now = 10000;
+  // 较早聚焦 A，再直接点 B 的工具栏：只认 B
+  assert.equal(SHL.bindPanelEditor(scroller, [areaA, areaB], { kind: 'toolbar', time: 9800, area: areaB.node }, now), edB);
+  assert.equal(SHL.bindPanelEditor(scroller, [areaA, areaB], { kind: 'toolbar', time: 9800, area: areaA.node }, now), edA);
+  // 两个输入区都在面板正下方、又没有工具栏点击记录：无法唯一确认，不绑定
+  assert.equal(SHL.bindPanelEditor(scroller, [areaA, areaB], null, now), null);
+  assert.equal(SHL.bindPanelEditor(scroller, [areaA, areaB], { kind: 'toolbar', time: 1000, area: areaB.node }, now), null);
+  // 点的工具栏不在面板正下方（面板属于别的输入区）：不绑定
+  const farB = { ...areaB, rect: { x: 0, y: 300, w: 400, h: 48 } };
+  assert.equal(SHL.bindPanelEditor(scroller, [areaA, farB], { kind: 'toolbar', time: 9800, area: farB.node }, now), null);
+  // 只有一个输入区在面板正下方：按几何绑定
+  assert.equal(SHL.bindPanelEditor(scroller, [areaA, farB], null, now), edA);
+  assert.equal(SHL.bindPanelEditor(scroller, [{ ...areaA, editor: null }], null, now), null);
+  assert.equal(SHL.bindPanelEditor(scroller, [], null, now), null);
+});
+
+test('sending re-checks the bound target and stops when it cannot be confirmed', () => {
+  const att = { editor: {} };
+  const ok = { attached: true, connected: true, near: true };
+  assert.equal(SHL.sendTargetStatus(att, ok), 'ok');
+  assert.equal(SHL.sendTargetStatus(null, ok), 'no-panel');
+  assert.equal(SHL.sendTargetStatus(att, { ...ok, attached: false }), 'no-panel');
+  assert.equal(SHL.sendTargetStatus({ editor: null }, ok), 'unbound');
+  assert.equal(SHL.sendTargetStatus(att, { ...ok, connected: false }), 'moved');
+  assert.equal(SHL.sendTargetStatus(att, { ...ok, near: false }), 'moved');
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const body = /function sendItem\(pack, item, asImage, forceUpload\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(!body.includes('currentEditor('));
+  assert.ok(body.includes('checkTarget()') && body.includes('root.att.editor'));
+});
+
+// 模拟「发送后关闭」：afterSend 里按 shouldClosePanel 点一次原生开关（开关每点一次切换开/关）
+function closeHarness() {
+  const h = flowHarness();
+  h.panel = { id: 'p1' };
+  h.current = h.panel;
+  h.open = true;
+  h.toggles = 0;
+  h.flow = SHL.createSendFlow({
+    snapshot: () => ({ fp: h.fp, server: h.server, token: h.token, panel: h.current }),
+    currentFp: () => h.fp,
+    upload: (item) => { const d = deferred(); h.uploads.push({ item, d }); return d.promise; },
+    updateKey: (ctx, pack, item, key) => { item.key = key; },
+    afterSend: (ctx, pack, item) => {
+      h.recent.push(item.id);
+      if (SHL.shouldClosePanel(ctx, h.current, h.open)) {
+        ctx.panel.closedBySend = true;
+        h.toggles += 1;
+        h.open = !h.open;
+      }
+    },
+    report: () => {},
+    toast: (t) => h.toasts.push(t),
+    copyAsImage: (item) => h.copies.push(item.id),
+  });
+  return h;
+}
+
+test('cached key rejected asynchronously then re-uploaded: afterSend and close run exactly once', async () => {
+  const h = closeHarness();
+  let calls = 0;
+  const fn = () => { calls += 1; return calls === 1 ? Promise.reject(new Error('kite fail')) : Promise.resolve(); };
+  const done = h.flow.send(fn, { id: 1 }, { id: 11, key: 'img_v3_old' }, false);
+  await tick();
+  assert.equal(h.toggles, 0); // 被拒前不关闭
+  h.uploads[0].d.resolve({ key: 'img_v3_fake_new' });
+  assert.equal(await done, 'sent');
+  assert.deepEqual(h.recent, [11]);
+  assert.equal(h.toggles, 1);
+  assert.equal(h.open, false); // 只关一次，不会关了又开
+});
+
+test('a send that finally fails never records recent or closes the panel', async () => {
+  const h = closeHarness();
+  const fn = () => Promise.reject(new Error('kite fail'));
+  const done = h.flow.send(fn, { id: 1 }, { id: 11, key: 'img_v3_old' }, false);
+  await tick();
+  h.uploads[0].d.resolve({ key: 'img_v3_fake_new' });
+  assert.equal(await done, 'failed');
+  assert.deepEqual([h.recent, h.toggles, h.open], [[], 0, true]);
+  // 同步成功：调用一次
+  const h2 = closeHarness();
+  assert.equal(await h2.flow.send(() => undefined, { id: 1 }, { id: 12, key: 'img_v3_ok' }, false), 'sent');
+  assert.deepEqual([h2.recent, h2.toggles], [[12], 1]);
+});
+
+test('closing during upload or switching to another panel is never undone by a late send', async () => {
+  // 上传期间用户已手动关闭面板
+  const h = closeHarness();
+  const done = h.flow.send(() => Promise.resolve(), { id: 1 }, { id: 13, key: '' }, false);
+  await tick();
+  h.open = false;
+  h.current = null;
+  h.uploads[0].d.resolve({ key: 'img_v3_fake_a' });
+  assert.equal(await done, 'sent');
+  assert.deepEqual([h.toggles, h.open], [0, false]);
+  // 上传期间关闭后又打开了新面板：不关新面板
+  const h2 = closeHarness();
+  const done2 = h2.flow.send(() => Promise.resolve(), { id: 1 }, { id: 14, key: '' }, false);
+  await tick();
+  h2.current = { id: 'p2' };
+  h2.uploads[0].d.resolve({ key: 'img_v3_fake_b' });
+  assert.equal(await done2, 'sent');
+  assert.deepEqual([h2.toggles, h2.open], [0, true]);
+  // 同一面板上连续两次发送：只关第一次
+  const h3 = closeHarness();
+  const a = h3.flow.send(() => Promise.resolve(), { id: 1 }, { id: 15, key: 'img_v3_a' }, false);
+  const b = h3.flow.send(() => Promise.resolve(), { id: 1 }, { id: 16, key: 'img_v3_b' }, false);
+  h3.open = true; // 即使开关状态读数滞后，也不会第二次点击
+  await Promise.all([a, b]);
+  assert.equal(h3.toggles, 1);
+  assert.equal(SHL.shouldClosePanel({}, h3.current, true), false);
+});

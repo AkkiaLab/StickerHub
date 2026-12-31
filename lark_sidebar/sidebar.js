@@ -424,7 +424,8 @@ var SHL = (function () {
    * 只要当前配置指纹已经变化，就丢弃后续的重试、发送、缓存、最近记录与上报，
    * 避免切换后端或 Token 后把旧账号的上传结果写进新配置。
    * deps：snapshot() / currentFp() / upload(item) / updateKey(ctx, pack, item, key) /
-   *       afterSend(ctx, pack, item) / report(ctx, item, key) / toast(text, ms) / copyAsImage(item, prefix)
+   *       afterSend(ctx, pack, item)（每次点击至多一次，且仅在发送成功后）/ report(ctx, item, key) /
+   *       toast(text, ms) / copyAsImage(item, prefix)
    * 各入口返回 Promise，结果为 'sent' | 'stale' | 'failed' | 'copied' | 'error'。
    */
   function createSendFlow(deps) {
@@ -468,11 +469,16 @@ var SHL = (function () {
       } catch (e) {
         return Promise.resolve(onFail(e));
       }
-      deps.afterSend(ctx, pack, item);
+      // afterSend（最近记录、可选关闭面板）只在本次发送确认成功后调用一次：
+      // 异步被拒后的重传成功只由重传那一次调用，失败时不调用
+      var succeed = function () {
+        deps.afterSend(ctx, pack, item);
+        return 'sent';
+      };
       if (ret && typeof ret.then === 'function') {
-        return Promise.resolve(ret).then(function () { return 'sent'; }, onFail);
+        return Promise.resolve(ret).then(succeed, onFail);
       }
-      return Promise.resolve('sent');
+      return Promise.resolve(succeed());
     }
 
     function uploadAndSend(ctx, fn, pack, item) {
@@ -930,6 +936,42 @@ var SHL = (function () {
     return 'chat';
   }
 
+  /*
+   * 本次打开的表情面板绑定到哪个输入框（发送目标）。areas：[{ node: 聊天输入区, rect, editor }]，
+   * lastClick：{ kind, time, area }。面板打开前刚点过某个聊天工具栏时，只认该工具栏所在的输入区，
+   * 且它必须就在面板正下方；否则只有恰好一个输入区在面板正下方时才绑定。其余情况返回 null（不发送）。
+   * 不使用「最近聚焦过的输入框」：先聚焦 A 再直接点 B 的表情按钮时焦点仍在 A。
+   */
+  function bindPanelEditor(scrollerRect, areas, lastClick, now) {
+    var near = (areas || []).filter(function (a) {
+      return a && a.editor && isChatPanelGeometry(scrollerRect, [a.rect]);
+    });
+    var c = lastClick;
+    if (c && c.kind === 'toolbar' && c.area && now - c.time <= CLICK_WINDOW_MS) {
+      var hit = near.filter(function (a) { return a.node === c.area; });
+      return hit.length === 1 ? hit[0].editor : null;
+    }
+    return near.length === 1 ? near[0].editor : null;
+  }
+
+  /*
+   * 发送前核对目标：att 为当前注入的面板，info：{ attached, connected: 绑定输入框仍在页面上,
+   * near: 绑定输入框所在输入区仍在面板正下方 }。返回 'ok' | 'no-panel' | 'unbound' | 'moved'。
+   */
+  function sendTargetStatus(att, info) {
+    var i = info || {};
+    if (!att || !i.attached) return 'no-panel';
+    if (!att.editor) return 'unbound';
+    if (!i.connected || !i.near) return 'moved';
+    return 'ok';
+  }
+
+  // 「发送后关闭表情面板」：只关闭点击时的那个面板，且它仍打开、还没因本功能关过
+  function shouldClosePanel(ctx, currentAtt, attached) {
+    var panel = ctx && ctx.panel;
+    return Boolean(panel && panel === currentAtt && attached && !panel.closedBySend);
+  }
+
   // 页面上所有可见的原生表情面板候选（最多 limit 个），附带定位结果，供注入与诊断共用
   function describeEmojiPanels(doc, getStyle, areaRects, limit) {
     var nodes = [];
@@ -1257,6 +1299,9 @@ var SHL = (function () {
     inReactionContext: inReactionContext,
     isChatPanelGeometry: isChatPanelGeometry,
     classifyPanel: classifyPanel,
+    bindPanelEditor: bindPanelEditor,
+    sendTargetStatus: sendTargetStatus,
+    shouldClosePanel: shouldClosePanel,
     describeEmojiPanels: describeEmojiPanels,
     summarizeEmojiPanels: summarizeEmojiPanels,
     toolbarButtonsOf: toolbarButtonsOf,
@@ -1573,7 +1618,8 @@ function stickerhubLarkBoot(win, doc) {
     var editor = area ? editorIn(area) : null;
     var button = area && !(editor && editor.contains(t)) && t.closest('button, [role="button"]');
     state.lastClick = button && area.contains(button) ?
-      { kind: 'toolbar', time: Date.now(), button: button } : { kind: 'other', time: Date.now(), button: null };
+      { kind: 'toolbar', time: Date.now(), button: button, area: area } :
+      { kind: 'other', time: Date.now(), button: null, area: null };
   }
 
   // 点工具栏按钮后弹出了聊天表情面板：确认该按钮就是原生表情按钮，记下图标指纹供下次启动直接识别
@@ -1614,10 +1660,17 @@ function stickerhubLarkBoot(win, doc) {
   }
 
   var settleTimers = [];
+  function areaInfos() {
+    return chatAreas().map(function (area) { return { node: area, rect: SHL.rectOf(area), editor: editorIn(area) }; });
+  }
+
   function attach(found) {
+    // 面板绑定的发送目标在挂载前按打开面板的工具栏确定（不随之后的焦点变化）
+    var bound = SHL.bindPanelEditor(found.rect, areaInfos(), state.lastClick, Date.now());
     root.att = SHL.attachToPanel(
       { root: found.root, popup: found.popup, scroller: found.scroller },
       { bar: root.bar, overlay: root.overlay }, getStyle, onNativeClick);
+    root.att.editor = bound;
     root.scroller = found.scroller;
     root.senderResolved = false;
     state.overlayOpen = false;
@@ -1657,11 +1710,8 @@ function stickerhubLarkBoot(win, doc) {
       root.scroller = found.scroller;
       settle();
     }
-    // 原生表情面板打开时预先解析一次发送入口
-    if (!root.senderResolved) {
-      var editor = currentEditor();
-      if (editor) root.senderResolved = Boolean(resolveSender(editor).fn);
-    }
+    // 原生表情面板打开时预先解析一次绑定输入框的发送入口
+    if (!root.senderResolved && root.att.editor) root.senderResolved = Boolean(resolveSender(root.att.editor).fn);
   }
 
   function setOverlay(open) {
@@ -1671,11 +1721,15 @@ function stickerhubLarkBoot(win, doc) {
     if (open) settle();
   }
 
-  // 关闭原生表情面板：优先再点一次原生表情按钮（与用户操作一致），否则发 Escape
-  function closeNativePanel() {
-    var btn = root.emojiButtons.length === 1 ? root.emojiButtons[0].node : null;
+  // 关闭原生表情面板：优先再点一次绑定输入区的原生表情按钮（与用户操作一致），否则发 Escape
+  function closeNativePanel(att) {
+    att.closedBySend = true;
+    var editor = att.editor;
+    var area = editor && editor.closest ? editor.closest(SHL.CHAT_AREA_SEL) : null;
+    var found = area ? SHL.findEmojiButton(area, editor, state.emojiSignature) : null;
+    var btn = found && found.node;
     if (btn && btn.isConnected && typeof btn.click === 'function') { btn.click(); return; }
-    var target = currentEditor() || doc.body;
+    var target = editor || doc.body;
     try {
       target.dispatchEvent(new win.KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, bubbles: true }));
     } catch (e) { /* ignore */ }
@@ -1808,7 +1862,10 @@ function stickerhubLarkBoot(win, doc) {
 
   var sendFlow = SHL.createSendFlow({
     snapshot: function () {
-      return { fp: currentFp(), server: state.settings.server, token: String(state.settings.token || '').trim() };
+      return {
+        fp: currentFp(), server: state.settings.server, token: String(state.settings.token || '').trim(),
+        panel: root.att, // 点击时所在的面板，用于「发送后关闭」只关这一个
+      };
     },
     currentFp: currentFp,
     upload: uploadItem,
@@ -1820,10 +1877,29 @@ function stickerhubLarkBoot(win, doc) {
   });
 
   // 点击贴纸：asImage=Shift（复制为图片），forceUpload=Alt（忽略已缓存的 key，重新上传）
+  // 发送目标核对：绑定输入框仍在页面上，且其输入区仍在当前面板正下方
+  function checkTarget() {
+    var att = root.att;
+    var editor = att && att.editor;
+    var area = editor && editor.closest ? editor.closest(SHL.CHAT_AREA_SEL) : null;
+    var scroller = root.scroller ? SHL.rectOf(root.scroller) : null;
+    return SHL.sendTargetStatus(att, {
+      attached: Boolean(att && SHL.isAttached(att)),
+      connected: Boolean(editor && editor.isConnected),
+      near: Boolean(area && SHL.isChatPanelGeometry(scroller, [SHL.rectOf(area)])),
+    });
+  }
+
   function sendItem(pack, item, asImage, forceUpload) {
-    var editor = currentEditor();
-    if (!editor) { toast('请先点一下目标会话的输入框'); return; }
     if (asImage) { copyAsImage(item, ''); return; }
+    var status = checkTarget();
+    if (status !== 'ok') {
+      toast(status === 'unbound' || status === 'moved'
+        ? '无法确认这个表情面板属于哪个会话：请关闭面板后在目标会话的输入框工具栏重新点开表情按钮'
+        : '表情面板已关闭，请重新点开表情按钮', 4000);
+      return;
+    }
+    var editor = root.att.editor;
     var resolved = resolveSender(editor);
     if (!resolved.fn) {
       toast(resolved.status === 'none'
@@ -1837,8 +1913,12 @@ function stickerhubLarkBoot(win, doc) {
   function afterSend(ctx, pack, item) {
     state.recentStore = { fp: ctx.fp, list: SHL.pushRecent(recentList(), pack.id, item.id) };
     save(LS_RECENT, state.recentStore);
-    if (state.settings.closeAfterSend) closeNativePanel();
-    else render();
+    var att = root.att;
+    if (state.settings.closeAfterSend && SHL.shouldClosePanel(ctx, att, Boolean(att && SHL.isAttached(att)))) {
+      closeNativePanel(att);
+    } else {
+      render();
+    }
   }
 
   // 读取原图并经飞书客户端上传，返回 { key, width, height }
