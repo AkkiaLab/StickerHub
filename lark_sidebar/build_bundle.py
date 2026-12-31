@@ -59,7 +59,9 @@ def bundle_version() -> str:
     py = _PY_VERSION_RE.search(_read_text(os.path.join(HERE, "stickerhub_lark.py")))
     js = _JS_VERSION_RE.search(_read_text(os.path.join(HERE, "sidebar.js")))
     if not py or not js:
-        raise BuildError("找不到 stickerhub_lark.py 的 VERSION 或 sidebar.js 的 STICKERHUB_LARK_VERSION")
+        raise BuildError(
+            "找不到 stickerhub_lark.py 的 VERSION 或 sidebar.js 的 STICKERHUB_LARK_VERSION"
+        )
     if py.group(1) != js.group(1):
         raise BuildError(f"版本不一致：stickerhub_lark.py={py.group(1)} sidebar.js={js.group(1)}")
     if not VERSION_RE.fullmatch(py.group(1)):

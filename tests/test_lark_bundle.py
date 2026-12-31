@@ -181,7 +181,13 @@ def installer_env(tmp_path: Path) -> dict:
         "BUNDLE_DIR": str(bundle_dir),
         "BUNDLE_FILE": manifest["file"],
     }
-    return {"env": env, "home": home, "manifest": manifest, "bundle_dir": bundle_dir, "bin": bin_dir}
+    return {
+        "env": env,
+        "home": home,
+        "manifest": manifest,
+        "bundle_dir": bundle_dir,
+        "bin": bin_dir,
+    }
 
 
 def _run_installer(ctx: dict, *args: str) -> subprocess.CompletedProcess:
