@@ -345,3 +345,107 @@ test('setCachedKey updates only the targeted item', () => {
   assert.equal(SHL.setCachedKey(store, 1, 999, 'x'), false);
   assert.equal(SHL.setCachedKey(null, 1, 10, 'x'), false);
 });
+
+function deferred() {
+  let resolve; let reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
+function flowHarness() {
+  const h = { fp: 'fpA', server: 'https://a.example.test', token: 'tokA', uploads: [], keys: [], recent: [], reports: [], toasts: [], copies: [], sent: [] };
+  h.flow = SHL.createSendFlow({
+    snapshot: () => ({ fp: h.fp, server: h.server, token: h.token }),
+    currentFp: () => h.fp,
+    upload: (item) => { const d = deferred(); h.uploads.push({ item, d }); return d.promise; },
+    updateKey: (ctx, pack, item, key) => { item.key = key; h.keys.push([ctx.fp, item.id, key]); },
+    afterSend: (ctx, pack, item) => h.recent.push([ctx.fp, item.id]),
+    report: (ctx, item, key) => h.reports.push([ctx.server, ctx.token, item.id, key]),
+    toast: (text) => h.toasts.push(text),
+    copyAsImage: (item) => h.copies.push(item.id),
+  });
+  h.fn = (payload) => { h.sent.push(payload.image.origin.key); };
+  h.switchTo = (fp) => { h.fp = fp; h.server = 'https://b.example.test'; h.token = 'tokB'; };
+  return h;
+}
+
+const tick = () => new Promise((r) => setTimeout(r, 0));
+
+test('send flow uploads, sends, caches and reports with the click-time config', async () => {
+  const h = flowHarness();
+  const item = { id: 10, key: '', width: 512, height: 512 };
+  const done = h.flow.send(h.fn, { id: 1 }, item, false);
+  await tick();
+  h.uploads[0].d.resolve({ key: 'img_v3_fake_a', width: 160, height: 160 });
+  assert.equal(await done, 'sent');
+  assert.deepEqual(h.sent, ['img_v3_fake_a']);
+  assert.deepEqual(h.keys, [['fpA', 10, 'img_v3_fake_a']]);
+  assert.deepEqual(h.recent, [['fpA', 10]]);
+  assert.deepEqual(h.reports, [['https://a.example.test', 'tokA', 10, 'img_v3_fake_a']]);
+  // 再次点击复用 key，不再上传
+  assert.equal(await h.flow.send(h.fn, { id: 1 }, item, false), 'sent');
+  assert.equal(h.uploads.length, 1);
+});
+
+test('upload finishing after a config switch is discarded entirely', async () => {
+  const h = flowHarness();
+  const done = h.flow.send(h.fn, { id: 1 }, { id: 10, key: '' }, false);
+  await tick();
+  h.switchTo('fpB'); // A 上传期间切换到 B（包与条目 ID 相同）
+  h.uploads[0].d.resolve({ key: 'img_v3_fake_a', width: 160, height: 160 });
+  assert.equal(await done, 'stale');
+  assert.deepEqual([h.sent, h.keys, h.recent, h.reports, h.copies], [[], [], [], [], []]);
+});
+
+test('upload failing after a config switch does not fall back to copy', async () => {
+  const h = flowHarness();
+  const done = h.flow.send(h.fn, { id: 1 }, { id: 10, key: '' }, false);
+  await tick();
+  h.switchTo('fpB');
+  h.uploads[0].d.reject(new Error('fake'));
+  assert.equal(await done, 'stale');
+  assert.deepEqual(h.copies, []);
+});
+
+test('stale cached key is cleared and re-uploaded once, and the retry is dropped after a switch', async () => {
+  const h = flowHarness();
+  let calls = 0;
+  const failing = (payload) => { calls += 1; h.sent.push(payload.image.origin.key); if (calls === 1) throw new Error('kite fail'); };
+  const item = { id: 11, key: 'img_v3_old' };
+  const done = h.flow.send(failing, { id: 1 }, item, false);
+  await tick();
+  assert.deepEqual(h.keys, [['fpA', 11, '']]);
+  h.switchTo('fpB');
+  h.uploads[0].d.resolve({ key: 'img_v3_fake_new' });
+  assert.equal(await done, 'stale');
+  assert.deepEqual(h.sent, ['img_v3_old']);
+  assert.deepEqual(h.reports, []);
+
+  // 未切换时：重传成功后发送并覆盖上报
+  const h2 = flowHarness();
+  let calls2 = 0;
+  const failing2 = (payload) => { calls2 += 1; h2.sent.push(payload.image.origin.key); if (calls2 === 1) throw new Error('kite fail'); };
+  const done2 = h2.flow.send(failing2, { id: 1 }, { id: 11, key: 'img_v3_old' }, false);
+  await tick();
+  h2.uploads[0].d.resolve({ key: 'img_v3_fake_new' });
+  assert.equal(await done2, 'sent');
+  assert.deepEqual(h2.sent, ['img_v3_old', 'img_v3_fake_new']);
+  assert.deepEqual(h2.reports, [['https://a.example.test', 'tokA', 11, 'img_v3_fake_new']]);
+});
+
+test('concurrent clicks share one upload; forced upload ignores the cached key', async () => {
+  const h = flowHarness();
+  const item = { id: 12, key: '' };
+  const a = h.flow.send(h.fn, { id: 1 }, item, false);
+  const b = h.flow.send(h.fn, { id: 1 }, item, false);
+  await tick();
+  assert.equal(h.uploads.length, 1);
+  h.uploads[0].d.resolve({ key: 'img_v3_fake_c' });
+  await Promise.all([a, b]);
+  const forced = h.flow.send(h.fn, { id: 1 }, item, true);
+  await tick();
+  assert.equal(h.uploads.length, 2);
+  h.uploads[1].d.resolve({ key: 'img_v3_fake_d' });
+  assert.equal(await forced, 'sent');
+  assert.equal(item.key, 'img_v3_fake_d');
+});

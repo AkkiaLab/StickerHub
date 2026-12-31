@@ -405,8 +405,93 @@ var SHL = (function () {
     return found;
   }
 
+  /*
+   * 点击贴纸后的发送流程（上传 → 发送 → 失败重传 → 写缓存 / 最近记录 → 上报）。
+   * 每次点击绑定点击时的配置快照 ctx（指纹、后端地址、Token）：任何异步步骤完成时，
+   * 只要当前配置指纹已经变化，就丢弃后续的重试、发送、缓存、最近记录与上报，
+   * 避免切换后端或 Token 后把旧账号的上传结果写进新配置。
+   * deps：snapshot() / currentFp() / upload(item) / updateKey(ctx, pack, item, key) /
+   *       afterSend(ctx, pack, item) / report(ctx, item, key) / toast(text, ms) / copyAsImage(item, prefix)
+   * 各入口返回 Promise，结果为 'sent' | 'stale' | 'failed' | 'copied' | 'error'。
+   */
+  function createSendFlow(deps) {
+    var uploads = {};
+
+    function live(ctx) { return Boolean(ctx.fp) && deps.currentFp() === ctx.fp; }
+
+    function upload(ctx, item) {
+      var id = ctx.fp + '|' + item.id;
+      if (uploads[id]) return uploads[id];
+      var pending = Promise.resolve().then(function () { return deps.upload(item); });
+      uploads[id] = pending;
+      var clear = function () { if (uploads[id] === pending) delete uploads[id]; };
+      pending.then(clear, clear);
+      return pending;
+    }
+
+    function sendWithKey(ctx, fn, pack, item, allowRetry) {
+      if (!live(ctx)) return Promise.resolve('stale');
+      var payload;
+      try { payload = buildStickerPayload(item); } catch (e) {
+        deps.toast(String((e && e.message) || e));
+        return Promise.resolve('error');
+      }
+      var onFail = function (e) {
+        if (!live(ctx)) return 'stale';
+        if (allowRetry) {
+          deps.updateKey(ctx, pack, item, '');
+          deps.toast('已缓存的飞书 key 发送失败，正在重新上传…', 2500);
+          return uploadAndSend(ctx, fn, pack, item);
+        }
+        deps.toast('发送失败：' + String((e && e.message) || e) + '（Shift+点击可改为复制图片）', 4000);
+        return 'failed';
+      };
+      var ret;
+      try {
+        ret = fn(payload, {
+          fromPanel: 'customized',
+          onMessageSent: function () { /* 原生回调，发送结果以聊天气泡为准 */ },
+        });
+      } catch (e) {
+        return Promise.resolve(onFail(e));
+      }
+      deps.afterSend(ctx, pack, item);
+      if (ret && typeof ret.then === 'function') {
+        return Promise.resolve(ret).then(function () { return 'sent'; }, onFail);
+      }
+      return Promise.resolve('sent');
+    }
+
+    function uploadAndSend(ctx, fn, pack, item) {
+      deps.toast('首次发送，正在上传到飞书…', 2000);
+      return upload(ctx, item).then(function (res) {
+        if (!live(ctx)) return 'stale';
+        if (res.width && res.height) { item.width = res.width; item.height = res.height; }
+        deps.updateKey(ctx, pack, item, res.key);
+        return sendWithKey(ctx, fn, pack, item, false).then(function (result) {
+          if (result === 'sent' && live(ctx)) deps.report(ctx, item, res.key);
+          return result;
+        });
+      }, function () {
+        if (!live(ctx)) return 'stale';
+        deps.copyAsImage(item, '上传到飞书失败，');
+        return 'copied';
+      });
+    }
+
+    return {
+      // fn 为已解析的原生发送入口；forceUpload 时忽略已缓存的 key
+      send: function (fn, pack, item, forceUpload) {
+        var ctx = deps.snapshot();
+        if (item.key && !forceUpload) return sendWithKey(ctx, fn, pack, item, true);
+        return uploadAndSend(ctx, fn, pack, item);
+      },
+    };
+  }
+
   return {
     UPLOAD_SECURE_IMAGE_CMD: UPLOAD_SECURE_IMAGE_CMD,
+    createSendFlow: createSendFlow,
     stripDataUrl: stripDataUrl,
     buildUploadPayload: buildUploadPayload,
     parseUploadResponse: parseUploadResponse,
@@ -469,7 +554,6 @@ function stickerhubLarkBoot(win, doc) {
     lastEditor: null,
     updateDismissed: load(LS_UPDATE_DISMISSED, ''), // 已点「稍后」的版本号
     sendCache: null, // { fn, editor, editorId }
-    uploads: {}, // 进行中的客户端上传：配置指纹|贴纸 ID -> Promise
   };
   if (!state.settings.server && CONFIG.defaultServer) state.settings.server = CONFIG.defaultServer;
 
@@ -751,93 +835,55 @@ function stickerhubLarkBoot(win, doc) {
 
   // ---------------------------------------------------------------- send
 
+  var sendFlow = SHL.createSendFlow({
+    snapshot: function () {
+      return { fp: currentFp(), server: state.settings.server, token: String(state.settings.token || '').trim() };
+    },
+    currentFp: currentFp,
+    upload: uploadItem,
+    updateKey: updateKey,
+    afterSend: afterSend,
+    report: reportKey,
+    toast: toast,
+    copyAsImage: copyAsImage,
+  });
+
   // 点击贴纸：asImage=Shift（复制为图片），forceUpload=Alt（忽略已缓存的 key，重新上传）
   function sendItem(pack, item, asImage, forceUpload) {
     var editor = currentEditor();
     if (!editor) { toast('请先打开一个聊天'); return; }
     if (asImage) { copyAsImage(item, ''); return; }
     var resolved = resolveSender(editor);
-    var fn = resolved.fn;
-    if (!fn) {
+    if (!resolved.fn) {
       toast(resolved.status === 'none'
         ? '未找到发送入口：请先在要发送的会话中点开一次飞书原生表情面板（😊），再点贴纸'
         : '无法确认要发送到哪个会话：请先点一下目标会话的输入框，再点贴纸', 4000);
       return;
     }
-    if (item.key && !forceUpload) {
-      sendWithKey(fn, pack, item, true);
-      return;
-    }
-    uploadAndSend(fn, pack, item);
+    sendFlow.send(resolved.fn, pack, item, forceUpload);
   }
 
-  // 用已有 key 发送；allowRetry 时发送入口报错会清掉 key 并重新上传一次
-  function sendWithKey(fn, pack, item, allowRetry) {
-    var payload;
-    try { payload = SHL.buildStickerPayload(item); } catch (e) { toast(String(e.message || e)); return; }
-    var failed = function (e) {
-      if (allowRetry) {
-        updateKey(pack, item, '');
-        toast('已缓存的飞书 key 发送失败，正在重新上传…', 2500);
-        uploadAndSend(fn, pack, item);
-        return;
-      }
-      toast('发送失败：' + String((e && e.message) || e) + '（Shift+点击可改为复制图片）', 4000);
-    };
-    var ret;
-    try {
-      ret = fn(payload, {
-        fromPanel: 'customized',
-        onMessageSent: function () { /* 原生回调，发送结果以聊天气泡为准 */ },
-      });
-    } catch (e) {
-      failed(e);
-      return;
-    }
-    if (ret && typeof ret.then === 'function') ret.then(null, failed);
-    afterSend(pack, item);
-  }
-
-  function uploadAndSend(fn, pack, item) {
-    toast('首次发送，正在上传到飞书…', 2000);
-    uploadItem(item).then(function (res) {
-      if (res.width && res.height) { item.width = res.width; item.height = res.height; }
-      updateKey(pack, item, res.key);
-      sendWithKey(fn, pack, item, false);
-      reportKey(item, res.key);
-    }, function (e) {
-      if (win.console) win.console.warn('[StickerHub] 客户端上传失败：' + String((e && e.message) || e));
-      copyAsImage(item, '上传到飞书失败，');
-    });
-  }
-
-  function afterSend(pack, item) {
-    state.recentStore = { fp: currentFp(), list: SHL.pushRecent(recentList(), pack.id, item.id) };
+  function afterSend(ctx, pack, item) {
+    state.recentStore = { fp: ctx.fp, list: SHL.pushRecent(recentList(), pack.id, item.id) };
     save(LS_RECENT, state.recentStore);
     if (state.settings.closeAfterSend) setOpen(false);
     else render();
   }
 
-  // 同一张贴纸的上传并发去重：连点两次只上传一次
+  // 读取原图并经飞书客户端上传，返回 { key, width, height }
   function uploadItem(item) {
-    var id = currentFp() + '|' + item.id;
-    if (state.uploads[id]) return state.uploads[id];
     var call = sdkUploader();
-    var pending = !call ? Promise.reject(new Error('当前飞书版本不支持客户端上传')) :
-      win.fetch(item.url, { credentials: 'omit', cache: 'force-cache', referrerPolicy: 'no-referrer' })
-        .then(function (r) {
-          if (!r.ok) throw new Error('读取原图失败 HTTP ' + r.status);
-          return r.blob();
-        })
-        .then(blobToBase64)
-        .then(function (b64) {
-          return call(SHL.UPLOAD_SECURE_IMAGE_CMD, SHL.buildUploadPayload(b64), { parentContextId: '', collectTrace: false });
-        })
-        .then(SHL.parseUploadResponse);
-    state.uploads[id] = pending;
-    var clear = function () { delete state.uploads[id]; };
-    pending.then(clear, clear);
-    return pending;
+    if (!call) return Promise.reject(new Error('当前飞书版本不支持客户端上传'));
+    return win.fetch(item.url, { credentials: 'omit', cache: 'force-cache', referrerPolicy: 'no-referrer' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('读取原图失败 HTTP ' + r.status);
+        return r.blob();
+      })
+      .then(blobToBase64)
+      .then(function (b64) {
+        return call(SHL.UPLOAD_SECURE_IMAGE_CMD, SHL.buildUploadPayload(b64), { parentContextId: '', collectTrace: false });
+      })
+      .then(SHL.parseUploadResponse);
   }
 
   function sdkUploader() {
@@ -857,19 +903,21 @@ function stickerhubLarkBoot(win, doc) {
     });
   }
 
-  // 更新本地缓存中的 key（同一配置下的所有入口立即生效）
-  function updateKey(pack, item, key) {
+  // 更新本地缓存中的 key：只写入点击时那份配置的缓存（发送流程已保证配置未切换）
+  function updateKey(ctx, pack, item, key) {
+    if (ctx.fp !== currentFp()) return;
     item.key = key;
-    if (state.cache && state.cache.fp === currentFp() && SHL.setCachedKey(state.cache, pack.id, item.id, key)) {
+    if (state.cache && state.cache.fp === ctx.fp && SHL.setCachedKey(state.cache, pack.id, item.id, key)) {
       save(LS_CACHE, state.cache);
     }
   }
 
   // 异步上报后端按账号缓存；失败只影响下次是否需要重新上传，不提示用户
-  function reportKey(item, key) {
-    var url = SHL.feishuKeyUrl(state.settings.server, item.id);
-    var token = String(state.settings.token || '').trim();
-    if (!url || !token || !SHL.isValidKey(key)) return;
+  // 使用点击时的后端地址与 Token，且仅在配置未切换时上报
+  function reportKey(ctx, item, key) {
+    var url = SHL.feishuKeyUrl(ctx.server, item.id);
+    var token = ctx.token;
+    if (ctx.fp !== currentFp() || !url || !token || !SHL.isValidKey(key)) return;
     try {
       win.fetch(url, {
         method: 'PUT',
