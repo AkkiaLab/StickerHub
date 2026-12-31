@@ -7,9 +7,11 @@ from argon2 import PasswordHasher
 
 from stickerhub.core.errors import UserFacingError
 from stickerhub.services.auth import (
+    MAX_SYNC_TOKENS_PER_USER,
     SYNC_TOKEN_PREFIX,
     AuthService,
     is_web_bind_code,
+    normalize_user_code,
     validate_credentials,
 )
 from stickerhub.utils.media_signing import media_expiry, sign_media, verify_media_signature
@@ -19,11 +21,12 @@ from stickerhub.utils.rate_limit import SlidingWindowRateLimiter
 _FAST_HASHER = PasswordHasher(time_cost=1, memory_cost=1024, parallelism=1)
 
 
-def _auth(tmp_path: Path, registration: bool = True) -> AuthService:
+def _auth(tmp_path: Path, registration: bool = True, poll_interval: int = 0) -> AuthService:
     return AuthService(
         str(tmp_path / "stickerhub.db"),
         registration_enabled=registration,
         password_hasher=_FAST_HASHER,
+        device_poll_interval=poll_interval,
     )
 
 
@@ -119,28 +122,52 @@ def test_session_lifecycle_and_expiry(tmp_path: Path) -> None:
     assert all(len(value) == 64 for value in hashes)
 
 
-def test_sync_token_issue_rotate_revoke(tmp_path: Path) -> None:
+def test_sync_tokens_are_per_device(tmp_path: Path) -> None:
     async def _flow() -> None:
         auth = _auth(tmp_path)
         await auth.initialize()
         user = await auth.register("alice", "fake-password-1")
-        assert await auth.get_sync_token_info(user.user_id) is None
+        other = await auth.register("bob", "fake-password-2")
+        assert await auth.list_sync_tokens(user.user_id) == []
 
-        first, info = await auth.issue_sync_token(user.user_id)
+        first, info = await auth.issue_sync_token(user.user_id, " 办公室\nMac ")
         assert first.startswith(SYNC_TOKEN_PREFIX) and first not in info.token_hint
+        assert info.label == "办公室 Mac" and info.source == "manual"
         found = await auth.get_sync_token_user(first)
         assert found is not None and found.user_id == user.user_id
-        refreshed = await auth.get_sync_token_info(user.user_id)
-        assert refreshed is not None and refreshed.last_used_at is not None
+        [listed] = await auth.list_sync_tokens(user.user_id)
+        assert listed.token_id == info.token_id and listed.last_used_at is not None
 
-        second, _ = await auth.issue_sync_token(user.user_id)
+        # 第二台设备不会踢掉第一台
+        second, info2 = await auth.issue_sync_token(user.user_id, "家里 Mac")
+        assert await auth.get_sync_token_user(first) is not None
+        assert await auth.get_sync_token_user(second) is not None
+        tokens = await auth.list_sync_tokens(user.user_id)
+        assert [t.token_id for t in tokens] == [info2.token_id, info.token_id]
+
+        # 只能吊销自己的令牌，且按条吊销
+        assert await auth.revoke_sync_token(other.user_id, info.token_id) is False
+        assert await auth.revoke_sync_token(user.user_id, info.token_id) is True
         assert await auth.get_sync_token_user(first) is None
         assert await auth.get_sync_token_user(second) is not None
+        assert await auth.revoke_sync_token(user.user_id, info.token_id) is False
 
-        assert await auth.revoke_sync_token(user.user_id) is True
+        assert await auth.revoke_sync_token_by_value(second) is True
         assert await auth.get_sync_token_user(second) is None
-        assert await auth.revoke_sync_token(user.user_id) is False
         assert await auth.get_sync_token_user("not-a-token") is None
+
+    asyncio.run(_flow())
+
+
+def test_sync_tokens_capped_per_user(tmp_path: Path) -> None:
+    async def _flow() -> None:
+        auth = _auth(tmp_path)
+        await auth.initialize()
+        user = await auth.register("alice", "fake-password-1")
+        for _ in range(MAX_SYNC_TOKENS_PER_USER):
+            await auth.issue_sync_token(user.user_id)
+        with pytest.raises(UserFacingError):
+            await auth.issue_sync_token(user.user_id)
 
     asyncio.run(_flow())
 
@@ -202,3 +229,126 @@ def test_rate_limiter_bounds_key_count() -> None:
     for index in range(50):
         limiter.hit(f"k{index}")
     assert len(limiter._hits) <= 10  # pylint: disable=protected-access
+
+
+def test_normalize_user_code() -> None:
+    assert normalize_user_code(" abcd-efgh ") == "ABCDEFGH"
+    assert normalize_user_code("ABCD EFGH") == "ABCDEFGH"
+    assert normalize_user_code("ABCD-EFG") is None
+    # 去混淆字符表不含 0 / O / 1 / I / L
+    assert normalize_user_code("ABCD-EFG0") is None
+    assert normalize_user_code("") is None
+
+
+def test_device_flow_approve_then_single_consume(tmp_path: Path) -> None:
+    async def _flow() -> None:
+        auth = _auth(tmp_path)
+        await auth.initialize()
+        user = await auth.register("alice", "fake-password-1")
+        started = await auth.start_device_auth("飞书侧边栏 · macOS")
+        assert len(started.user_code) == 9 and started.user_code[4] == "-"
+        assert started.expires_in == 300
+
+        assert (await auth.poll_device_auth(started.device_code)).status == "pending"
+        assert await auth.lookup_device_auth(started.user_code.lower()) == "飞书侧边栏 · macOS"
+        assert await auth.approve_device_auth(user.user_id, started.user_code, "办公室 Mac")
+        # 已批准的确认码不能再次批准或拒绝
+        assert not await auth.approve_device_auth(user.user_id, started.user_code)
+        assert not await auth.deny_device_auth(started.user_code)
+        assert await auth.lookup_device_auth(started.user_code) is None
+
+        result = await auth.poll_device_auth(started.device_code)
+        assert result.status == "approved" and result.token and result.info
+        assert result.info.label == "办公室 Mac" and result.info.source == "device"
+        found = await auth.get_sync_token_user(result.token)
+        assert found is not None and found.user_id == user.user_id
+        # 令牌只发一次：再次轮询视为过期
+        again = await auth.poll_device_auth(started.device_code)
+        assert again.status == "expired" and again.token is None
+
+    asyncio.run(_flow())
+    with sqlite3.connect(tmp_path / "stickerhub.db") as conn:
+        row = conn.execute(
+            "SELECT device_code_hash, user_code_hash, status FROM device_auth_requests"
+        ).fetchone()
+    # 库里只有哈希
+    assert len(row[0]) == 64 and len(row[1]) == 64 and row[2] == "consumed"
+
+
+def test_device_flow_deny_unknown_and_expired(tmp_path: Path) -> None:
+    async def _flow() -> None:
+        auth = _auth(tmp_path)
+        await auth.initialize()
+        user = await auth.register("alice", "fake-password-1")
+
+        denied = await auth.start_device_auth()
+        assert await auth.lookup_device_auth(denied.user_code) == "飞书侧边栏"
+        assert await auth.deny_device_auth(denied.user_code)
+        assert (await auth.poll_device_auth(denied.device_code)).status == "denied"
+        assert (await auth.poll_device_auth(denied.device_code)).status == "expired"
+
+        assert (await auth.poll_device_auth("unknown-device-code")).status == "expired"
+        assert (await auth.poll_device_auth("x" * 200)).status == "expired"
+        assert not await auth.approve_device_auth(user.user_id, "ABCD-EFGH")
+        assert not await auth.approve_device_auth(user.user_id, "bad")
+
+        expired = await auth.start_device_auth()
+        with sqlite3.connect(tmp_path / "stickerhub.db") as conn:
+            conn.execute("UPDATE device_auth_requests SET expires_at = 0")
+        assert not await auth.approve_device_auth(user.user_id, expired.user_code)
+        assert (await auth.poll_device_auth(expired.device_code)).status == "expired"
+
+    asyncio.run(_flow())
+
+
+def test_device_flow_approved_but_expired_is_not_consumed(tmp_path: Path) -> None:
+    async def _flow() -> None:
+        auth = _auth(tmp_path)
+        await auth.initialize()
+        user = await auth.register("alice", "fake-password-1")
+        started = await auth.start_device_auth()
+        assert await auth.approve_device_auth(user.user_id, started.user_code)
+        with sqlite3.connect(tmp_path / "stickerhub.db") as conn:
+            conn.execute("UPDATE device_auth_requests SET expires_at = 0")
+        assert (await auth.poll_device_auth(started.device_code)).status == "expired"
+        assert await auth.list_sync_tokens(user.user_id) == []
+
+    asyncio.run(_flow())
+
+
+def test_device_flow_slow_down_and_fast_poll_limit(tmp_path: Path) -> None:
+    async def _flow() -> None:
+        auth = _auth(tmp_path, poll_interval=5)
+        await auth.initialize()
+        started = await auth.start_device_auth()
+        assert (await auth.poll_device_auth(started.device_code)).status == "pending"
+        statuses = [(await auth.poll_device_auth(started.device_code)).status for _ in range(20)]
+        assert statuses[:19] == ["slow_down"] * 19
+        # 连续过快轮询到上限后请求作废
+        assert statuses[19] == "expired"
+        assert (await auth.poll_device_auth(started.device_code)).status == "expired"
+
+    asyncio.run(_flow())
+
+
+def test_device_flow_respects_device_cap(tmp_path: Path) -> None:
+    async def _flow() -> None:
+        auth = _auth(tmp_path)
+        await auth.initialize()
+        user = await auth.register("alice", "fake-password-1")
+        started = await auth.start_device_auth()
+        assert await auth.approve_device_auth(user.user_id, started.user_code)
+        for _ in range(MAX_SYNC_TOKENS_PER_USER):
+            await auth.issue_sync_token(user.user_id)
+        # 批准后到轮询之间设备数已满：不签发，请求保持 approved，吊销一台后可继续领取
+        with pytest.raises(UserFacingError):
+            await auth.poll_device_auth(started.device_code)
+        [newest, *_] = await auth.list_sync_tokens(user.user_id)
+        await auth.revoke_sync_token(user.user_id, newest.token_id)
+        assert (await auth.poll_device_auth(started.device_code)).status == "approved"
+
+        blocked = await auth.start_device_auth()
+        with pytest.raises(UserFacingError):
+            await auth.approve_device_auth(user.user_id, blocked.user_code)
+
+    asyncio.run(_flow())

@@ -2,7 +2,10 @@ import asyncio
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from stickerhub.core.errors import UserFacingError
+from stickerhub.services import database
 from stickerhub.services.binding import BindingService, BindingStore
 from stickerhub.services.database import SCHEMA_VERSION, initialize_database
 
@@ -256,12 +259,123 @@ def test_v1_database_upgrades_to_v2(tmp_path: Path) -> None:
     initialize_database(db_path)
     with sqlite3.connect(db_path) as conn:
         # 模拟停留在 v1 的旧库：删除 v2 表并回退版本号
-        for table in ("web_sessions", "sync_tokens", "web_bind_codes", "app_secrets"):
+        for table in (
+            "web_sessions",
+            "sync_tokens",
+            "web_bind_codes",
+            "app_secrets",
+            "device_auth_requests",
+        ):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("PRAGMA user_version = 1")
 
     initialize_database(db_path)
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 2
-        assert {"web_sessions", "sync_tokens", "web_bind_codes", "app_secrets"} <= _tables(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+        assert {
+            "web_sessions",
+            "sync_tokens",
+            "web_bind_codes",
+            "app_secrets",
+            "device_auth_requests",
+        } <= _tables(conn)
         assert conn.execute("SELECT COUNT(*) FROM platform_bindings").fetchone()[0] == 3
+
+
+# schema v2 的 sync_tokens（以 user_id 为主键，每个账号只有一个令牌）
+_V2_SYNC_TOKENS = """
+DROP TABLE sync_tokens;
+DROP TABLE device_auth_requests;
+CREATE TABLE sync_tokens (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_hint TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+);
+INSERT INTO users (id, hub_id, username, created_at, updated_at)
+VALUES (101, 'hub_v2_a', 'alice', 1, 1), (102, 'hub_v2_b', 'bob', 1, 1);
+INSERT INTO sync_tokens VALUES (101, 'hash_fake_a', 'shst_aaaa…zzzz', 1000, 2000);
+INSERT INTO sync_tokens VALUES (102, 'hash_fake_b', 'shst_bbbb…yyyy', 1500, NULL);
+PRAGMA user_version = 2;
+"""
+
+
+def _create_v2_db(path: Path) -> None:
+    initialize_database(path)
+    with sqlite3.connect(path) as conn:
+        conn.executescript(_V2_SYNC_TOKENS)
+
+
+def test_v2_database_upgrades_to_v3_and_keeps_sync_tokens(tmp_path: Path) -> None:
+    db_path = tmp_path / "stickerhub.db"
+    _create_v2_db(db_path)
+
+    initialize_database(db_path)
+
+    backups = list(tmp_path.glob("stickerhub.db.bak-v2-*"))
+    assert len(backups) == 1
+    with sqlite3.connect(backups[0]) as backup_conn:
+        assert backup_conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert "device_auth_requests" not in _tables(backup_conn)
+
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert "device_auth_requests" in _tables(conn)
+        assert "sync_tokens_v3" not in _tables(conn)
+        rows = [
+            dict(row)
+            for row in conn.execute(
+                "SELECT user_id, token_hash, token_hint, label, source, created_at, last_used_at "
+                "FROM sync_tokens ORDER BY user_id"
+            )
+        ]
+        assert rows == [
+            {
+                "user_id": 101,
+                "token_hash": "hash_fake_a",
+                "token_hint": "shst_aaaa…zzzz",
+                "label": "",
+                "source": "manual",
+                "created_at": 1000,
+                "last_used_at": 2000,
+            },
+            {
+                "user_id": 102,
+                "token_hash": "hash_fake_b",
+                "token_hint": "shst_bbbb…yyyy",
+                "label": "",
+                "source": "manual",
+                "created_at": 1500,
+                "last_used_at": None,
+            },
+        ]
+        # 同一账号现在可以持有多个令牌
+        conn.execute(
+            "INSERT INTO sync_tokens (user_id, token_hash, token_hint, created_at) "
+            "VALUES (101, 'hash_fake_c', 'shst_cccc…xxxx', 3000)"
+        )
+        assert (
+            conn.execute("SELECT COUNT(*) FROM sync_tokens WHERE user_id = 101").fetchone()[0] == 2
+        )
+
+    # 再次初始化不再迁移、不再备份
+    initialize_database(db_path)
+    assert len(list(tmp_path.glob("stickerhub.db.bak-*"))) == 1
+
+
+def test_v3_migration_failure_rolls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    db_path = tmp_path / "stickerhub.db"
+    _create_v2_db(db_path)
+    monkeypatch.setattr(database, "_V3_DEVICE_AUTH", "CREATE TABLE broken (")
+
+    with pytest.raises(sqlite3.OperationalError):
+        initialize_database(db_path)
+
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert "sync_tokens_v3" not in _tables(conn)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(sync_tokens)")}
+        assert "label" not in columns
+        assert conn.execute("SELECT COUNT(*) FROM sync_tokens").fetchone()[0] == 2
