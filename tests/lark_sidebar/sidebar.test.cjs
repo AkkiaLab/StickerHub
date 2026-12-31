@@ -262,3 +262,50 @@ test('currentRootOf resolves FiberRoot.current and nearestFiber walks up the DOM
   assert.equal(SHL.nearestFiber(child), leaf);
   assert.equal(SHL.nearestFiber({ parentNode: null }), null);
 });
+
+test('parseSyncResponse exposes the backend sidebar version only when well-formed', () => {
+  const sync = sampleSync();
+  assert.equal(SHL.parseSyncResponse(sync).latestSidebar, '');
+  sync.lark_sidebar = { version: '1.2.3' };
+  assert.equal(SHL.parseSyncResponse(sync).latestSidebar, '1.2.3');
+  for (const bad of [null, 'x', { version: 1 }, { version: '1.2' }, { version: '1.2.3; rm -rf ~' }]) {
+    sync.lark_sidebar = bad;
+    assert.equal(SHL.parseSyncResponse(sync).latestSidebar, '');
+  }
+});
+
+test('compareVersions orders X.Y.Z numerically and rejects other formats', () => {
+  assert.equal(SHL.compareVersions('1.10.0', '1.9.9'), 1);
+  assert.equal(SHL.compareVersions('1.0.0', '1.0.0'), 0);
+  assert.equal(SHL.compareVersions('0.9.0', '1.0.0'), -1);
+  assert.equal(SHL.compareVersions('v1.0.0', '1.0.0'), null);
+  assert.equal(SHL.compareVersions('', '1.0.0'), null);
+  assert.equal(SHL.isNewerVersion('1.2.0', '1.1.0'), true);
+  assert.equal(SHL.isNewerVersion('1.1.0', '1.1.0'), false);
+  assert.equal(SHL.isNewerVersion('1.0.0', '1.1.0'), false);
+  assert.equal(SHL.isNewerVersion('', '1.1.0'), false);
+});
+
+test('updateCommand is built locally from a plain host and never from arbitrary text', () => {
+  assert.equal(
+    SHL.updateCommand('https://sticker.example.com/'),
+    'curl -fsSL https://sticker.example.com/api/lark-sidebar/install.sh | sh -s -- --server https://sticker.example.com',
+  );
+  assert.equal(
+    SHL.updateCommand('http://127.0.0.1:8080'),
+    'curl -fsSL http://127.0.0.1:8080/api/lark-sidebar/install.sh | sh -s -- --server http://127.0.0.1:8080',
+  );
+  assert.equal(SHL.updateCommand(''), '');
+  assert.equal(SHL.updateCommand('https://a;touch${IFS}x'), '');
+  assert.equal(SHL.updateCommand('https://a$(id)'), '');
+  assert.equal(SHL.updateCommand('https://a`id`'), '');
+});
+
+test('sidebar version matches the injector version', () => {
+  const fs = require('node:fs');
+  const py = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'stickerhub_lark.py'), 'utf8');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const pyVersion = /^VERSION = "([^"]+)"$/m.exec(py)[1];
+  const jsVersion = /^var STICKERHUB_LARK_VERSION = '([^']+)';$/m.exec(js)[1];
+  assert.equal(jsVersion, pyVersion);
+});
