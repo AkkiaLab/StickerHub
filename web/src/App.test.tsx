@@ -5,7 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { PackSummary } from "./api";
 import { fakeServer } from "./test/fakeServer";
-import { buildSidebarConfig, moveItem, packKind } from "./util";
+import { buildSidebarCommands, buildSidebarConfig, moveItem, packKind } from "./util";
 
 // 以下账号、贴纸包与令牌均为虚构测试数据
 const USER = { id: 1, username: "alice", role: "user" };
@@ -358,5 +358,58 @@ describe("轮询与写入并发", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("飞书侧边栏", () => {
+  it("展示内置补丁版本、下载入口，并按当前访问地址生成安装命令", async () => {
+    fakeServer({
+      ...loggedIn,
+      "GET /api/lark-sidebar": () => ({
+        json: {
+          version: "1.1.0",
+          file: "stickerhub-lark-sidebar-1.1.0.tar.gz",
+          size: 27_000,
+          sha256: "a".repeat(64),
+        },
+      }),
+    });
+    window.location.hash = "#/sidebar";
+    render(<App />);
+
+    const box = await screen.findByTestId("sidebar-bundle");
+    expect(box).toHaveTextContent("v1.1.0");
+    expect(box).toHaveTextContent("a".repeat(64));
+    expect(screen.getByRole("link", { name: "下载补丁包" })).toHaveAttribute(
+      "href",
+      "/api/lark-sidebar/download",
+    );
+    const origin = window.location.origin;
+    expect(
+      screen.getByText(
+        `curl -fsSL ${origin}/api/lark-sidebar/install.sh | sh -s -- --server ${origin}`,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("python3 ~/.stickerhub-lark/app/stickerhub_lark.py restore"),
+    ).toBeInTheDocument();
+  });
+
+  it("未内置补丁包时给出说明", async () => {
+    fakeServer({
+      ...loggedIn,
+      "GET /api/lark-sidebar": () => ({ status: 404, json: { detail: "未内置" } }),
+    });
+    window.location.hash = "#/sidebar";
+    render(<App />);
+    expect(await screen.findByText(/当前部署未内置侧边栏补丁包/)).toBeInTheDocument();
+  });
+
+  it("安装命令只接受普通主机地址", () => {
+    expect(buildSidebarCommands("https://sticker.example.test/")?.install).toBe(
+      "curl -fsSL https://sticker.example.test/api/lark-sidebar/install.sh | sh -s -- --server https://sticker.example.test",
+    );
+    expect(buildSidebarCommands("http://[::1]:8080")).toBeNull();
+    expect(buildSidebarCommands("https://a$(id)")).toBeNull();
   });
 });

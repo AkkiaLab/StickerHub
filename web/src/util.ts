@@ -91,6 +91,29 @@ export function buildSidebarConfig(origin: string, token: string | null): string
   );
 }
 
+// 与 lark_sidebar/install.sh 的校验一致：只允许 http(s)://ASCII 主机[:端口]，避免拼出含 shell 元字符的命令
+const COMMAND_ORIGIN_RE = /^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?$/;
+
+export interface SidebarCommands {
+  install: string;
+  status: string;
+  reinject: string;
+  restore: string;
+}
+
+/** 飞书侧边栏安装/更新与维护命令；地址取当前访问地址，不在构建期写死。地址不适合拼命令时返回 null。 */
+export function buildSidebarCommands(origin: string): SidebarCommands | null {
+  const server = origin.replace(/\/+$/, "");
+  if (!COMMAND_ORIGIN_RE.test(server)) return null;
+  const cli = "python3 ~/.stickerhub-lark/app/stickerhub_lark.py";
+  return {
+    install: `curl -fsSL ${server}/api/lark-sidebar/install.sh | sh -s -- --server ${server}`,
+    status: `${cli} status`,
+    reinject: `${cli} reinject`,
+    restore: `${cli} restore`,
+  };
+}
+
 export type PackKind = "static" | "animated" | "mixed" | "empty";
 
 export function packKind(items: { is_animated: boolean }[]): PackKind {
