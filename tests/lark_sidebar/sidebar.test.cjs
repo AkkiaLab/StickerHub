@@ -501,7 +501,7 @@ function fakeDoc(body) {
   return {
     documentElement: html,
     body,
-    querySelector: (sel) => (matches(body, sel) ? body : body.querySelector(sel)),
+    querySelectorAll: (sel) => (matches(body, sel) ? [body] : []).concat(body.querySelectorAll(sel)),
   };
 }
 
@@ -629,8 +629,6 @@ test('toolbar summary covers buttons with SVG structure and skips the draft edit
     counts: { path: 2, circle: 1 },
     usesFill: true,
     usesStroke: true,
-    fillValues: ['currentColor'],
-    strokeValues: ['#333'],
   });
   assert.equal(buttons[1].hasSvg, false);
   assert.equal(buttons[1].svgSummary, null);
@@ -653,8 +651,9 @@ test('diagnostics never leak text, names, URLs or private labels', () => {
     assert.ok(!json.includes(secret), secret);
   }
   assert.equal(SHL.safeLabel('表情'), '表情');
-  assert.equal(SHL.safeLabel(' Emoji  panel '), 'Emoji panel');
-  assert.equal(SHL.safeLabel('a'.repeat(25)), '');
+  assert.equal(SHL.safeLabel(' Emoji '), 'Emoji');
+  assert.equal(SHL.safeLabel('Alice'), '');
+  assert.equal(SHL.safeLabel('项目群'), '');
   assert.equal(SHL.safeLabel('someone@example.test'), '');
   assert.equal(SHL.safeLabel('https://x'), '');
   assert.equal(SHL.safeLabel('群 12345'), '');
@@ -672,11 +671,105 @@ test('theme variables are read from html and body and empty values are dropped',
 
 test('a failing section is reported as an error without breaking the report', () => {
   const page = chatPage(false);
-  page.doc.querySelector = () => { throw new Error('boom'); };
+  page.doc.querySelectorAll = () => { throw new Error('boom'); };
   const report = diagnose(page);
   assert.equal(report.nativePanel, null); // 单个选择器失败按未找到处理
   const broken = SHL.collectDiagnostics({ version: '1.0.0', doc: null, getStyle, editors: [], editor: null });
-  assert.ok(broken.themeVars.error);
+  assert.deepEqual(broken.themeVars, { error: 'section_failed' });
   assert.deepEqual(broken.toolbarButtons, []);
   assert.deepEqual(broken.viewport, { width: 0, height: 0, dpr: 0 });
+});
+
+test('unknown short labels, SVG paint values and URL-like theme values never reach the report', () => {
+  const page = chatPage(true);
+  const toolbar = page.emojiBtn.parentElement;
+  const grad = fakeEl('svg', { viewBox: '0 0 16 16' }, [
+    fakeEl('path', { fill: 'url(#Fake_Grad_Secret)', stroke: 'url(https://assets.example.test/fake.svg#g)' }),
+  ]);
+  for (const btn of [
+    fakeEl('button', { 'aria-label': 'Alice', title: '项目群' }, [grad]),
+    fakeEl('div', { role: 'button', 'aria-label': '张三', title: 'Bob' }),
+  ]) { btn.parentElement = toolbar; toolbar.children.push(btn); }
+  page.doc.body.style.vars['--bg-float'] = 'url(https://assets.example.test/fake-bg.png)';
+  page.doc.body.style.vars['--line-border-card'] = 'url("data:image/png;base64,AAAA")';
+  page.doc.body.style.backgroundColor = 'rgb(1, 2, 3)';
+  const report = diagnose(page);
+  const json = JSON.stringify(report);
+  for (const secret of ['Alice', '项目群', '张三', 'Bob', 'Fake_Grad_Secret', 'assets.example.test', 'base64', 'url(']) {
+    assert.ok(!json.includes(secret), secret);
+  }
+  const labels = report.toolbarButtons.map((b) => [b.ariaLabel, b.title]);
+  assert.deepEqual(labels, [['表情', '表情'], ['', ''], ['', ''], ['', '']]);
+  assert.deepEqual(report.toolbarButtons[2].svgSummary, {
+    viewBox: '0 0 16 16', counts: { path: 1 }, usesFill: true, usesStroke: true,
+  });
+  assert.equal(report.themeVars.body['--bg-float'], undefined);
+  assert.equal(report.themeVars.body['--bg-body'], '#ffffff');
+  assert.equal(SHL.safeValue('URL(x)'), '');
+  assert.equal(SHL.safeValue(' 0 2px 4px rgba(0,0,0,.1) '), '0 2px 4px rgba(0,0,0,.1)');
+});
+
+test('section errors use a fixed code instead of the exception text', () => {
+  const page = chatPage(false);
+  Object.defineProperty(page.doc, 'documentElement', { get: () => { throw new Error('SECRET_ERROR_TEXT'); } });
+  const report = diagnose(page);
+  assert.deepEqual(report.themeVars, { error: 'section_failed' });
+  assert.ok(!JSON.stringify(report).includes('SECRET_ERROR_TEXT'));
+});
+
+test('hidden native panel nodes are ignored and visible candidates win in priority order', () => {
+  const hidden = () => fakeEl('div', { class: 'sticker-img-wrapper' }, [], {
+    rect: { left: 0, top: 0, width: 0, height: 0 }, style: { display: 'none' },
+  });
+  const onlyHidden = fakeDoc(fakeEl('body', {}, [hidden()]));
+  assert.equal(SHL.findNativePanel(onlyHidden, getStyle), null);
+  const invisible = fakeEl('div', { class: 'sticker-img-wrapper' }, [], { style: { visibility: 'hidden' } });
+  assert.equal(SHL.findNativePanel(fakeDoc(fakeEl('body', {}, [invisible])), getStyle), null);
+
+  const visible = fakeEl('div', { class: 'sticker-img-wrapper' });
+  const found = SHL.findNativePanel(fakeDoc(fakeEl('body', {}, [hidden(), visible])), getStyle);
+  assert.equal(found.node, visible);
+  assert.equal(found.selector, '.sticker-img-wrapper');
+
+  // 贴纸格只有隐藏节点时，回退到可见的表情面板类名特征
+  const panel = fakeEl('div', { class: 'larkc-emojiPanel-root' });
+  const fallback = SHL.findNativePanel(fakeDoc(fakeEl('body', {}, [hidden(), panel])), getStyle);
+  assert.equal(fallback.node, panel);
+
+  const page = chatPage(false);
+  const stale = hidden();
+  stale.parentElement = page.doc.body;
+  page.doc.body.children.push(stale);
+  assert.equal(diagnose(page).nativePanel, null);
+});
+
+function deepFreeze(o) {
+  Object.values(o).forEach((v) => { if (v && typeof v === 'object' && !Object.isFrozen(v)) deepFreeze(v); });
+  return Object.freeze(o);
+}
+
+test('peekSenderStatus matches resolveSender outcomes without touching the send cache', () => {
+  const editor = {};
+  const fn = () => 1;
+  const cache = deepFreeze({ fn, editor, editorId: 'e1' });
+  const before = { ...cache };
+  assert.equal(SHL.peekSenderStatus({ status: 'ok', fn: () => 2 }, cache, editor, 'e1', true), 'ok');
+  assert.equal(SHL.peekSenderStatus({ status: 'none', fn: null }, cache, editor, 'e1', true), 'cached');
+  assert.equal(SHL.peekSenderStatus({ status: 'none', fn: null }, cache, editor, 'e2', true), 'none');
+  for (const status of ['ambiguous', 'unlocated', 'incomplete']) {
+    assert.equal(SHL.peekSenderStatus({ status, fn: null }, cache, editor, 'e1', true), status);
+  }
+  assert.equal(SHL.peekSenderStatus(null, null, editor, '', true), 'unlocated');
+  assert.deepEqual({ ...cache }, before);
+  assert.equal(cache.fn, fn);
+});
+
+test('diagnostics UI uses the read-only sender check, never resolveSender', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const body = /function diagnosticsText\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(body.includes('peekSender('));
+  assert.ok(!body.includes('resolveSender('));
+  const peek = /function peekSender\(editor\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(!/sendCache\s*=/.test(peek));
 });

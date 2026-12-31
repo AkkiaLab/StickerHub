@@ -355,6 +355,16 @@ var SHL = (function () {
     return cache.fn;
   }
 
+  /*
+   * 只读地判断发送入口状态（诊断用）：与 resolveSender 的结论一致，但不写入、不清空发送缓存。
+   * found 为 findSendStickerMessage 的结果；返回状态字符串。
+   */
+  function peekSenderStatus(found, cache, editor, editorId, connected) {
+    var status = found && found.status ? String(found.status) : 'unlocated';
+    if (status === 'ok') return 'ok';
+    return cachedSender(cache, editor, editorId, status, connected) ? 'cached' : status;
+  }
+
   // 输入框或其最近的 React 管理祖先节点的 fiber
   function nearestFiber(el) {
     for (var node = el, i = 0; node && i < 40; node = node.parentNode, i++) {
@@ -502,8 +512,20 @@ var SHL = (function () {
   var DIAG_CHILDREN_MAX = 10;
   var DIAG_TOOLBAR_MAX = 30;
   var DIAG_TOOLBAR_DEPTH = 4;
-  var DIAG_LABEL_MAX = 24;
-  var DIAG_SVG_VALUES_MAX = 5;
+  // 工具栏 aria-label / title 白名单：只输出这些已知 UI 标签（不区分大小写、精确匹配），其余一律置空，
+  // 避免把昵称、会话名等私有文本带进诊断结果
+  var DIAG_KNOWN_LABELS = [
+    '表情', '表情包', '贴纸', '图片', '文件', '截图', '发送', '更多', '格式', '文本格式', '字体', '提及', '语音',
+    '视频', '视频会议', '日程', '任务', '投票', '文档', '云文档', '红包', '位置', '链接', '代码块', '加粗', '斜体',
+    '下划线', '删除线', '引用', '有序列表', '无序列表', '展开', '收起', '全屏', '退出全屏', '关闭', '设置',
+    'emoji', 'sticker', 'stickers', 'image', 'images', 'picture', 'file', 'files', 'screenshot', 'send', 'more',
+    'format', 'font', 'mention', 'voice', 'video', 'calendar', 'task', 'vote', 'poll', 'docs', 'document', 'link',
+    'code', 'bold', 'italic', 'underline', 'strikethrough', 'quote', 'expand', 'collapse', 'fullscreen', 'close',
+    'settings',
+  ];
+  // 分区出错时只输出固定错误码，不输出异常原文
+  var DIAG_ERROR_CODE = 'section_failed';
+  var DIAG_URL_RE = /url\(|:\/\//i;
   var DIAG_STYLE_PROPS = [
     'position', 'top', 'bottom', 'left', 'right', 'transform', 'display', 'flexDirection', 'overflow',
     'zIndex', 'backgroundColor', 'borderRadius', 'boxShadow',
@@ -558,7 +580,7 @@ var SHL = (function () {
     var out = {};
     try {
       var cs = getStyle(node);
-      DIAG_STYLE_PROPS.forEach(function (p) { out[p] = truncate(cs && cs[p] != null ? cs[p] : '', 200); });
+      DIAG_STYLE_PROPS.forEach(function (p) { out[p] = safeValue(cs && cs[p] != null ? cs[p] : ''); });
     } catch (e) { return null; }
     return out;
   }
@@ -573,12 +595,27 @@ var SHL = (function () {
     return truncate(tagOf(node) + (cls ? '.' + cls.split(' ').join('.') : ''), DIAG_CLS_MAX);
   }
 
-  // aria-label / title 只保留短 UI 标识；疑似账号、地址、长数字或长文本一律丢弃
+  // aria-label / title 只保留白名单中的已知 UI 标签，未知标签置空
   function safeLabel(raw) {
     var s = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
-    if (!s || s.length > DIAG_LABEL_MAX) return '';
-    if (/[@/\\:]|\d{4,}/.test(s)) return '';
-    return s;
+    return s && DIAG_KNOWN_LABELS.indexOf(s.toLowerCase()) !== -1 ? s : '';
+  }
+
+  // 样式与主题变量的取值：含 url(...) 或 scheme:// 的值整体丢弃（可能是图片或资源地址）
+  function safeValue(raw) {
+    var v = String(raw == null ? '' : raw).trim();
+    return DIAG_URL_RE.test(v) ? '' : truncate(v, 200);
+  }
+
+  // 可见：有尺寸，且自身计算样式不是 display:none / visibility:hidden
+  function isVisibleNode(node, getStyle) {
+    var r = rectOf(node);
+    if (!r || r.w <= 0 || r.h <= 0) return false;
+    try {
+      var cs = getStyle ? getStyle(node) : null;
+      if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) return false;
+    } catch (e) { /* 取不到样式时只按尺寸判断 */ }
+    return true;
   }
 
   function summarizeNode(node, getStyle) {
@@ -606,25 +643,23 @@ var SHL = (function () {
     return out;
   }
 
-  function findNativePanel(doc) {
+  // 按选择器优先级遍历候选，返回第一个可见节点；隐藏（未打开或已关闭）的面板节点不算
+  function findNativePanel(doc, getStyle) {
     for (var i = 0; i < DIAG_PANEL_SELECTORS.length; i++) {
-      var node = null;
-      try { node = doc.querySelector(DIAG_PANEL_SELECTORS[i]); } catch (e) { node = null; }
-      if (node) return { selector: DIAG_PANEL_SELECTORS[i], node: node };
+      var nodes = [];
+      try { nodes = Array.prototype.slice.call(doc.querySelectorAll(DIAG_PANEL_SELECTORS[i])); } catch (e) { nodes = []; }
+      for (var j = 0; j < nodes.length; j++) {
+        if (isVisibleNode(nodes[j], getStyle)) return { selector: DIAG_PANEL_SELECTORS[i], node: nodes[j] };
+      }
     }
     return null;
   }
 
-  function pushUnique(list, value) {
-    var v = truncate(value, 40);
-    if (v && list.indexOf(v) === -1 && list.length < DIAG_SVG_VALUES_MAX) list.push(v);
-  }
-
-  // SVG 结构摘要：viewBox、子元素标签计数、是否使用 fill/stroke 及前几个取值（颜色或 currentColor）
+  // SVG 结构摘要：viewBox、子元素标签计数、是否使用 fill/stroke（只输出标志，不输出取值）
   function summarizeSvg(svg) {
     var counts = {};
-    var fills = [];
-    var strokes = [];
+    var usesFill = false;
+    var usesStroke = false;
     var nodes = [svg];
     try { nodes = nodes.concat(Array.prototype.slice.call(svg.querySelectorAll('*'))); } catch (e) { /* ignore */ }
     nodes.forEach(function (n) {
@@ -634,16 +669,15 @@ var SHL = (function () {
       }
       var f = attrOf(n, 'fill').trim();
       var s = attrOf(n, 'stroke').trim();
-      if (f && f !== 'none') pushUnique(fills, f);
-      if (s && s !== 'none') pushUnique(strokes, s);
+      if (f && f !== 'none') usesFill = true;
+      if (s && s !== 'none') usesStroke = true;
     });
+    var viewBox = attrOf(svg, 'viewBox').trim();
     return {
-      viewBox: truncate(attrOf(svg, 'viewBox'), 60),
+      viewBox: /^[-\d.\s,]{1,60}$/.test(viewBox) ? viewBox : '',
       counts: counts,
-      usesFill: fills.length > 0,
-      usesStroke: strokes.length > 0,
-      fillValues: fills,
-      strokeValues: strokes,
+      usesFill: usesFill,
+      usesStroke: usesStroke,
     };
   }
 
@@ -711,8 +745,8 @@ var SHL = (function () {
           try { v = cs && typeof cs.getPropertyValue === 'function' ? String(cs.getPropertyValue(name) || '') : ''; } catch (e) {
             v = '';
           }
-          v = v.trim();
-          if (v) vars[name] = truncate(v, 200);
+          v = safeValue(v);
+          if (v) vars[name] = v;
         });
       }
       out[k] = vars;
@@ -721,7 +755,7 @@ var SHL = (function () {
   }
 
   function diagSection(fn) {
-    try { return fn(); } catch (e) { return { error: truncate(String((e && e.message) || e), 200) }; }
+    try { return fn(); } catch (e) { return { error: DIAG_ERROR_CODE }; }
   }
 
   /*
@@ -742,7 +776,7 @@ var SHL = (function () {
         return { count: editors.length, rects: editors.map(rectOf), senderStatus: String(env.senderStatus || '') };
       }),
       nativePanel: diagSection(function () {
-        var found = findNativePanel(doc);
+        var found = findNativePanel(doc, getStyle);
         if (!found) return null;
         return { anchor: found.selector, ancestors: ancestorChain(found.node, getStyle, DIAG_ANCESTORS_MAX) };
       }),
@@ -774,6 +808,8 @@ var SHL = (function () {
     toolbarScopeOf: toolbarScopeOf,
     collectThemeVars: collectThemeVars,
     safeLabel: safeLabel,
+    safeValue: safeValue,
+    peekSenderStatus: peekSenderStatus,
     DIAG_THEME_VARS: DIAG_THEME_VARS,
     UPLOAD_SECURE_IMAGE_CMD: UPLOAD_SECURE_IMAGE_CMD,
     createSendFlow: createSendFlow,
@@ -998,6 +1034,15 @@ function stickerhubLarkBoot(win, doc) {
     if (found.status !== 'none') state.sendCache = null;
     var fn = SHL.cachedSender(state.sendCache, editor, id, found.status, editor.isConnected);
     return { fn: fn, status: fn ? 'cached' : found.status };
+  }
+
+  // 诊断用：只读解析发送入口状态，不改动 state.sendCache
+  function peekSender(editor) {
+    var others = Array.prototype.slice.call(doc.querySelectorAll(EDITOR_SEL));
+    var found = SHL.findSendStickerMessage(SHL.currentRootOf(SHL.nearestFiber(editor)), editor, {
+      otherEditors: others,
+    });
+    return SHL.peekSenderStatus(found, state.sendCache, editor, editorIdentity(editor), editor.isConnected);
   }
 
   // ---------------------------------------------------------------- sync
@@ -1482,7 +1527,7 @@ function stickerhubLarkBoot(win, doc) {
     var editor = currentEditor();
     var status = 'no-editor';
     if (editor) {
-      try { status = resolveSender(editor).status; } catch (e) { status = 'error'; }
+      try { status = peekSender(editor); } catch (e) { status = 'error'; }
     }
     var report = SHL.collectDiagnostics({
       version: STICKERHUB_LARK_VERSION,
