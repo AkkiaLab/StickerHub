@@ -1500,6 +1500,110 @@ test('nativeStickerFromTree skips cells whose ownership cannot be confirmed', ()
   assert.equal(SHL.nativeStickerFromTree(deepRoot, cellA, ''), null);
 });
 
+// 与 v1.4.2 实机 nativeStickerProbe 一致的结构（key 为占位值）：格子宿主之上依次是
+// imageSource.source.key（depth 2 / 5 / 6）、image.source.key（depth 7 / 8）、resourceKey（depth 9），
+// depth 10 为外层宿主 div.sticker-wrapper.sticker-preview-img，depth 11 的单格组件带 originKey / thumbnailKey
+const REAL_KEY = 'img_v3_00ab_native-real-shape-fixture-0000000g';
+function realShapeTree(cell, opts = {}) {
+  const key = opts.key || REAL_KEY;
+  const hostRoot = fiber(3);
+  const item = fiber(0, { originKey: 'img_v3_outer_origin', thumbnailKey: 'img_v3_outer_thumb' });
+  const outer = fiber(5, { className: 'lark__editor--new sticker-wrapper sticker-preview-img' },
+    { nodeType: 1, name: 'outer', querySelectorAll: () => [cell] });
+  const chain = [
+    fiber(0, { resourceKey: key, onClick: () => {} }), // depth 9
+    fiber(0, { image: { source: { key, width: 300, height: 280 } } }), // depth 8
+    fiber(0, { image: { source: { key } } }), // depth 7
+    fiber(0, { imageSource: { source: { key } } }), // depth 6
+    fiber(0, { imageSource: { source: { key } } }), // depth 5
+    fiber(0, {}), // depth 4
+    fiber(0, {}), // depth 3
+    fiber(0, opts.depth2 || { imageSource: { source: { key, urls: opts.urls || [] } }, sizeOptions: opts.size }), // depth 2
+    fiber(0, {}), // depth 1
+  ];
+  link(hostRoot, [item]);
+  link(item, [outer]);
+  let top = outer;
+  chain.forEach((f) => { link(top, [f]); top = f; });
+  link(top, [fiber(5, { className: 'base-image sticker-img-wrapper' }, cell)]); // depth 0
+  return hostRoot;
+}
+
+test('native lookup recognizes the real Feishu imageSource / image.source / resourceKey shapes before the outer host', () => {
+  const cell = cellDom('real');
+  const root = realShapeTree(cell);
+  const r = SHL.nativeStickerLookup(root, cell);
+  assert.deepEqual([r.reason, r.depth, r.found.key], ['found', 2, REAL_KEY]);
+  // 只读诊断模式（dataProp）下同样命中
+  assert.equal(SHL.nativeStickerLookup(root, cell, { dataOnly: true }).reason, 'found');
+  // 尺寸读不到时用 <img> natural 尺寸兜底；预览图优先用同对象 urls 中的 http(s)，否则用格子 DOM 预览
+  const entry = SHL.nativeStickerFromTree(root, cell, 'blob:file:///dom', { domSize: { width: 160, height: 150 } });
+  assert.deepEqual(entry, { kind: 'native', key: REAL_KEY, width: 160, height: 150, preview: 'blob:file:///dom' });
+  const withUrls = realShapeTree(cell, { urls: ['lark://x', 'https://cdn.example.test/p.png'], size: { width: 200, height: 180 } });
+  assert.deepEqual(SHL.nativeStickerFromTree(withUrls, cell, 'blob:file:///dom', { domSize: { width: 1, height: 1 } }),
+    { kind: 'native', key: REAL_KEY, width: 200, height: 180, preview: 'https://cdn.example.test/p.png' });
+  // 重发沿用 P0 载荷：缺尺寸按 240
+  const bare = SHL.nativeStickerFromTree(root, cell, '');
+  assert.deepEqual([bare.width, bare.height], [0, 0]);
+  assert.deepEqual(SHL.buildNativeStickerPayload(bare), SHL.buildStickerPayload({ key: REAL_KEY, width: 240, height: 240 }));
+  // depth 2 缺失时继续上溯到 image.source.key（depth 7 / 8）与 resourceKey（depth 9），均不越过外层宿主
+  const deeper = realShapeTree(cell, { depth2: {} });
+  deeper.child.child.child.child.child.child.child.memoizedProps = {}; // depth 5
+  deeper.child.child.child.child.child.child.memoizedProps = {}; // depth 6
+  const d = SHL.nativeStickerLookup(deeper, cell);
+  assert.deepEqual([d.reason, d.depth, d.found.key, d.found.width], ['found', 7, REAL_KEY, 0]);
+  const onlyResource = realShapeTree(cell, { depth2: {} });
+  let n = onlyResource.child.child.child; // depth 9
+  for (let i = 0; i < 8; i++) { n = n.child; n.memoizedProps = {}; }
+  const rk = SHL.nativeStickerLookup(onlyResource, cell);
+  assert.deepEqual([rk.reason, rk.depth, rk.found.key], ['found', 9, REAL_KEY]);
+});
+
+test('real-shape native lookup keeps the single-cell boundary', () => {
+  const cell = cellDom('real');
+  // depth 0..9 全部没有 key：在外层宿主 depth 10 停止，绝不读取 depth 11 的 originKey / thumbnailKey
+  const none = realShapeTree(cell, { depth2: {} });
+  let n = none.child.child; // outer host
+  for (let i = 0; i < 9; i++) { n = n.child; n.memoizedProps = {}; }
+  const r = SHL.nativeStickerLookup(none, cell);
+  assert.deepEqual([r.reason, r.depth, r.found], ['outer_host', 10, null]);
+  // 同一层 imageSource 与 resourceKey 指向不同 key：按优先级取 imageSource，不同 props 值之间的冲突才视为歧义
+  const amb = realShapeTree(cell, { depth2: { imageSource: { source: { key: REAL_KEY } }, other: { resourceKey: 'img_v3_other' } } });
+  assert.equal(SHL.nativeStickerLookup(amb, cell).reason, 'ambiguous');
+  const same = realShapeTree(cell, { depth2: { imageSource: { source: { key: REAL_KEY } }, resourceKey: 'img_v3_other' } });
+  assert.equal(SHL.nativeStickerLookup(same, cell).found.key, REAL_KEY);
+  // 非法 key / 非字符串 key 不识别
+  assert.equal(SHL.nativeStickerLookup(realShapeTree(cell, { depth2: { resourceKey: 'SMILE' } }), cell).depth, 5);
+  const objKey = realShapeTree(cell, { depth2: { imageSource: { source: { key: { toString: () => REAL_KEY } } } } });
+  assert.equal(SHL.nativeStickerLookup(objKey, cell, { dataOnly: true }).depth, 5);
+  // getter 不执行
+  let calls = 0;
+  const trapProps = {};
+  Object.defineProperty(trapProps, 'imageSource', { enumerable: true, get: () => { calls++; return { source: { key: REAL_KEY } }; } });
+  const trap = realShapeTree(cell, { depth2: trapProps });
+  assert.equal(SHL.nativeStickerLookup(trap, cell, { dataOnly: true }).depth, 5);
+  // 尺寸字段是对象时不做隐式转换
+  const sizeObj = { valueOf: () => { calls++; return 100; }, toString: () => { calls++; return '100'; } };
+  const sized = realShapeTree(cell, { depth2: { imageSource: { source: { key: REAL_KEY, width: sizeObj, height: sizeObj } } } });
+  assert.equal(SHL.nativeStickerLookup(sized, cell, { dataOnly: true }).found.width, 0);
+  assert.equal(SHL.nativeStickerLookup(sized, cell).found.height, 0);
+  assert.equal(calls, 0);
+});
+
+test('nativeCellOf resolves clicks on the cell or on the padding of a single-cell container only', () => {
+  const wrapper = { nodeType: 1, closest: (sel) => (sel === '.sticker-img-wrapper' ? wrapper : null) };
+  assert.equal(SHL.nativeCellOf({ closest: (sel) => (sel === '.sticker-img-wrapper' ? wrapper : null) }), wrapper);
+  const item = (cells) => ({ querySelectorAll: (sel) => (sel === '.sticker-img-wrapper' ? cells : []) });
+  const single = item([wrapper]);
+  const pad = { closest: (sel) => (sel === '.customized-sticker-item' ? single : null) };
+  assert.equal(SHL.nativeCellOf(pad), wrapper);
+  const multi = item([wrapper, { nodeType: 1 }]);
+  assert.equal(SHL.nativeCellOf({ closest: (sel) => (sel === '.customized-sticker-item' ? multi : null) }), null);
+  assert.equal(SHL.nativeCellOf({ closest: () => null }), null);
+  assert.equal(SHL.nativeCellOf(null), null);
+  assert.equal(SHL.summarizeNativeClick({ matchedSelector: '.sticker-img-wrapper', stopReason: 'pending', foundKey: true }).stopReason, 'pending');
+});
+
 test('buildNativeStickerPayload reuses the verified P0 shape and rejects incomplete records', () => {
   const payload = SHL.buildNativeStickerPayload(NATIVE_A);
   assert.deepEqual(payload, SHL.buildStickerPayload({ key: 'img_v3_native_a', width: 300, height: 280 }));
@@ -1542,8 +1646,20 @@ test('recent tab UI wires native capture, remove button and native resend', () =
   assert.ok(remove.includes('save(LS_RECENT'));
   assert.ok(!remove.includes('sendItem'));
   const capture = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(capture.includes('SHL.NATIVE_STICKER_SEL') && capture.includes('SHL.pushRecentEntry('));
-  assert.ok(capture.includes('SHL.nativeStickerFromTree(') && capture.includes('SHL.currentRootOf('));
+  const lookup = /function lookupNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(lookup.includes('SHL.nativeCellOf(target)') && capture.includes('SHL.pushRecentEntry('));
+  assert.ok(lookup.includes('SHL.nativeStickerFromTree(') && lookup.includes('SHL.currentRootOf('));
+  assert.ok(lookup.includes('domSize:') && lookup.includes('naturalWidth'));
+  assert.ok(!lookup.includes('preventDefault') && !lookup.includes('stopPropagation'));
+  // 按下时（捕获阶段）先读并暂存，click 时只在同一格子或格子已卸载时使用一次
+  assert.ok(js.includes("doc.addEventListener('pointerdown', onDocPointerDown, true);"));
+  const down = /function onDocPointerDown\(e\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(down.includes('lookupNativeSticker(t, true)') && down.includes('root.att.popup'));
+  assert.ok(!down.includes('preventDefault') && !down.includes('stopPropagation') && !down.includes('save('));
+  const take = /function takeNativePending\(cell\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(take.includes('state.nativePending = null') && take.includes('NATIVE_PENDING_MS'));
+  assert.ok(take.includes('p.cell === cell') && take.includes('p.cell.isConnected === false'));
+  assert.ok(capture.includes('fp !== currentFp()'));
   const placeholder = /function nativeImg\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(placeholder.includes('NATIVE_PREVIEW_HINT') && placeholder.includes('预览失效'));
   assert.match(/var NATIVE_PREVIEW_HINT = ([\s\S]*?);\n/.exec(js)[1], /预览图已失效[\s\S]*原生面板[\s\S]*再发送一次/);
@@ -1729,7 +1845,7 @@ test('collectDiagnostics adds nativeStickerProbe with the last click and passes 
   cell['__reactFiber$probe'] = host;
   const doc = { ...probeDoc([cell]), documentElement: null, body: null };
   const report = SHL.collectDiagnostics({
-    version: '1.4.2', doc, getStyle: () => ({}), editors: [], editor: null,
+    version: '1.4.3', doc, getStyle: () => ({}), editors: [], editor: null,
     nativeClick: { matchedSelector: '.sticker-img-wrapper', stopReason: 'outer_host', hasRoot: true, hasPath: true, at: 0 },
     runtimeProbe: { csp: { meta: [] } },
   });
@@ -1884,7 +2000,8 @@ test('settings diagnostics wire the external link tests, async probe and native 
   assert.ok(text.includes('nativeClick: state.nativeClick') && text.includes('runtimeProbe: runtime'));
   assert.ok(!text.includes('state.settings')); // 不把后端地址与 Token 放进诊断
   const capture = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(capture.includes('{ trace: lookup }') && capture.includes("'outside_popup'") && capture.includes("'no_config'"));
+  const lookup = /function lookupNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(lookup.includes('trace: lookup') && lookup.includes("'outside_popup'") && lookup.includes("'no_config'"));
   // 内存里只保存五字段摘要，查找过程的临时数据留在局部变量
   assert.ok(/state\.nativeClick = SHL\.summarizeNativeClick\(\{[\s\S]*?\}\);/.test(capture));
   assert.ok(!/state\.nativeClick = (lookup|trace)\b/.test(capture) && !capture.includes('Date.now()'));
@@ -1948,7 +2065,7 @@ test('class names drop tokens carrying keys, URLs or long ids in the full diagno
   assert.equal(probe.samples[0].chain[1].hostCls, 'sticker-wrap');
   const doc = { ...probeDoc([cell]), documentElement: null, body: null };
   const report = SHL.collectDiagnostics({
-    version: '1.4.2', doc, getStyle: () => ({}), editors: [], editor: null,
+    version: '1.4.3', doc, getStyle: () => ({}), editors: [], editor: null,
     nativeClick: { matchedSelector: '.sticker-img-wrapper', stopReason: 'outer_host', hasRoot: true, hasPath: true },
     runtimeProbe: null,
   });
