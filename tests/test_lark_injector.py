@@ -271,7 +271,7 @@ def test_status_reports_versions(env) -> None:
     lark.cmd_install(opts(app, home, server="https://sticker.example.com"))
     status = lark.cmd_status(opts(app, home))
     assert status["patched"] is True
-    assert status["sidebarVersion"] == "1.0.0"
+    assert status["sidebarVersion"] == lark.VERSION
     assert status["server"] == "https://sticker.example.com"
     assert status["backup"] and status["needsReinject"] is False
 

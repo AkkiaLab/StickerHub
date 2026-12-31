@@ -6,7 +6,8 @@ on:
       - "v*"
 
 permissions:
-  contents: read
+  # contents: write 用于创建 GitHub Release 并上传侧边栏补丁包
+  contents: write
   packages: write
 
 jobs:
@@ -53,3 +54,29 @@ jobs:
           tags: |
             ${{ steps.image.outputs.name }}:${{ github.ref_name }}
             ${{ steps.image.outputs.name }}:latest
+
+      # 补丁包取自刚推送的镜像，保证 Release 附件与镜像内置的字节一致
+      - name: Extract Lark sidebar bundle from image
+        if: steps.validate.outputs.build == 'true'
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}:${{ github.ref_name }}
+        run: |
+          docker pull "$IMAGE"
+          cid=$(docker create "$IMAGE")
+          docker cp "$cid:/app/lark-sidebar" dist
+          docker rm "$cid"
+          (cd dist && sha256sum -c ./*.tar.gz.sha256)
+
+      - name: Publish GitHub Release
+        if: steps.validate.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          files=(dist/stickerhub-lark-sidebar-*.tar.gz dist/stickerhub-lark-sidebar-*.tar.gz.sha256)
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" \
+              --verify-tag --title "$GITHUB_REF_NAME" --generate-notes
+          fi
