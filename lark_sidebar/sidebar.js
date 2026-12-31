@@ -25,7 +25,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.2.0';
+var STICKERHUB_LARK_VERSION = '1.3.0';
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
 
 var SHL = (function () {
@@ -489,7 +489,292 @@ var SHL = (function () {
     };
   }
 
+  // ---------------------------------------------------------------- diagnostics（只读、脱敏）
+  /*
+   * 设置页「诊断信息」：采集飞书界面结构，供适配飞书新版本时排查（飞书桌面端没有 DevTools Console）。
+   * 只读取标签名、类名、role、data-testid、子节点数量、几何位置、计算样式、SVG 结构与主题 CSS 变量；
+   * 不读取任何文本节点、input/textarea 的值、src/href/alt 等属性，也不读取 localStorage、Cookie
+   * 与侧边栏配置（后端地址、Sync Token）。按钮的 aria-label/title 只保留短 UI 标识。
+   * 所有函数只依赖传入的节点与 getStyle(node)，便于在 Node 中用假 DOM 单测。
+   */
+  var DIAG_CLS_MAX = 160;
+  var DIAG_ANCESTORS_MAX = 12;
+  var DIAG_CHILDREN_MAX = 10;
+  var DIAG_TOOLBAR_MAX = 30;
+  var DIAG_TOOLBAR_DEPTH = 4;
+  var DIAG_LABEL_MAX = 24;
+  var DIAG_SVG_VALUES_MAX = 5;
+  var DIAG_STYLE_PROPS = [
+    'position', 'top', 'bottom', 'left', 'right', 'transform', 'display', 'flexDirection', 'overflow',
+    'zIndex', 'backgroundColor', 'borderRadius', 'boxShadow',
+  ];
+  var DIAG_THEME_VARS = [
+    '--bg-body', '--bg-base', '--bg-float', '--bg-float-base', '--bg-float-overlay', '--bg-filler',
+    '--bg-content-base', '--bg-body-overlay', '--line-divider-default', '--line-border-card',
+    '--line-border-component', '--text-title', '--text-caption', '--text-placeholder', '--icon-n1',
+    '--icon-n2', '--icon-n3', '--fill-hover', '--fill-active', '--fill-selected', '--primary-pri-500',
+    '--udtoken-component-outlined-bg', '--shadow-s4-down',
+  ];
+  // 原生表情面板的定位特征：优先贴纸格，其次常见表情面板类名
+  var DIAG_PANEL_SELECTORS = [
+    '.sticker-img-wrapper', '[class*="emoji-panel"]', '[class*="emojiPanel"]', '[class*="EmojiPanel"]',
+    '[class*="sticker-panel"]', '[class*="stickerPanel"]', '[class*="emoji-picker"]', '[class*="emojiPicker"]',
+  ];
+  var DIAG_TOOLBAR_SEL = 'button, [role="button"], [class*="icon"], [class*="Icon"]';
+  var DIAG_EDITOR_AREA_SEL = '.lark__editor--chat';
+
+  function truncate(value, max) {
+    var s = String(value == null ? '' : value);
+    return s.length > max ? s.slice(0, max) : s;
+  }
+
+  function attrOf(node, name) {
+    try {
+      var v = node && typeof node.getAttribute === 'function' ? node.getAttribute(name) : null;
+      return v == null ? '' : String(v);
+    } catch (e) { return ''; }
+  }
+
+  function tagOf(node) {
+    return String((node && (node.tagName || node.nodeName)) || '').toLowerCase();
+  }
+
+  // SVG 元素的 className 是 SVGAnimatedString，统一取字符串
+  function classOf(node) {
+    var c = node && node.className;
+    if (c && typeof c === 'object' && typeof c.baseVal === 'string') c = c.baseVal;
+    if (typeof c !== 'string') c = attrOf(node, 'class');
+    return truncate(c.replace(/\s+/g, ' ').trim(), DIAG_CLS_MAX);
+  }
+
+  function rectOf(node) {
+    try {
+      var r = node.getBoundingClientRect();
+      return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+    } catch (e) { return null; }
+  }
+
+  function styleOf(node, getStyle) {
+    var out = {};
+    try {
+      var cs = getStyle(node);
+      DIAG_STYLE_PROPS.forEach(function (p) { out[p] = truncate(cs && cs[p] != null ? cs[p] : '', 200); });
+    } catch (e) { return null; }
+    return out;
+  }
+
+  function elementChildren(node) {
+    var list = node && node.children;
+    return list ? Array.prototype.slice.call(list) : [];
+  }
+
+  function tagCls(node) {
+    var cls = classOf(node);
+    return truncate(tagOf(node) + (cls ? '.' + cls.split(' ').join('.') : ''), DIAG_CLS_MAX);
+  }
+
+  // aria-label / title 只保留短 UI 标识；疑似账号、地址、长数字或长文本一律丢弃
+  function safeLabel(raw) {
+    var s = String(raw == null ? '' : raw).replace(/\s+/g, ' ').trim();
+    if (!s || s.length > DIAG_LABEL_MAX) return '';
+    if (/[@/\\:]|\d{4,}/.test(s)) return '';
+    return s;
+  }
+
+  function summarizeNode(node, getStyle) {
+    var children = elementChildren(node);
+    return {
+      tag: tagOf(node),
+      cls: classOf(node),
+      role: truncate(attrOf(node, 'role'), 40),
+      dataTestId: truncate(attrOf(node, 'data-testid'), 80),
+      childCount: typeof node.childElementCount === 'number' ? node.childElementCount : children.length,
+      childrenCls: children.slice(0, DIAG_CHILDREN_MAX).map(tagCls),
+      rect: rectOf(node),
+      style: styleOf(node, getStyle),
+    };
+  }
+
+  // 从 node 本身起向上最多 max 层（到 <html> 为止）
+  function ancestorChain(node, getStyle, max) {
+    var out = [];
+    var limit = max || DIAG_ANCESTORS_MAX;
+    for (var cur = node; cur && cur.nodeType === 1 && out.length < limit; cur = cur.parentElement) {
+      if (tagOf(cur) === 'html') break;
+      out.push(summarizeNode(cur, getStyle));
+    }
+    return out;
+  }
+
+  function findNativePanel(doc) {
+    for (var i = 0; i < DIAG_PANEL_SELECTORS.length; i++) {
+      var node = null;
+      try { node = doc.querySelector(DIAG_PANEL_SELECTORS[i]); } catch (e) { node = null; }
+      if (node) return { selector: DIAG_PANEL_SELECTORS[i], node: node };
+    }
+    return null;
+  }
+
+  function pushUnique(list, value) {
+    var v = truncate(value, 40);
+    if (v && list.indexOf(v) === -1 && list.length < DIAG_SVG_VALUES_MAX) list.push(v);
+  }
+
+  // SVG 结构摘要：viewBox、子元素标签计数、是否使用 fill/stroke 及前几个取值（颜色或 currentColor）
+  function summarizeSvg(svg) {
+    var counts = {};
+    var fills = [];
+    var strokes = [];
+    var nodes = [svg];
+    try { nodes = nodes.concat(Array.prototype.slice.call(svg.querySelectorAll('*'))); } catch (e) { /* ignore */ }
+    nodes.forEach(function (n) {
+      if (n !== svg) {
+        var t = tagOf(n);
+        counts[t] = (counts[t] || 0) + 1;
+      }
+      var f = attrOf(n, 'fill').trim();
+      var s = attrOf(n, 'stroke').trim();
+      if (f && f !== 'none') pushUnique(fills, f);
+      if (s && s !== 'none') pushUnique(strokes, s);
+    });
+    return {
+      viewBox: truncate(attrOf(svg, 'viewBox'), 60),
+      counts: counts,
+      usesFill: fills.length > 0,
+      usesStroke: strokes.length > 0,
+      fillValues: fills,
+      strokeValues: strokes,
+    };
+  }
+
+  function firstSvg(node) {
+    if (tagOf(node) === 'svg') return node;
+    try { return node.querySelector('svg'); } catch (e) { return null; }
+  }
+
+  function containsNode(outer, inner) {
+    try { return outer !== inner && typeof outer.contains === 'function' && outer.contains(inner); } catch (e) {
+      return false;
+    }
+  }
+
+  // 编辑器所在的工具栏范围：.lark__editor--chat，找不到时取编辑器向上第 4 层祖先
+  function toolbarScopeOf(editor) {
+    if (!editor) return null;
+    try {
+      var area = typeof editor.closest === 'function' ? editor.closest(DIAG_EDITOR_AREA_SEL) : null;
+      if (area) return area;
+    } catch (e) { /* ignore */ }
+    var node = editor;
+    for (var i = 0; i < DIAG_TOOLBAR_DEPTH && node && node.parentElement; i++) node = node.parentElement;
+    return node;
+  }
+
+  // 工具栏按钮与图标摘要：跳过输入框内部（草稿正文）与已选元素的后代，最多 max 项
+  function summarizeToolbar(scope, editor, max) {
+    if (!scope) return [];
+    var limit = max || DIAG_TOOLBAR_MAX;
+    var all;
+    try { all = Array.prototype.slice.call(scope.querySelectorAll(DIAG_TOOLBAR_SEL)); } catch (e) { return []; }
+    var picked = [];
+    for (var i = 0; i < all.length && picked.length < limit; i++) {
+      var n = all[i];
+      if (editor && (n === editor || containsNode(editor, n))) continue;
+      if (picked.some(function (p) { return containsNode(p, n); })) continue;
+      picked.push(n);
+    }
+    return picked.map(function (n) {
+      var svg = firstSvg(n);
+      return {
+        tag: tagOf(n),
+        cls: classOf(n),
+        ariaLabel: safeLabel(attrOf(n, 'aria-label')),
+        title: safeLabel(attrOf(n, 'title')),
+        hasSvg: Boolean(svg),
+        svgSummary: svg ? summarizeSvg(svg) : null,
+        rect: rectOf(n),
+      };
+    });
+  }
+
+  // 主题 CSS 变量：targets = { root: <html>, body: <body> }，只输出非空值
+  function collectThemeVars(targets, getStyle, names) {
+    var out = {};
+    Object.keys(targets || {}).forEach(function (k) {
+      var node = targets[k];
+      var vars = {};
+      if (node) {
+        var cs = null;
+        try { cs = getStyle(node); } catch (e) { cs = null; }
+        (names || DIAG_THEME_VARS).forEach(function (name) {
+          var v = '';
+          try { v = cs && typeof cs.getPropertyValue === 'function' ? String(cs.getPropertyValue(name) || '') : ''; } catch (e) {
+            v = '';
+          }
+          v = v.trim();
+          if (v) vars[name] = truncate(v, 200);
+        });
+      }
+      out[k] = vars;
+    });
+    return out;
+  }
+
+  function diagSection(fn) {
+    try { return fn(); } catch (e) { return { error: truncate(String((e && e.message) || e), 200) }; }
+  }
+
+  /*
+   * 汇总诊断信息。env：{ version, viewport: {width,height,dpr}, doc, getStyle(node),
+   *   editors: 可见输入框数组, editor: 当前输入框或 null, senderStatus: 发送入口解析状态字符串 }
+   * 每个分区独立 try，单个分区出错只记录 error，不影响其他分区。
+   */
+  function collectDiagnostics(env) {
+    var doc = env.doc;
+    var getStyle = env.getStyle;
+    var editor = env.editor || null;
+    var vp = env.viewport || {};
+    var editors = Array.isArray(env.editors) ? env.editors : [];
+    return {
+      version: String(env.version || ''),
+      viewport: { width: toNumber(vp.width), height: toNumber(vp.height), dpr: toNumber(vp.dpr) },
+      editors: diagSection(function () {
+        return { count: editors.length, rects: editors.map(rectOf), senderStatus: String(env.senderStatus || '') };
+      }),
+      nativePanel: diagSection(function () {
+        var found = findNativePanel(doc);
+        if (!found) return null;
+        return { anchor: found.selector, ancestors: ancestorChain(found.node, getStyle, DIAG_ANCESTORS_MAX) };
+      }),
+      toolbarScope: diagSection(function () {
+        var scope = toolbarScopeOf(editor);
+        return scope ? { tag: tagOf(scope), cls: classOf(scope), rect: rectOf(scope) } : null;
+      }),
+      toolbarButtons: diagSection(function () {
+        return summarizeToolbar(toolbarScopeOf(editor), editor, DIAG_TOOLBAR_MAX);
+      }),
+      themeVars: diagSection(function () {
+        return collectThemeVars({ root: doc.documentElement, body: doc.body }, getStyle, DIAG_THEME_VARS);
+      }),
+    };
+  }
+
+  function toNumber(v) {
+    var n = Number(v);
+    return isFinite(n) ? Math.round(n * 100) / 100 : 0;
+  }
+
   return {
+    collectDiagnostics: collectDiagnostics,
+    findNativePanel: findNativePanel,
+    ancestorChain: ancestorChain,
+    summarizeNode: summarizeNode,
+    summarizeSvg: summarizeSvg,
+    summarizeToolbar: summarizeToolbar,
+    toolbarScopeOf: toolbarScopeOf,
+    collectThemeVars: collectThemeVars,
+    safeLabel: safeLabel,
+    DIAG_THEME_VARS: DIAG_THEME_VARS,
     UPLOAD_SECURE_IMAGE_CMD: UPLOAD_SECURE_IMAGE_CMD,
     createSendFlow: createSendFlow,
     stripDataUrl: stripDataUrl,
@@ -613,6 +898,11 @@ function stickerhubLarkBoot(win, doc) {
     'border-bottom:1px solid rgba(0,0,0,.08)}',
     '#shl-panel .shl-update span{flex:1}',
     '#shl-launcher.has-update{box-shadow:0 0 0 2px #f54a45,0 2px 6px rgba(0,0,0,.2)}',
+    '#shl-panel button:disabled{opacity:.6;cursor:default}',
+    '#shl-panel .shl-section{font-weight:600;margin-top:6px;padding-top:10px;border-top:1px solid rgba(0,0,0,.08)}',
+    '#shl-panel .shl-row{display:flex;gap:6px;flex-wrap:wrap}',
+    '#shl-panel .shl-diag-out{width:100%;box-sizing:border-box;min-height:140px;padding:6px;border-radius:6px;',
+    'border:1px solid rgba(0,0,0,.15);background:transparent;color:inherit;font:11px/1.4 ui-monospace,Menlo,monospace}',
     '#shl-toast{position:fixed;z-index:2147483002;left:50%;bottom:96px;transform:translateX(-50%);max-width:420px;',
     'background:rgba(31,35,41,.92);color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;display:none}',
   ].join('');
@@ -995,6 +1285,7 @@ function stickerhubLarkBoot(win, doc) {
   function render() {
     if (!root.panel || !state.open) return;
     var panel = root.panel;
+    root.diag = null;
     while (panel.firstChild) panel.removeChild(panel.firstChild);
     if (state.view === 'settings') { panel.appendChild(renderHead(false)); panel.appendChild(renderSettings()); return; }
     panel.appendChild(renderHead(true));
@@ -1128,7 +1419,101 @@ function stickerhubLarkBoot(win, doc) {
       box.appendChild(el('code', { text: cmd }));
       box.appendChild(el('button', { text: '复制更新命令', onclick: copyUpdateCommand }));
     }
+    renderDiagnostics(box);
     return box;
+  }
+
+  // ---------------------------------------------------------------- diagnostics
+
+  var diag = { countdown: 0, timer: null, output: '' };
+
+  function renderDiagnostics(box) {
+    box.appendChild(el('div', { class: 'shl-section', text: '诊断信息' }));
+    box.appendChild(el('div', {
+      style: 'opacity:.7',
+      text: '采集飞书界面结构（元素类名、位置、样式、工具栏图标与主题色），用于适配新版飞书。只读，' +
+        '不含聊天内容、昵称、会话名、后端地址、Token 或图片地址。采集原生表情面板时请用「3 秒后采集」，' +
+        '点击后立即点开飞书原生表情面板并切到贴纸页。',
+    }));
+    var delayBtn = el('button', { class: 'shl-primary', onclick: function () { runDiagnostics(3); } });
+    var nowBtn = el('button', { text: '立即采集并复制', onclick: function () { runDiagnostics(0); } });
+    var out = el('div', {});
+    box.appendChild(el('div', { class: 'shl-row' }, [delayBtn, nowBtn]));
+    box.appendChild(out);
+    root.diag = { delayBtn: delayBtn, nowBtn: nowBtn, out: out };
+    paintDiagnostics();
+  }
+
+  // 只更新诊断区块，不整页重绘，避免冲掉设置页里尚未保存的输入
+  function paintDiagnostics() {
+    var d = root.diag;
+    if (!d) return;
+    var busy = diag.countdown > 0;
+    d.delayBtn.textContent = busy ? diag.countdown + ' 秒后采集：请立即点开飞书原生表情面板并切到贴纸页' :
+      '3 秒后采集并复制';
+    d.delayBtn.disabled = busy;
+    d.nowBtn.disabled = busy;
+    while (d.out.firstChild) d.out.removeChild(d.out.firstChild);
+    if (!diag.output) return;
+    var area = el('textarea', { class: 'shl-diag-out', readonly: 'readonly', spellcheck: 'false' });
+    area.value = diag.output;
+    area.addEventListener('focus', function () { area.select(); });
+    d.out.appendChild(el('div', { style: 'opacity:.7', text: '无法写入剪贴板，请全选下面的内容复制：' }));
+    d.out.appendChild(area);
+  }
+
+  function runDiagnostics(delaySec) {
+    if (diag.countdown > 0) return;
+    if (!delaySec) { finishDiagnostics(); return; }
+    diag.countdown = delaySec;
+    toast('请立即点开飞书原生表情面板并切到贴纸页', delaySec * 1000);
+    paintDiagnostics();
+    diag.timer = setInterval(function () {
+      diag.countdown--;
+      if (diag.countdown > 0) { paintDiagnostics(); return; }
+      clearInterval(diag.timer);
+      diag.timer = null;
+      diag.countdown = 0;
+      finishDiagnostics();
+    }, 1000);
+  }
+
+  function diagnosticsText() {
+    var editor = currentEditor();
+    var status = 'no-editor';
+    if (editor) {
+      try { status = resolveSender(editor).status; } catch (e) { status = 'error'; }
+    }
+    var report = SHL.collectDiagnostics({
+      version: STICKERHUB_LARK_VERSION,
+      viewport: { width: win.innerWidth, height: win.innerHeight, dpr: win.devicePixelRatio || 1 },
+      doc: doc,
+      getStyle: function (node) { return win.getComputedStyle(node); },
+      editors: visibleEditors(),
+      editor: editor,
+      senderStatus: status,
+    });
+    return JSON.stringify(report, null, 2);
+  }
+
+  function finishDiagnostics() {
+    var text;
+    try { text = diagnosticsText(); } catch (e) {
+      paintDiagnostics();
+      toast('采集失败：' + String((e && e.message) || e), 4000);
+      return;
+    }
+    var pending;
+    try { pending = win.navigator.clipboard.writeText(text); } catch (e) { pending = Promise.reject(e); }
+    Promise.resolve(pending).then(function () {
+      diag.output = '';
+      paintDiagnostics();
+      toast('诊断信息已复制（' + text.length + ' 字符），可直接粘贴发送', 3500);
+    }, function () {
+      diag.output = text;
+      paintDiagnostics();
+      toast('无法写入剪贴板，请在设置页「诊断信息」的文本框中全选复制', 4000);
+    });
   }
 
   // ---------------------------------------------------------------- wiring
