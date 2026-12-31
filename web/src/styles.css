@@ -224,6 +224,11 @@ input:focus {
   white-space: nowrap;
 }
 
+a.btn {
+  display: inline-block;
+  text-decoration: none;
+}
+
 .btn:hover:not(:disabled) {
   border-color: var(--primary);
   color: var(--primary);
@@ -589,6 +594,14 @@ input:focus {
   overflow-x: auto;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 13px;
+}
+
+.command-block + .command-block {
+  margin-top: 16px;
+}
+
+.command-block h4 {
+  margin: 0 0 4px;
 }
 
 /* ---- 提示 ---- */

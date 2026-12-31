@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 import { ApiError, api, onUnauthorized, type Meta, type TelegramBinding, type User } from "./api";
 import { NoticeProvider, Spinner, errorMessage, useNotice } from "./components/common";
+import { LarkSidebarPage } from "./pages/LarkSidebar";
 import { LoginPage } from "./pages/Login";
 import { PackDetailPage } from "./pages/PackDetail";
 import { PacksPage } from "./pages/Packs";
@@ -18,6 +19,7 @@ const NAV = [
   { path: "/packs", label: "贴纸包" },
   { path: "/telegram", label: "Telegram 绑定" },
   { path: "/token", label: "Sync Token" },
+  { path: "/sidebar", label: "飞书侧边栏" },
 ];
 
 function Console({
@@ -47,6 +49,8 @@ function Console({
     page = <TelegramPage onBindingChange={onTelegramChange} />;
   } else if (route === "/token") {
     page = <SyncTokenPage />;
+  } else if (route === "/sidebar") {
+    page = <LarkSidebarPage />;
   } else {
     page = (
       <PacksPage

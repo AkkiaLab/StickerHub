@@ -13,10 +13,12 @@
  * - 发送用的 key 一律去掉首尾空白与引号，否则网关会以 call kite service fail 拒绝。
  * - 后端地址与 Sync Token 只来自本机配置（侧边栏设置，保存在飞书渲染层 localStorage），
  *   脚本内不写死任何域名。
+ * - 版本检测只读取同步接口返回的补丁版本号，不下载或执行任何远程脚本；有新版本时提示用户
+ *   复制本地拼出的更新命令到终端执行（改写 App 包需要终端的「App 管理」权限，渲染层无法完成）。
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.0.0';
+var STICKERHUB_LARK_VERSION = '1.1.0';
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
 
 var SHL = (function () {
@@ -26,6 +28,9 @@ var SHL = (function () {
   var RECENT_MAX = 40;
   var FIBER_SCAN_LIMIT = 200000;
   var QUOTES = '"\'`“”‘’';
+  var VERSION_RE = /^(\d+)\.(\d+)\.(\d+)$/;
+  // 拼进终端命令的后端地址只允许 ASCII 主机名与端口，避免任何 shell 元字符
+  var COMMAND_SERVER_RE = /^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?$/;
 
   // ---------------------------------------------------------------- pure logic
 
@@ -91,7 +96,42 @@ var SHL = (function () {
         items: items,
       });
     });
-    return { generatedAt: toInt(json.generated_at, 0), packs: packs };
+    return {
+      generatedAt: toInt(json.generated_at, 0),
+      packs: packs,
+      latestSidebar: latestSidebarVersion(json),
+    };
+  }
+
+  // 同步响应中后端内置的侧边栏补丁版本（lark_sidebar.version）；缺失或格式不符时返回空串
+  function latestSidebarVersion(json) {
+    var info = json && json.lark_sidebar;
+    var version = info && typeof info === 'object' && typeof info.version === 'string' ? info.version : '';
+    return VERSION_RE.test(version) ? version : '';
+  }
+
+  // 比较 X.Y.Z 版本：a>b 返回 1，相等 0，a<b 返回 -1；任一格式无效返回 null
+  function compareVersions(a, b) {
+    var ma = VERSION_RE.exec(String(a == null ? '' : a));
+    var mb = VERSION_RE.exec(String(b == null ? '' : b));
+    if (!ma || !mb) return null;
+    for (var i = 1; i <= 3; i++) {
+      var x = parseInt(ma[i], 10);
+      var y = parseInt(mb[i], 10);
+      if (x !== y) return x > y ? 1 : -1;
+    }
+    return 0;
+  }
+
+  function isNewerVersion(latest, current) {
+    return compareVersions(latest, current) === 1;
+  }
+
+  // 侧边栏「复制更新命令」：由本机配置的后端地址在本地拼出，不使用服务端返回的任何文本
+  function updateCommand(server) {
+    var srv = normalizeServer(server);
+    if (!srv || !COMMAND_SERVER_RE.test(srv)) return '';
+    return 'curl -fsSL ' + srv + '/api/lark-sidebar/install.sh | sh -s -- --server ' + srv;
   }
 
   // 后端地址 + Token 的指纹（FNV-1a，仅用于区分配置，不用于安全校验）；缺任一项返回空串
@@ -317,6 +357,10 @@ var SHL = (function () {
     normalizeKey: normalizeKey,
     normalizeServer: normalizeServer,
     parseSyncResponse: parseSyncResponse,
+    latestSidebarVersion: latestSidebarVersion,
+    compareVersions: compareVersions,
+    isNewerVersion: isNewerVersion,
+    updateCommand: updateCommand,
     isCacheStale: isCacheStale,
     configFingerprint: configFingerprint,
     packsForConfig: packsForConfig,
@@ -345,6 +389,7 @@ function stickerhubLarkBoot(win, doc) {
   var LS_SETTINGS = 'stickerhub_lark_settings';
   var LS_CACHE = 'stickerhub_lark_cache';
   var LS_RECENT = 'stickerhub_lark_recent';
+  var LS_UPDATE_DISMISSED = 'stickerhub_lark_update_dismissed';
   var EDITOR_SEL = '.lark__editor--chat .editor-kit-container, .editor-kit-container[contenteditable="true"]';
   var NATIVE_STICKER_SEL = '.sticker-img-wrapper';
   var TAB_RECENT = '__recent__';
@@ -362,6 +407,7 @@ function stickerhubLarkBoot(win, doc) {
     loadingFp: '',
     settings: load(LS_SETTINGS, {}) || {},
     lastEditor: null,
+    updateDismissed: load(LS_UPDATE_DISMISSED, ''), // 已点「稍后」的版本号
     sendCache: null, // { fn, editor, editorId }
   };
   if (!state.settings.server && CONFIG.defaultServer) state.settings.server = CONFIG.defaultServer;
@@ -419,6 +465,10 @@ function stickerhubLarkBoot(win, doc) {
     'border-radius:6px;background:transparent;color:inherit}',
     '#shl-panel .shl-settings code{user-select:all;word-break:break-all;background:rgba(0,0,0,.05);padding:2px 4px}',
     '#shl-panel .shl-primary{background:#3370ff!important;color:#fff!important;padding:6px 10px!important}',
+    '#shl-panel .shl-update{display:flex;gap:6px;align-items:center;padding:6px 10px;background:rgba(51,112,255,.1);',
+    'border-bottom:1px solid rgba(0,0,0,.08)}',
+    '#shl-panel .shl-update span{flex:1}',
+    '#shl-launcher.has-update{box-shadow:0 0 0 2px #f54a45,0 2px 6px rgba(0,0,0,.2)}',
     '#shl-toast{position:fixed;z-index:2147483002;left:50%;bottom:96px;transform:translateX(-50%);max-width:420px;',
     'background:rgba(31,35,41,.92);color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;display:none}',
   ].join('');
@@ -558,8 +608,9 @@ function stickerhubLarkBoot(win, doc) {
     }).then(function (json) {
       var parsed = SHL.parseSyncResponse(json);
       if (!SHL.shouldApplySync(seq, state.syncSeq, fp, currentFp())) return;
-      state.cache = { fp: fp, fetchedAt: Date.now(), packs: parsed.packs };
+      state.cache = { fp: fp, fetchedAt: Date.now(), packs: parsed.packs, latestSidebar: parsed.latestSidebar };
       save(LS_CACHE, state.cache);
+      markLauncher();
       if (state.tab !== TAB_RECENT && !findPack(state.tab)) state.tab = TAB_RECENT;
     }).catch(function (e) {
       if (!SHL.shouldApplySync(seq, state.syncSeq, fp, currentFp())) return;
@@ -583,6 +634,56 @@ function stickerhubLarkBoot(win, doc) {
   }
 
   function packs() { return SHL.packsForConfig(state.cache, currentFp()); }
+
+  // ---------------------------------------------------------------- update check
+
+  // 后端内置的补丁比当前注入的新时返回新版本号，否则空串（版本号来自当前配置的同步结果）
+  function availableUpdate() {
+    var cache = state.cache;
+    if (!cache || cache.fp !== currentFp()) return '';
+    return SHL.isNewerVersion(cache.latestSidebar, STICKERHUB_LARK_VERSION) ? cache.latestSidebar : '';
+  }
+
+  function markLauncher() {
+    if (!root.launcher) return;
+    var latest = availableUpdate();
+    root.launcher.className = latest && latest !== state.updateDismissed ? 'has-update' : '';
+  }
+
+  function copyUpdateCommand() {
+    var cmd = SHL.updateCommand(state.settings.server);
+    if (!cmd) {
+      toast('后端地址无法直接拼成终端命令，请到 Web 控制台「飞书侧边栏」页复制更新命令', 4000);
+      return;
+    }
+    var pending;
+    try { pending = win.navigator.clipboard.writeText(cmd); } catch (e) { pending = Promise.reject(e); }
+    Promise.resolve(pending).then(function () {
+      toast('已复制更新命令：粘贴到 Mac「终端」执行，完成后飞书会自动重启', 4500);
+    }, function () {
+      state.view = 'settings';
+      render();
+      toast('无法写入剪贴板，请在设置页手动选中并复制更新命令', 4000);
+    });
+  }
+
+  function renderUpdateBanner() {
+    var latest = availableUpdate();
+    if (!latest || latest === state.updateDismissed) return null;
+    return el('div', { class: 'shl-update' }, [
+      el('span', { text: '侧边栏有新版本 v' + latest + '（当前 v' + STICKERHUB_LARK_VERSION + '）' }),
+      el('button', { class: 'shl-primary', text: '复制更新命令', onclick: copyUpdateCommand }),
+      el('button', {
+        title: '这个版本先不提示', text: '稍后',
+        onclick: function () {
+          state.updateDismissed = latest;
+          save(LS_UPDATE_DISMISSED, latest);
+          markLauncher();
+          render();
+        },
+      }),
+    ]);
+  }
 
   function recentList() { return SHL.recentForConfig(state.recentStore, currentFp()); }
 
@@ -690,6 +791,8 @@ function stickerhubLarkBoot(win, doc) {
     while (panel.firstChild) panel.removeChild(panel.firstChild);
     if (state.view === 'settings') { panel.appendChild(renderHead(false)); panel.appendChild(renderSettings()); return; }
     panel.appendChild(renderHead(true));
+    var banner = renderUpdateBanner();
+    if (banner) panel.appendChild(banner);
     panel.appendChild(renderTabs());
     var grid = el('div', { class: 'shl-grid' });
     var entries;
@@ -803,7 +906,18 @@ function stickerhubLarkBoot(win, doc) {
       text: '使用说明：点击贴纸直接发送原生贴纸；Shift+点击把贴纸复制为图片（⌘V 粘贴）。快捷键 ⌥⇧S 开关侧边栏。' +
         '首次发送若提示未找到发送入口，先点开一次飞书原生表情面板。',
     }));
-    box.appendChild(el('div', { style: 'opacity:.6', text: 'StickerHub Lark Sidebar v' + STICKERHUB_LARK_VERSION }));
+    var latest = availableUpdate();
+    box.appendChild(el('div', {
+      style: 'opacity:.6',
+      text: 'StickerHub Lark Sidebar v' + STICKERHUB_LARK_VERSION +
+        (latest ? '（后端已提供 v' + latest + '）' : (state.cache && state.cache.latestSidebar ? '（已是最新）' : '')),
+    }));
+    var cmd = SHL.updateCommand(state.settings.server);
+    if (cmd) {
+      box.appendChild(el('div', { text: '安装 / 更新命令（在 Mac「终端」执行，飞书会自动重启）：' }));
+      box.appendChild(el('code', { text: cmd }));
+      box.appendChild(el('button', { text: '复制更新命令', onclick: copyUpdateCommand }));
+    }
     return box;
   }
 
@@ -848,6 +962,7 @@ function stickerhubLarkBoot(win, doc) {
     }).observe(doc.body, { childList: true, subtree: true });
     win.addEventListener('resize', placeLauncher);
     placeLauncher();
+    markLauncher();
     return true;
   }
 

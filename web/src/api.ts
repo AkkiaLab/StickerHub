@@ -76,6 +76,13 @@ export interface SyncTokenInfo {
   last_used_at: number | null;
 }
 
+export interface LarkSidebarBundle {
+  version: string;
+  file: string;
+  size: number;
+  sha256: string;
+}
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -190,4 +197,11 @@ export const api = {
   issueSyncToken: () =>
     request<{ token: SyncTokenInfo; plaintext: string }>("/api/sync-token", { method: "POST" }),
   revokeSyncToken: () => request<void>("/api/sync-token", { method: "DELETE" }),
+
+  /** 内置的飞书侧边栏补丁包；未内置时返回 null。 */
+  larkSidebar: () =>
+    request<LarkSidebarBundle>("/api/lark-sidebar").catch((err: unknown) => {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
+    }),
 };

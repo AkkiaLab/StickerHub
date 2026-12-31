@@ -91,6 +91,46 @@ export function buildSidebarConfig(origin: string, token: string | null): string
   );
 }
 
+// 与 lark_sidebar/install.sh 的校验一致：只允许 http(s)://ASCII 主机[:端口]，避免拼出含 shell 元字符的命令
+const COMMAND_ORIGIN_RE = /^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?$/;
+
+export interface SidebarCommands {
+  install: string;
+  status: string;
+  reinject: string;
+  restore: string;
+}
+
+function maintenanceCommands(cli: string): Omit<SidebarCommands, "install"> {
+  return { status: `${cli} status`, reinject: `${cli} reinject`, restore: `${cli} restore` };
+}
+
+function commandServer(origin: string): string | null {
+  const server = origin.replace(/\/+$/, "");
+  return COMMAND_ORIGIN_RE.test(server) ? server : null;
+}
+
+/** 一行安装（install.sh 解压到 ~/.stickerhub-lark/app/）及其维护命令；地址取当前访问地址，不适合拼命令时返回 null。 */
+export function buildSidebarCommands(origin: string): SidebarCommands | null {
+  const server = commandServer(origin);
+  if (!server) return null;
+  return {
+    install: `curl -fsSL ${server}/api/lark-sidebar/install.sh | sh -s -- --server ${server}`,
+    ...maintenanceCommands("python3 ~/.stickerhub-lark/app/stickerhub_lark.py"),
+  };
+}
+
+/** 手动下载解压后的安装与维护命令：都在解压目录执行。地址不适合拼命令时省略 --server，改在侧边栏设置中填写。 */
+export function buildManualSidebarCommands(origin: string, version: string): SidebarCommands {
+  const server = commandServer(origin);
+  const dir = `stickerhub-lark-sidebar-${version}`;
+  const install = `python3 stickerhub_lark.py install${server ? ` --server ${server}` : ""}`;
+  return {
+    install: `tar -xzf ${dir}.tar.gz && cd ${dir} && ${install}`,
+    ...maintenanceCommands("python3 stickerhub_lark.py"),
+  };
+}
+
 export type PackKind = "static" | "animated" | "mixed" | "empty";
 
 export function packKind(items: { is_animated: boolean }[]): PackKind {

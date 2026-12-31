@@ -3,6 +3,9 @@
 鉴权分两类，互不通用：
 - Web 控制台接口：账号密码登录后的 HttpOnly 会话 Cookie；写操作额外校验 Origin。
 - 飞书侧边栏同步接口：`Authorization: Bearer <Sync Token>`，只读，不能访问管理接口。
+
+侧边栏补丁包（`/api/lark-sidebar*`）无需登录：内容与公开仓库源码一致，不含任何实例配置，
+匿名可下载才能支持终端一行命令安装；后端地址由安装命令参数传入，不写进补丁包。
 """
 
 import asyncio
@@ -21,6 +24,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
+from stickerhub.adapters.lark_sidebar_bundle import LarkSidebarBundle
 from stickerhub.core.errors import PackBusyError, UserFacingError
 from stickerhub.core.models import PackDetail, PackItemView, PackSummary, SyncTokenInfo, WebUser
 from stickerhub.core.ports import RemotePackSource
@@ -73,6 +77,9 @@ class RateLimits:
     media_ip: SlidingWindowRateLimiter = field(
         default_factory=lambda: SlidingWindowRateLimiter(1200, 60)
     )
+    sidebar_download_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(60, 600)
+    )
 
 
 # ---- 请求/响应模型 ----
@@ -107,6 +114,7 @@ def create_web_app(
     config: WebConfig,
     pack_source: RemotePackSource | None = None,
     rate_limits: RateLimits | None = None,
+    lark_sidebar: LarkSidebarBundle | None = None,
     clock: Callable[[], float] = time.time,
 ) -> FastAPI:
     limits = rate_limits or RateLimits()
@@ -392,6 +400,8 @@ def create_web_app(
         return {
             "version": SYNC_API_VERSION,
             "generated_at": int(clock()),
+            # 后端内置的补丁版本，侧边栏据此提示更新；未内置时为 null
+            "lark_sidebar": {"version": lark_sidebar.version} if lark_sidebar else None,
             "packs": [
                 _pack_detail_json(d, user.user_id, media_url, include_disabled=False)
                 for d in details
@@ -431,6 +441,37 @@ def create_web_app(
             media_type=media_type,
             headers={"Cache-Control": f"private, max-age={MEDIA_URL_TTL_SECONDS}"},
         )
+
+    # ---- 飞书 macOS 侧边栏补丁包（匿名只读，不开放跨域） ----
+
+    def require_sidebar_bundle(request: Request) -> LarkSidebarBundle:
+        _enforce(limits.sidebar_download_ip, _client_ip(request))
+        if lark_sidebar is None:
+            raise HTTPException(status_code=404, detail="当前部署未内置飞书侧边栏补丁包")
+        return lark_sidebar
+
+    BundleDep = Annotated[LarkSidebarBundle, Depends(require_sidebar_bundle)]
+
+    @app.get("/api/lark-sidebar")
+    async def lark_sidebar_manifest(bundle: BundleDep) -> dict[str, Any]:
+        return {
+            "version": bundle.version,
+            "file": bundle.file_name,
+            "size": bundle.size,
+            "sha256": bundle.sha256,
+        }
+
+    @app.get("/api/lark-sidebar/download")
+    async def lark_sidebar_download(bundle: BundleDep) -> Response:
+        return FileResponse(
+            bundle.archive_path,
+            media_type="application/gzip",
+            filename=bundle.file_name,
+        )
+
+    @app.get("/api/lark-sidebar/install.sh")
+    async def lark_sidebar_installer(bundle: BundleDep) -> Response:
+        return FileResponse(bundle.installer_path, media_type="text/plain; charset=utf-8")
 
     # ---- P3 Web 控制台静态资源挂载点 ----
 
