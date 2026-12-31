@@ -57,7 +57,7 @@ export function LarkSidebarPage() {
     <section className="page">
       <h2>飞书 macOS 侧边栏</h2>
       <p className="muted">
-        注入到 macOS 飞书桌面端的贴纸侧边栏，用 Sync Token 只读同步已启用的贴纸包。
+        注入到 macOS 飞书桌面端的贴纸侧边栏，用 Sync Token 同步已启用的贴纸包，首次发送时经飞书客户端上传并缓存贴纸。
         补丁包随服务端版本发布，与当前运行的后端一致。
       </p>
 
@@ -117,8 +117,7 @@ export function LarkSidebarPage() {
                 <code>{origin}</code> 与 Sync Token，点「保存并同步」。
               </li>
               <li>
-                若提示网络请求失败，请管理员把侧边栏设置页底部显示的页面来源加入后端
-                WEB_CORS_ALLOWED_ORIGINS。
+                点击贴纸即可发送原生贴纸；首次发送某张贴纸时会先上传到飞书，稍等片刻。若提示网络请求失败，请检查后端地址能否从本机访问（无需配置跨域白名单）。
               </li>
             </ol>
           </div>

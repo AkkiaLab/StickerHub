@@ -23,7 +23,7 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 - 发送单个贴纸后，可点击「⭐ 登记整个表情包」把整包收录到本地库；已登记的包显示为「🔄 重新同步已登记的表情包」
 - 发送 `/packs` 查看已登记的表情包，并可逐个点击「🔄 重新同步」
 - 登记时按每批 10 个并发拉取与转码（静态 WebP → PNG，TGS/视频贴纸 → GIF），素材保存在 SQLite 库同级的 `stickers/` 目录（默认 `data/stickers/`），并记录宽高、动/静态等元数据
-- 配置飞书应用后，登记时会同时把素材上传到飞书并缓存 `image_key`；超过飞书图片体积上限（10 MB）或上传失败的素材仍会入库，可稍后重新同步补传。单次同步中飞书上传连续失败 3 次后，本次剩余素材跳过上传、直接入库，避免飞书不可用时每张都等满超时
+- 登记默认只落盘入库，不依赖飞书：飞书 `image_key` 由 macOS 侧边栏在首次发送时经飞书客户端上传生成并上报缓存（见下文「飞书 macOS 侧边栏」）。如需沿用旧方式在登记时经飞书开放平台上传，设置 `PACK_FEISHU_UPLOAD_ENABLED=true`：超过飞书图片体积上限（10 MB）或上传失败的素材仍会入库，可稍后重新同步补传；单次同步中连续失败 3 次后，本次剩余素材跳过上传
 - 重新同步为增量：已有素材不重复下载，来源包新增的贴纸会补齐，来源包已删除的贴纸标记为移除（保留记录），用户的启用、排序、分组名与单张屏蔽设置保持不变
 - 同一账号同时只能运行一个整包任务，登记过程中同样可点击「停止发送」
 
@@ -44,8 +44,8 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 - **账号**：账号密码注册/登录/登出（密码使用 Argon2id 哈希，会话为 HttpOnly Cookie）；注册默认关闭，可通过 `WEB_ADMIN_USERNAME` / `WEB_ADMIN_PASSWORD` 在启动时创建初始管理员
 - **Telegram 绑定**：在 Web 端生成一次性绑定码，在 Telegram 机器人发送 `/bind <绑定码>` 完成关联；Telegram 账号原有的飞书绑定与已登记的表情包会一起并入 Web 账号
 - **贴纸包管理**：查看已登记的包与贴纸、启用/隐藏包、屏蔽/恢复单张贴纸、修改分组名、调整排序、删除包、触发重新同步
-- **Sync Token**：签发/轮换/吊销个人 Sync Token（明文只在签发时返回一次），专供飞书桌面端侧边栏只读拉取贴纸，不能访问管理接口
-- **安全基线**：所有接口按账号隔离；登录、注册、同步与素材接口带限流；写操作校验请求来源（Origin）；跨域只对同步与素材接口开放，且仅限 `WEB_CORS_ALLOWED_ORIGINS` 中列出的来源
+- **Sync Token**：签发/轮换/吊销个人 Sync Token（明文只在签发时返回一次），专供飞书桌面端侧边栏拉取贴纸并上报客户端上传得到的 `image_key`，不能访问管理接口
+- **安全基线**：所有接口按账号隔离；登录、注册、同步与素材接口带限流；会话写操作校验请求来源（Origin）；`/api/sync/` 下的写请求只认 Sync Token、不读会话 Cookie，因此不做来源校验；跨域响应头只对同步与素材接口、且仅对 `WEB_CORS_ALLOWED_ORIGINS` 中列出的来源返回
 
 主要接口（JSON）：
 
@@ -60,7 +60,8 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 | `POST /api/packs/{id}/resync` | 会话 | 后台重新同步（返回 202，可轮询包的 `last_sync_status`） |
 | `PATCH /api/packs/{id}/items/{item_id}` | 会话 | 屏蔽/恢复单张贴纸（`{"is_disabled": true}`） |
 | `GET`/`POST`/`DELETE /api/sync-token` | 会话 | 查看脱敏信息、签发或轮换、吊销 Sync Token |
-| `GET /api/sync/packs` | `Authorization: Bearer <Sync Token>` | 侧边栏只读同步：启用的包与可用贴纸（宽高、动/静态、`feishu_image_key`、素材 URL） |
+| `GET /api/sync/packs` | `Authorization: Bearer <Sync Token>` | 侧边栏同步：启用的包与可用贴纸（宽高、动/静态、`feishu_image_key`、素材 URL） |
+| `PUT /api/sync/items/{item_id}/feishu-key` | `Authorization: Bearer <Sync Token>` | 侧边栏上报经飞书客户端上传得到的 key（`{"image_key": "..."}`，仅字母、数字、`_`、`-`，最长 128）；只能写自己启用包内未屏蔽的贴纸，其他情况一律 404 |
 | `GET /api/media/{item_id}` | 签名 URL / Sync Token / 会话 | 读取素材原图；同步接口返回的 URL 自带短期签名，可直接用于 `<img>` |
 | `GET /api/lark-sidebar`、`/download`、`/install.sh` | 无 | 内置的飞书侧边栏补丁包：版本与 SHA-256、补丁包下载、安装脚本；未内置时返回 404 |
 
@@ -97,15 +98,16 @@ npm run typecheck && npm test && npm run build
 
 - 类似 Telegram 的多包 Tab 切换、按 emoji 或包名搜索、「最近使用」列表、手动刷新同步
 - 点击贴纸直接发出飞书原生贴纸消息（静图与 GIF 动图都以贴纸气泡发送，GIF 保持动画）
-- Shift+点击（或该贴纸还没有飞书 `image_key` 时）改为把贴纸复制为 PNG 图片，按 ⌘V 粘贴发送；GIF 此时只保留首帧
+- 贴纸还没有飞书 `image_key` 时，侧边栏读取原图（PNG / GIF），经飞书客户端自身的上传通道上传拿到 key 后立即发送，并在后台上报后端缓存（上报失败不影响发送，下次发送会再上传）；之后同一账号再发送不用重新上传
+- 发送时如果飞书拒绝已缓存的 key，侧边栏会重新上传一次再发送并覆盖上报；Alt（⌥）+点击可手动强制重新上传
+- Shift+点击（或上传失败时）改为把贴纸复制为 PNG 图片，按 ⌘V 粘贴发送；GIF 此时只保留首帧
 - 打开方式：聊天输入框右上角的「贴」按钮，或快捷键 `⌥⇧S`；`Esc` 关闭
 
 工具只依赖 macOS 自带的 Python 3 标准库，修改的唯一文件是飞书 App 内的 `lark-api.asar`（在其中的 `lark-api-injected.js` 末尾追加一段带标记的脚本），不修改 `Info.plist`。
 
 **前提**
 
-- 后端已启用 `WEB_ENABLED`，并在 Web 控制台签发了 Sync Token；贴纸包登记时已配置飞书应用（这样每张贴纸才有 `feishu_image_key`）
-- 后端 `WEB_CORS_ALLOWED_ORIGINS` 包含飞书聊天页的来源。来源值可在侧边栏「⚙ 设置」页底部查看，复制后加入该列表并重启后端
+- 后端已启用 `WEB_ENABLED`，并在 Web 控制台签发了 Sync Token；不需要飞书开放平台应用，也不需要配置 `WEB_CORS_ALLOWED_ORIGINS`（飞书桌面端聊天页以 `file://` 加载，不做跨域拦截，请求也不带可匹配的 Origin）
 - 运行命令的终端已在「系统设置 → 隐私与安全性 → App 管理」中获得授权（修改 `/Applications` 下的 App 需要此权限）；请在 Mac 本机终端执行，不要通过 SSH
 
 **安装**
@@ -163,9 +165,9 @@ sh ~/.stickerhub-lark/backup/<飞书版本目录>/restore.sh
 
 - 发送走飞书聊天输入框组件自带的贴纸发送入口，只发到最近聚焦的输入框所在会话。首次使用若提示「未找到发送入口」，先在该会话点开一次飞书原生表情面板（😊）再点贴纸；同时开着主会话与话题等多个输入框时，若提示「无法确认要发送到哪个会话」，先点一下目标输入框再点贴纸
 - 修改后端地址或 Sync Token 后，旧配置的贴纸缓存与最近使用记录会被清除，不会混用
-- 侧边栏不修改飞书的「我的表情」收藏，也不会写入飞书的内部接口对象
-- 依赖飞书客户端的内部页面结构，飞书大版本更新后可能需要升级本工具；原生贴纸发送方式在 macOS 飞书 8.12 上验证过
-- 发送使用后端登记时经飞书开放平台上传得到的 `feishu_image_key`。如果某张贴纸点击后聊天里显示发送失败，可用 Shift+点击改为复制图片发送
+- 侧边栏不修改飞书的「我的表情」收藏，也不会写入飞书的内部接口对象；上传使用飞书客户端自带的 SDK 命令 `UPLOAD_SECURE_IMAGE`，图片上传到当前登录的飞书账号所在租户
+- 依赖飞书客户端的内部页面结构与 SDK 命令，飞书大版本更新后可能需要升级本工具；原生贴纸发送在 macOS 飞书 8.12 上验证过，客户端上传后直发在飞书 8.13（147.0.7727.149）上验证过
+- `image_key` 按 StickerHub 账号缓存一份：在多个飞书租户之间切换使用时，另一租户的 key 可能发送失败，侧边栏会自动重新上传并覆盖；若聊天里显示发送失败而侧边栏未察觉，可 Alt+点击强制重新上传，或 Shift+点击改为复制图片发送
 - 如果已经装过早期验证用的 PoC 注入（`STICKERHUB_POC` 标记），请先用 PoC 工具执行 `restore` 再安装
 
 注入与还原方式参考 [Juns-g/lark-inline-emoji](https://github.com/Juns-g/lark-inline-emoji)（MIT License），`stickerhub_lark.py` 中的 asar 读写与 quarantine 处理改编自该项目，感谢原作者。
@@ -205,6 +207,7 @@ BIND_MAGIC_TTL_SECONDS=600
 FEISHU_WEBHOOK_ALLOWED_HOSTS=
 
 LOG_LEVEL=INFO
+PACK_FEISHU_UPLOAD_ENABLED=false
 
 # Web 控制台 API 与飞书侧边栏同步 API（可选，默认关闭）
 WEB_ENABLED=false
@@ -224,6 +227,7 @@ WEB_LARK_SIDEBAR_DIR=
 
 - `TELEGRAM_BOT_API_TOKEN`：必填，Telegram Bot API Token
 - `FEISHU_APP_ID` / `FEISHU_APP_SECRET`：可选，填写后启用飞书转发和 `/bind` 功能（包括 webhook 绑定所需的图片上传能力）
+- `PACK_FEISHU_UPLOAD_ENABLED`：整包登记时是否经飞书开放平台上传素材并缓存 `image_key`，默认 `false`（`image_key` 由侧边栏发送时生成）；需同时配置飞书应用
 - `FEISHU_WEBHOOK_ALLOWED_HOSTS`：飞书 Webhook 域名白名单（JSON 格式，防止 SSRF 攻击）
   - 不设置：使用默认白名单 `["open.feishu.cn", "open.larksuite.com"]`
   - 设为 `[]`：禁用白名单校验（允许任意域名，**请谨慎使用**）
@@ -234,7 +238,7 @@ WEB_LARK_SIDEBAR_DIR=
 - `WEB_BASE_URL`：对外访问地址（如 `https://sticker.example.com`，不带路径），启用 Web 时必填；用于生成素材链接、校验写请求来源，`https` 时会话 Cookie 带 `Secure`
 - `WEB_REGISTRATION_ENABLED`：是否开放自助注册，默认 `false`
 - `WEB_ADMIN_USERNAME` / `WEB_ADMIN_PASSWORD`：同时配置时，启动时若该用户名不存在则创建管理员；已存在时不修改其密码
-- `WEB_CORS_ALLOWED_ORIGINS`：允许跨域调用同步与素材接口的来源（JSON 数组，如 `["https://sidebar.example.com"]`），默认不允许任何跨域来源，不支持 `*`
+- `WEB_CORS_ALLOWED_ORIGINS`：对同步与素材接口返回跨域响应头的来源（JSON 数组，如 `["https://sidebar.example.com"]`），默认不允许任何跨域来源，不支持 `*`；飞书 macOS 侧边栏不需要配置
 - `WEB_FORWARDED_ALLOW_IPS`：信任其 `X-Forwarded-For` / `X-Forwarded-Proto` 头的反向代理 IP（逗号分隔），默认 `127.0.0.1`；用于限流识别真实客户端 IP
 - `WEB_STATIC_DIR`：Web 控制台前端构建产物目录；留空时 Docker 镜像使用内置的控制台（`/app/web`），本地 `uv run` 不挂载
 - `WEB_LARK_SIDEBAR_DIR`：飞书 macOS 侧边栏补丁包目录（`python3 lark_sidebar/build_bundle.py --out <目录>` 的产物）；留空时 Docker 镜像使用内置的补丁包（`/app/lark-sidebar`），本地 `uv run` 不提供下载。启动时按 `manifest.json` 校验大小与 SHA-256，不符时不对外提供
