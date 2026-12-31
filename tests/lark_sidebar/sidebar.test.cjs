@@ -309,3 +309,39 @@ test('sidebar version matches the injector version', () => {
   const jsVersion = /^var STICKERHUB_LARK_VERSION = '([^']+)';$/m.exec(js)[1];
   assert.equal(jsVersion, pyVersion);
 });
+
+test('upload payload follows the verified UPLOAD_SECURE_IMAGE shape', () => {
+  assert.match(SHL.UPLOAD_SECURE_IMAGE_CMD, /^2108\|media\.v1\.UploadSecureImageRequest\|.*\|UPLOAD_SECURE_IMAGE$/);
+  assert.equal(SHL.stripDataUrl('data:image/gif;base64,R0lGOD=='), 'R0lGOD==');
+  assert.equal(SHL.stripDataUrl('AAAA'), 'AAAA');
+  assert.deepEqual(SHL.buildUploadPayload('AAAA'), { image: 'AAAA', path: '', type: 2 });
+  assert.throws(() => SHL.buildUploadPayload(''));
+});
+
+test('parseUploadResponse returns the token as key and rejects unusable results', () => {
+  // 结构与飞书 8.13 实测返回一致，值为虚构
+  const ret = { contextId: 'x', data: { token: 'img_v3_0218u_fake-token-0001', width: 160, height: 120 }, sdkCostTime: 300 };
+  assert.deepEqual(SHL.parseUploadResponse(ret), { key: 'img_v3_0218u_fake-token-0001', width: 160, height: 120 });
+  assert.equal(SHL.parseUploadResponse({ data: { token: ' "img_v3_q" ' } }).key, 'img_v3_q');
+  assert.throws(() => SHL.parseUploadResponse(null));
+  assert.throws(() => SHL.parseUploadResponse({ data: {} }));
+  assert.throws(() => SHL.parseUploadResponse({ data: { token: 'bad key/../x' } }));
+  assert.throws(() => SHL.parseUploadResponse({ data: { token: 'a'.repeat(129) } }));
+});
+
+test('feishuKeyUrl only builds a URL for a plain server and numeric item id', () => {
+  assert.equal(SHL.feishuKeyUrl('https://sticker.example.com/', 42), 'https://sticker.example.com/api/sync/items/42/feishu-key');
+  assert.equal(SHL.feishuKeyUrl('https://sticker.example.com', '7'), 'https://sticker.example.com/api/sync/items/7/feishu-key');
+  assert.equal(SHL.feishuKeyUrl('https://sticker.example.com', '7/../x'), '');
+  assert.equal(SHL.feishuKeyUrl('', 1), '');
+  assert.equal(SHL.feishuKeyUrl('https://sticker.example.com', null), '');
+});
+
+test('setCachedKey updates only the targeted item', () => {
+  const cache = SHL.parseSyncResponse(sampleSync());
+  const store = { packs: cache.packs };
+  assert.equal(SHL.setCachedKey(store, 1, 10, 'img_v3_new'), true);
+  assert.equal(store.packs[0].items[0].key, 'img_v3_new');
+  assert.equal(SHL.setCachedKey(store, 1, 999, 'x'), false);
+  assert.equal(SHL.setCachedKey(null, 1, 10, 'x'), false);
+});
