@@ -57,7 +57,7 @@ export function LarkSidebarPage() {
     <section className="page">
       <h2>飞书 macOS 侧边栏</h2>
       <p className="muted">
-        注入到 macOS 飞书桌面端的贴纸侧边栏，用 Sync Token 同步已启用的贴纸包，首次发送时经飞书客户端上传并缓存贴纸。
+        注入到 macOS 飞书桌面端的贴纸侧边栏，浏览器一键登录后同步已启用的贴纸包，首次发送时经飞书客户端上传并缓存贴纸。
         补丁包随服务端版本发布，与当前运行的后端一致。
       </p>
 
@@ -110,11 +110,12 @@ export function LarkSidebarPage() {
             <h3>安装后</h3>
             <ol>
               <li>
-                在「<a href="#/token">Sync Token</a>」页签发令牌。
+                打开飞书任一聊天，点输入框工具栏的表情按钮，在表情面板底部 StickerHub 栏点「⚙」，确认后端地址为{" "}
+                <code>{origin}</code>，点「浏览器一键登录」。
               </li>
               <li>
-                打开飞书任一聊天，点输入框工具栏的表情按钮，在表情面板底部 StickerHub 栏点「⚙」，填入后端地址{" "}
-                <code>{origin}</code> 与 Sync Token，点「保存并同步」。
+                系统浏览器会打开授权页：核对确认码与侧边栏显示一致后点「授权」，侧边栏几秒内自动完成登录并同步贴纸。
+                已授权的设备可在「<a href="#/token">飞书设备</a>」页查看与吊销。
               </li>
               <li>
                 点击贴纸即可发送原生贴纸；首次发送某张贴纸时会先上传到飞书，稍等片刻。若提示网络请求失败，请检查后端地址能否从本机访问（无需配置跨域白名单）。

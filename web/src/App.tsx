@@ -2,13 +2,14 @@ import { useCallback, useEffect, useState } from "react";
 
 import { ApiError, api, onUnauthorized, type Meta, type TelegramBinding, type User } from "./api";
 import { NoticeProvider, Spinner, errorMessage, useNotice } from "./components/common";
+import { DeviceAuthPage } from "./pages/DeviceAuth";
 import { LarkSidebarPage } from "./pages/LarkSidebar";
 import { LoginPage } from "./pages/Login";
 import { PackDetailPage } from "./pages/PackDetail";
 import { PacksPage } from "./pages/Packs";
 import { SyncTokenPage } from "./pages/SyncToken";
 import { TelegramPage } from "./pages/Telegram";
-import { navigate, useHashRoute } from "./util";
+import { navigate, routePath, routeQuery, useHashRoute } from "./util";
 
 interface Session {
   user: User;
@@ -18,7 +19,7 @@ interface Session {
 const NAV = [
   { path: "/packs", label: "贴纸包" },
   { path: "/telegram", label: "Telegram 绑定" },
-  { path: "/token", label: "Sync Token" },
+  { path: "/token", label: "飞书设备" },
   { path: "/sidebar", label: "飞书侧边栏" },
 ];
 
@@ -43,7 +44,9 @@ function Console({
 
   let page;
   const detail = /^\/packs\/(\d+)$/.exec(route);
-  if (detail) {
+  if (routePath(route) === "/device") {
+    page = <DeviceAuthPage initialCode={routeQuery(route, "code")} username={session.user.username} />;
+  } else if (detail) {
     page = <PackDetailPage key={detail[1]} packId={Number(detail[1])} />;
   } else if (route === "/telegram") {
     page = <TelegramPage onBindingChange={onTelegramChange} />;
@@ -109,6 +112,7 @@ function Console({
 }
 
 function Root() {
+  const route = useHashRoute();
   const [meta, setMeta] = useState<Meta | null>(null);
   const [session, setSession] = useState<Session | null>(null);
   const [checked, setChecked] = useState(false);
@@ -153,6 +157,11 @@ function Root() {
   if (!session) {
     return (
       <LoginPage
+        notice={
+          routePath(route) === "/device"
+            ? "飞书侧边栏正在请求登录：请先登录 StickerHub，登录后核对确认码并授权。"
+            : undefined
+        }
         registrationEnabled={meta.registration_enabled}
         onLoggedIn={() => void refreshSession()}
       />
