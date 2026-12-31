@@ -5,7 +5,13 @@ import { describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import type { PackSummary } from "./api";
 import { fakeServer } from "./test/fakeServer";
-import { buildSidebarCommands, buildSidebarConfig, moveItem, packKind } from "./util";
+import {
+  buildManualSidebarCommands,
+  buildSidebarCommands,
+  buildSidebarConfig,
+  moveItem,
+  packKind,
+} from "./util";
 
 // 以下账号、贴纸包与令牌均为虚构测试数据
 const USER = { id: 1, username: "alice", role: "user" };
@@ -390,9 +396,20 @@ describe("飞书侧边栏", () => {
         `curl -fsSL ${origin}/api/lark-sidebar/install.sh | sh -s -- --server ${origin}`,
       ),
     ).toBeInTheDocument();
+    const oneLine = screen.getByTestId("sidebar-one-line");
     expect(
-      screen.getByText("python3 ~/.stickerhub-lark/app/stickerhub_lark.py restore"),
+      within(oneLine).getByText("python3 ~/.stickerhub-lark/app/stickerhub_lark.py restore"),
     ).toBeInTheDocument();
+
+    // 手动安装的维护命令在解压目录执行，不依赖一行安装创建的 ~/.stickerhub-lark/app/
+    const manual = screen.getByTestId("sidebar-manual");
+    expect(
+      within(manual).getByText(
+        `tar -xzf stickerhub-lark-sidebar-1.1.0.tar.gz && cd stickerhub-lark-sidebar-1.1.0 && python3 stickerhub_lark.py install --server ${origin}`,
+      ),
+    ).toBeInTheDocument();
+    expect(within(manual).getByText("python3 stickerhub_lark.py reinject")).toBeInTheDocument();
+    expect(within(manual).queryByText(/~\/\.stickerhub-lark\/app/)).not.toBeInTheDocument();
   });
 
   it("未内置补丁包时给出说明", async () => {
@@ -411,5 +428,8 @@ describe("飞书侧边栏", () => {
     );
     expect(buildSidebarCommands("http://[::1]:8080")).toBeNull();
     expect(buildSidebarCommands("https://a$(id)")).toBeNull();
+    expect(buildManualSidebarCommands("http://[::1]:8080", "1.1.0").install).toBe(
+      "tar -xzf stickerhub-lark-sidebar-1.1.0.tar.gz && cd stickerhub-lark-sidebar-1.1.0 && python3 stickerhub_lark.py install",
+    );
   });
 });

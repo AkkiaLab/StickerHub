@@ -110,43 +110,52 @@ npm run typecheck && npm test && npm run build
 
 **安装**
 
-补丁包随 StickerHub 发版构建：Docker 镜像内置当前版本，GitHub Release 附同一份 `stickerhub-lark-sidebar-<版本>.tar.gz` 与 `.sha256`。登录 Web 控制台打开「飞书侧边栏」页，可以看到版本号与 SHA-256、下载补丁包，并复制下面这条已填好当前访问地址的命令，在 Mac 本机终端执行：
+补丁包随 StickerHub 发版构建：Docker 镜像内置当前版本，GitHub Release 附同一份 `stickerhub-lark-sidebar-<版本>.tar.gz`、`.sha256` 与版本清单 `manifest.json`（版本、文件名、大小、补丁包与安装脚本的 SHA-256）。登录 Web 控制台打开「飞书侧边栏」页，可以看到版本号与 SHA-256、下载补丁包并复制命令。两种安装方式任选其一，**之后的更新、重注、还原请沿用同一种方式**：
+
+方式一：一行安装（推荐）。复制控制台中已填好当前访问地址的命令，在 Mac 本机终端执行：
 
 ```bash
 curl -fsSL https://sticker.example.com/api/lark-sidebar/install.sh | sh -s -- --server https://sticker.example.com
 ```
 
-- 安装脚本从后端获取版本信息并下载补丁包，校验 SHA-256 后解压到 `~/.stickerhub-lark/app/`，再执行 `stickerhub_lark.py install --server <后端地址>`；`--server` 之后的参数（如 `--app`、`--no-restart`、`--dry-run`）原样传给注入工具
-- 不想通过管道执行脚本时：在控制台下载补丁包，用 `shasum -a 256` 与页面（或 GitHub Release 中同版本的 `.sha256`）比对，解压后执行 `python3 stickerhub_lark.py install --server <后端地址>`；也可以从源码目录 `lark_sidebar/` 直接运行
+安装脚本从后端获取版本信息并下载补丁包，校验 SHA-256 后解压到 `~/.stickerhub-lark/app/`，再执行 `stickerhub_lark.py install --server <后端地址>`；`--server` 之后的参数（如 `--app`、`--no-restart`、`--dry-run`）原样传给注入工具。之后的维护命令都使用 `~/.stickerhub-lark/app/stickerhub_lark.py`。
+
+方式二：手动安装（不通过管道执行脚本）。在控制台下载补丁包，用 `shasum -a 256` 与页面（或 GitHub Release 中同版本的 `.sha256`）比对，解压后在解压目录执行：
+
+```bash
+cd stickerhub-lark-sidebar-<版本>
+python3 stickerhub_lark.py install --server https://sticker.example.com
+```
+
+之后的维护命令都在这个解压目录执行 `python3 stickerhub_lark.py <命令>`，请保留该目录；更新时下载新版本，在新目录重复上面的 `install`。也可以直接从源码目录 `lark_sidebar/` 运行，用法相同。
+
+两种方式都适用：
+
 - `--server` 只填协议和主机（可带端口），作为侧边栏的默认后端地址；也可以不填，之后在侧边栏设置页里填写
 - 首次安装会把原版 `lark-api.asar` 按字节备份到 `~/.stickerhub-lark/backup/<飞书版本>/`，同时生成不依赖 Python 的 `restore.sh`
+- 安装记录（`~/.stickerhub-lark/state.json`）保存所装的飞书 App 路径与所用的注入工具版本和路径；之后不带 `--app` 的 `install`、`reinject`、`status`、`restore` 都沿用该 App，不会改写另一份飞书；记录的 App 不存在时会报错并提示用 `--app` 指定。`status` 的 `lastToolPath` 显示上次安装所用的脚本，混用两种方式时，用旧版脚本执行 `reinject` 会被拒绝并提示改用该脚本
 - 安装后飞书会自动重启。打开任一聊天，点「贴」按钮 →「⚙ 设置」，填入后端地址与 Sync Token，点「保存并同步」
 - Sync Token 只保存在本机飞书渲染层的 `localStorage` 中，不会写进 App 包或 `~/.stickerhub-lark/`
 
 **更新侧边栏**
 
-侧边栏每次同步时读取后端内置的补丁版本；比当前注入的版本新时，面板顶部提示新版本（「贴」按钮出现红圈），点「复制更新命令」后粘贴到终端执行即可（与安装命令相同，已注入时会更新脚本并保留原有备份），飞书重启后提示消失；「稍后」只隐藏当前这个版本的提示。设置页也会显示当前版本与更新命令。
+侧边栏每次同步时读取后端内置的补丁版本；比当前注入的版本新时，面板顶部提示新版本（「贴」按钮出现红圈），点「复制更新命令」后粘贴到终端执行即可（即方式一的安装命令，已注入时会更新脚本并保留原有备份），飞书重启后提示消失；「稍后」只隐藏当前这个版本的提示。设置页也会显示当前版本与更新命令。手动安装的用户按方式二下载新版本后重新 `install`。
 
 侧边栏不会下载或执行任何远程脚本，更新命令由本机配置的后端地址在本地拼出；改写 App 包需要终端的「App 管理」权限，所以更新必须在终端执行。修改 `sidebar.js` 或 `stickerhub_lark.py` 时需同步提升两者的版本号（`build_bundle.py` 会校验一致），侧边栏只按版本号判断是否有更新。
 
-**飞书更新后重注**
+**飞书更新后重注、查看状态与还原**
 
-飞书自动更新会替换 `lark-api.asar`，侧边栏随之消失。执行（从源码目录运行时把路径换成 `stickerhub_lark.py`）：
+飞书自动更新会替换 `lark-api.asar`，侧边栏随之消失。以下以方式一为例；方式二在解压目录把 `~/.stickerhub-lark/app/stickerhub_lark.py` 换成 `stickerhub_lark.py`：
 
 ```bash
 python3 ~/.stickerhub-lark/app/stickerhub_lark.py status     # needsReinject 为 true 表示需要重注
 python3 ~/.stickerhub-lark/app/stickerhub_lark.py reinject   # 按上次安装的 App 路径与后端地址重新注入，并为新版本单独备份
+python3 ~/.stickerhub-lark/app/stickerhub_lark.py restore    # 还原
+# 还原也可以不依赖 Python：
+sh ~/.stickerhub-lark/backup/<飞书版本目录>/restore.sh
 ```
 
 侧边栏设置、Token 与最近使用记录保存在飞书本地，重注后仍然保留。
-
-**还原**
-
-```bash
-python3 ~/.stickerhub-lark/app/stickerhub_lark.py restore
-# 或不依赖 Python：
-sh ~/.stickerhub-lark/backup/<飞书版本目录>/restore.sh
-```
 
 `restore` 只有同时满足两个条件时才按字节恢复备份：① 最近一次 `install` / `reinject` 注入前的 `lark-api.asar`（去掉本侧边栏后）与备份内容一致；② 当前 `lark-api.asar` 与那次注入写入的结果完全一致。只要安装后有其他插件或改动写入过该文件（包括改动后又执行过 `reinject`），或找不到对应版本的备份，就只剥离本侧边栏的标记块，其他插件与 asar 内其他文件保持不变；标记块不完整时直接中止，不做任何修改。`restore.sh` 按同样条件校验，不满足时拒绝覆盖并提示改用 `python3 stickerhub_lark.py restore`。`status` 中的 `fullRestoreAvailable` 表示当前能否整包还原。所有命令都支持 `--app <飞书 App 路径>`、`--no-restart`（不自动退出/重启飞书）与 `--dry-run`（只检查不写入）。
 
