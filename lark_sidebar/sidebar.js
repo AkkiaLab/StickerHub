@@ -2474,6 +2474,33 @@ var SHL = (function () {
     return exp;
   }
 
+  /*
+   * 保存侧边栏设置：写入失败（如 localStorage 已满）时先删除已下载的热更新脚本腾出空间再重试一次。
+   * 返回 { ok, clearedHot }；ok 为 false 时调用方不得把新设置当作已生效。
+   */
+  function persistSettings(storage, settings) {
+    var text = JSON.stringify(settings);
+    try {
+      storage.setItem(STORAGE_KEYS.settings, text);
+      return { ok: true, clearedHot: false };
+    } catch (e) { /* 继续尝试腾出空间 */ }
+    var hadHot = false;
+    try {
+      hadHot = storage.getItem(STORAGE_KEYS.hot) != null;
+      if (hadHot) storage.removeItem(STORAGE_KEYS.hot);
+    } catch (e) { hadHot = false; }
+    if (!hadHot) return { ok: false, clearedHot: false };
+    try {
+      storage.setItem(STORAGE_KEYS.settings, text);
+      return { ok: true, clearedHot: true };
+    } catch (e) { return { ok: false, clearedHot: true }; }
+  }
+
+  // 后台下载完成后的界面刷新方式：设置页只刷新热更新区域（保留未保存的输入），其他视图整体重绘
+  function hotRefreshMode(view) {
+    return view === 'settings' ? 'hot_only' : 'render';
+  }
+
   // 设置页与诊断用的热更新状态文案
   function hotStatusText(loader) {
     var info = loader || {};
@@ -2594,6 +2621,8 @@ var SHL = (function () {
     hotCandidate: hotCandidate,
     evaluateHotScript: evaluateHotScript,
     hotStatusText: hotStatusText,
+    persistSettings: persistSettings,
+    hotRefreshMode: hotRefreshMode,
     nativeStickerFromTree: nativeStickerFromTree,
     buildNativeStickerPayload: buildNativeStickerPayload,
     NATIVE_STICKER_SEL: NATIVE_STICKER_SEL,
@@ -3215,7 +3244,10 @@ function stickerhubLarkBoot(win, doc, config) {
   }
 
   function hotFetch(url) {
-    return win.fetch(url, { method: 'GET', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer' })
+    // redirect: 'error'：两个固定路径一旦返回重定向即按失败处理，请求不会离开配置的后端
+    return win.fetch(url, {
+      method: 'GET', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', redirect: 'error',
+    })
       .then(function (resp) {
         if (resp.status === 404) throw hotError('unavailable');
         if (resp.status === 429) throw hotError('rate_limited');
@@ -3264,7 +3296,8 @@ function stickerhubLarkBoot(win, doc, config) {
         hot.status = 'downloaded';
         toast('StickerHub v' + meta.version + ' 已下载，重新打开飞书后生效', 4000);
         markEmojiButtons();
-        render();
+        // 设置页里可能有未保存的输入：只刷新热更新状态行，不重建表单
+        if (SHL.hotRefreshMode(state.view) === 'render') render();
       });
     }).catch(function (e) {
       hot.status = (e && e.code) || 'invalid_meta';
@@ -3315,7 +3348,7 @@ function stickerhubLarkBoot(win, doc, config) {
     box.appendChild(el('label', {}, [hotBox, doc.createTextNode(' 启用热更新（自动从后端获取新版侧边栏）')]));
     box.appendChild(el('div', {
       class: 'shl-hint',
-      text: (locked ? '注入时已用 --no-hot-update 关闭热更新，重新执行更新命令（不带该参数）可再次开启。' :
+      text: (locked ? '注入时已用 --no-hot-update 关闭热更新；之后的更新与重注会沿用该选择，需在更新命令末尾加 --hot-update 才能重新开启。' :
         '新版本在后台下载，下次打开飞书生效；关闭即安全模式，只运行注入时的内置版本。热更新版本出错时自动回退内置版本。') +
         ' ' + SHL.hotStatusText(LOADER) + '。',
     }));
@@ -3690,9 +3723,17 @@ function stickerhubLarkBoot(win, doc, config) {
         var nextSettings = { server: s, token: String(token.value || '').trim(), closeAfterSend: close.checked };
         // 注入时锁定关闭的情况下保留用户原有选择，不写入被禁用复选框的状态
         nextSettings.hotUpdate = CONFIG.hotUpdate === false ? state.settings.hotUpdate !== false : hotBox.checked;
+        var stored = SHL.persistSettings(win.localStorage, nextSettings);
+        if (!stored.ok) {
+          // 未写入成功就不改内存中的设置，避免界面显示已关闭、重开飞书却按旧设置加载热更新版本
+          toast('设置保存失败：飞书本地存储空间不足，设置未生效（可先点「清除已下载版本」再保存）', 5000);
+          return;
+        }
         state.settings = nextSettings;
-        save(LS_SETTINGS, state.settings);
-        if (SHL.hotUpdateEnabled(state.settings, CONFIG) !== prevHot) {
+        if (stored.clearedHot) {
+          hot.status = '';
+          toast('本地存储空间不足，已清除下载的热更新版本后保存设置', 4000);
+        } else if (SHL.hotUpdateEnabled(state.settings, CONFIG) !== prevHot) {
           toast(prevHot ? '已关闭热更新：重新打开飞书后只运行内置版本' : '已开启热更新：新版本下载后重新打开飞书生效', 3500);
         }
         if (currentFp() !== prevFp) {
@@ -3963,9 +4004,15 @@ function stickerhubLarkBoot(win, doc, config) {
  * （后端地址一致、协议一致），先执行缓存版本；缓存缺失、执行出错或未按约定导出时运行内置版本，
  * 出错的版本记为失败（不再执行，等后端提供新版本）。不发起任何网络请求，下载由运行中的侧边栏完成。
  */
-function stickerhubLarkLoad(win, doc) {
+function stickerhubLarkLoad(win, doc, bundledBoot) {
   'use strict';
   if (win.__STICKERHUB_LARK__) return;
+  // 等 DOM 就绪后再选择版本并启动：缓存版本的首次挂载与选择在同一个 try 内，挂载出错也能回退内置版本
+  if (!doc.body || !doc.head) {
+    doc.addEventListener('DOMContentLoaded', function () { stickerhubLarkLoad(win, doc, bundledBoot); }, { once: true });
+    return;
+  }
+  var bootBundled = bundledBoot || stickerhubLarkBoot;
   var config = STICKERHUB_LARK_CONFIG || {};
   var loader = {
     bundled: STICKERHUB_LARK_VERSION, protocol: STICKERHUB_LARK_HOT_PROTOCOL,
@@ -3994,6 +4041,7 @@ function stickerhubLarkLoad(win, doc) {
       if (exp.version !== pick.entry.version || exp.protocol !== STICKERHUB_LARK_HOT_PROTOCOL) {
         throw new Error('热更新脚本版本或协议与缓存记录不符');
       }
+      // DOM 已就绪，boot 会同步完成首次挂载；挂载抛出的异常在这里捕获
       exp.boot(win, doc, config);
       if (!win.__STICKERHUB_LARK__) throw new Error('热更新脚本没有启动');
       loader.source = 'remote';
@@ -4010,7 +4058,7 @@ function stickerhubLarkLoad(win, doc) {
   } else {
     loader.reason = pick.reason;
   }
-  stickerhubLarkBoot(win, doc, config);
+  bootBundled(win, doc, config);
 }
 
 // 被内置 Loader 当作热更新脚本执行时只导出启动入口（协议 1），否则作为 Loader 启动
@@ -4031,6 +4079,7 @@ function stickerhubLarkMain(win, doc) {
 if (typeof module === 'object' && module && module.exports) {
   module.exports = SHL;
   module.exports.stickerhubLarkMain = stickerhubLarkMain;
+  module.exports.stickerhubLarkLoad = stickerhubLarkLoad;
 } else if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   stickerhubLarkMain(window, document);
 }

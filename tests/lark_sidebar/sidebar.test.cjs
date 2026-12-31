@@ -2496,12 +2496,19 @@ test('hotStatusText describes the running source', () => {
   assert.match(SHL.hotStatusText({ source: 'bundled', bundled: '1.5.0' }), /内置版本 v1\.5\.0/);
 });
 
-// Loader 端到端：fake window / document（document 没有 body 时内置版本只登记 DOMContentLoaded，不操作 DOM）
-function loaderEnv(storage) {
+// Loader 端到端：fake window / document；内置版本用替身 boot 记录调用（真实 UI 需要完整 DOM）
+function loaderEnv(storage, opts) {
   const listeners = [];
-  const doc = { body: null, head: null, addEventListener: (type) => listeners.push(type) };
+  const ready = !opts || opts.ready !== false;
+  const doc = {
+    body: ready ? {} : null,
+    head: ready ? {} : null,
+    addEventListener: (type, fn) => listeners.push({ type, fn }),
+  };
   const win = { localStorage: memoryStorage(storage) };
-  return { win, doc, listeners };
+  const bundled = [];
+  const bundledBoot = (w, d, c) => { bundled.push(c); w.__STICKERHUB_LARK__ = { version: BUNDLED_VERSION }; };
+  return { win, doc, listeners, bundled, bundledBoot };
 }
 
 function hotStorage(store, settings) {
@@ -2510,19 +2517,36 @@ function hotStorage(store, settings) {
   return out;
 }
 
+function quietly(fn) {
+  const origError = console.error;
+  const errors = [];
+  console.error = (...args) => errors.push(args);
+  try { fn(); } finally { console.error = origError; }
+  return errors;
+}
+
 test('loader boots the bundled version when nothing is cached', () => {
-  const { win, doc, listeners } = loaderEnv(hotStorage(null));
-  SHL.stickerhubLarkMain(win, doc);
-  assert.equal(win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
-  assert.equal(win.__STICKERHUB_LARK_LOADER__.source, 'bundled');
-  assert.equal(win.__STICKERHUB_LARK_LOADER__.reason, 'no_cache');
-  assert.deepEqual(listeners, ['DOMContentLoaded']);
+  const env = loaderEnv(hotStorage(null));
+  SHL.stickerhubLarkLoad(env.win, env.doc, env.bundledBoot);
+  assert.equal(env.bundled.length, 1);
+  assert.equal(env.win.__STICKERHUB_LARK_LOADER__.source, 'bundled');
+  assert.equal(env.win.__STICKERHUB_LARK_LOADER__.reason, 'no_cache');
+});
+
+test('loader without a bundledBoot override boots the real bundled sidebar', () => {
+  // DOM 未就绪：只登记 DOMContentLoaded，不操作 DOM
+  const env = loaderEnv(hotStorage(null), { ready: false });
+  SHL.stickerhubLarkMain(env.win, env.doc);
+  assert.equal(env.win.__STICKERHUB_LARK__, undefined);
+  assert.deepEqual(env.listeners.map((l) => l.type), ['DOMContentLoaded']);
 });
 
 test('loader runs a newer cached version and passes the bundled config', () => {
   const src = fakeRemote('99.0.0');
-  const { win, doc } = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
-  SHL.stickerhubLarkMain(win, doc);
+  const env = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
+  SHL.stickerhubLarkLoad(env.win, env.doc, env.bundledBoot);
+  const { win, doc } = env;
+  assert.equal(env.bundled.length, 0);
   assert.equal(win.__STICKERHUB_LARK__.version, '99.0.0');
   assert.equal(win.__STICKERHUB_LARK__.doc, doc);
   assert.deepEqual(win.__STICKERHUB_LARK__.config, {});
@@ -2531,26 +2555,34 @@ test('loader runs a newer cached version and passes the bundled config', () => {
   assert.equal(win.__STICKERHUB_LARK_LOADER__.bundled, BUNDLED_VERSION);
 });
 
+test('loader waits for DOM ready before choosing and booting a version', () => {
+  const src = fakeRemote('99.0.0');
+  const env = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')), { ready: false });
+  SHL.stickerhubLarkLoad(env.win, env.doc, env.bundledBoot);
+  assert.equal(env.win.__STICKERHUB_LARK__, undefined);
+  assert.equal(env.win.__STICKERHUB_LARK_LOADER__, undefined);
+  assert.equal(env.listeners.length, 1);
+  env.doc.body = {};
+  env.doc.head = {};
+  env.listeners[0].fn();
+  assert.equal(env.win.__STICKERHUB_LARK__.version, '99.0.0');
+  assert.equal(env.win.__STICKERHUB_LARK_LOADER__.source, 'remote');
+});
+
 test('loader ignores the cache when hot update is off (safe mode)', () => {
   const src = fakeRemote('99.0.0');
-  const { win, doc } = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0'), { server: HOT_SERVER, hotUpdate: false }));
-  SHL.stickerhubLarkMain(win, doc);
-  assert.equal(win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
-  assert.equal(win.__STICKERHUB_LARK_LOADER__.reason, 'disabled');
+  const env = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0'), { server: HOT_SERVER, hotUpdate: false }));
+  SHL.stickerhubLarkLoad(env.win, env.doc, env.bundledBoot);
+  assert.equal(env.bundled.length, 1);
+  assert.equal(env.win.__STICKERHUB_LARK_LOADER__.reason, 'disabled');
 });
 
 test('loader falls back to bundled and marks the version failed when the cache throws', () => {
   const src = fakeRemote('99.0.0', 'throw new TypeError("broken");');
-  const { win, doc } = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
-  const errors = [];
-  const origError = console.error;
-  console.error = (...args) => errors.push(args);
-  try {
-    SHL.stickerhubLarkMain(win, doc);
-  } finally {
-    console.error = origError;
-  }
-  assert.equal(win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
+  const env = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
+  const errors = quietly(() => SHL.stickerhubLarkLoad(env.win, env.doc, env.bundledBoot));
+  const { win } = env;
+  assert.equal(env.bundled.length, 1);
   assert.equal(win.__STICKERHUB_LARK_LOADER__.source, 'fallback');
   assert.equal(win.__STICKERHUB_LARK_LOADER__.error, 'TypeError');
   assert.equal(errors.length, 1);
@@ -2566,27 +2598,77 @@ test('loader falls back when the cached script boots nothing or reports another 
     "window.__STICKERHUB_LARK_HOT__.exported = { protocol: 1, version: '99.0.0', boot: function () {} };",
   ].join('\n');
   for (const src of [silent, fakeRemote('98.0.0')]) {
-    const { win, doc } = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
-    const origError = console.error;
-    console.error = () => {};
-    try {
-      SHL.stickerhubLarkMain(win, doc);
-    } finally {
-      console.error = origError;
-    }
-    assert.equal(win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
-    assert.equal(win.__STICKERHUB_LARK_LOADER__.source, 'fallback');
+    const env = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
+    quietly(() => SHL.stickerhubLarkLoad(env.win, env.doc, env.bundledBoot));
+    assert.equal(env.bundled.length, 1);
+    assert.equal(env.win.__STICKERHUB_LARK_LOADER__.source, 'fallback');
   }
 });
 
-test('loader can run the real sidebar.js as a hot update script', () => {
-  // 把真实脚本改成更高版本当作远程版本：应按协议 1 导出并由 Loader 启动
+test('loader falls back when the real cached sidebar fails during its first mount', () => {
+  // 真实脚本改成更高版本当作缓存：DOM 已就绪但挂载时 appendChild 不可用，首次挂载抛错应回退并记失败
   const src = SIDEBAR_SOURCE.replace(
     `var STICKERHUB_LARK_VERSION = '${BUNDLED_VERSION}';`, "var STICKERHUB_LARK_VERSION = '99.0.0';",
   );
-  const { win, doc, listeners } = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
-  SHL.stickerhubLarkMain(win, doc);
-  assert.equal(win.__STICKERHUB_LARK__.version, '99.0.0');
-  assert.equal(win.__STICKERHUB_LARK_LOADER__.source, 'remote');
-  assert.deepEqual(listeners, ['DOMContentLoaded']);
+  const env = loaderEnv(hotStorage(hotStoreFor(src, '99.0.0')));
+  env.doc.createElement = () => { throw new TypeError('mount failed'); };
+  const errors = quietly(() => SHL.stickerhubLarkLoad(env.win, env.doc, env.bundledBoot));
+  assert.equal(errors.length, 1);
+  assert.equal(env.bundled.length, 1);
+  assert.equal(env.win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
+  assert.equal(env.win.__STICKERHUB_LARK_LOADER__.source, 'fallback');
+  assert.equal(JSON.parse(env.win.localStorage.getItem(SHL.STORAGE_KEYS.hot)).failed.version, '99.0.0');
+  // 重开飞书：不再执行失败的版本
+  const again = loaderEnv(Object.fromEntries(env.win.localStorage.data));
+  SHL.stickerhubLarkLoad(again.win, again.doc, again.bundledBoot);
+  assert.equal(again.win.__STICKERHUB_LARK_LOADER__.reason, 'failed_before');
+});
+
+// 写入超过 limit 字符时抛 QuotaExceededError 的 localStorage 替身
+function quotaStorage(initial, limit) {
+  const st = memoryStorage(initial);
+  const used = () => [...st.data.values()].reduce((n, v) => n + v.length, 0);
+  const set = st.setItem;
+  st.setItem = (k, v) => {
+    const prev = st.data.has(k) ? st.data.get(k).length : 0;
+    if (used() - prev + String(v).length > limit) {
+      const err = new Error('quota');
+      err.name = 'QuotaExceededError';
+      throw err;
+    }
+    set(k, v);
+  };
+  return st;
+}
+
+test('persistSettings writes settings and frees the hot cache when storage is full', () => {
+  const plain = memoryStorage();
+  assert.deepEqual(SHL.persistSettings(plain, { hotUpdate: false }), { ok: true, clearedHot: false });
+  assert.deepEqual(JSON.parse(plain.getItem(SHL.STORAGE_KEYS.settings)), { hotUpdate: false });
+
+  const full = quotaStorage({ [SHL.STORAGE_KEYS.hot]: 'x'.repeat(1000) }, 1010);
+  assert.deepEqual(SHL.persistSettings(full, { server: HOT_SERVER, hotUpdate: false }), { ok: true, clearedHot: true });
+  assert.equal(full.getItem(SHL.STORAGE_KEYS.hot), null);
+  assert.equal(JSON.parse(full.getItem(SHL.STORAGE_KEYS.settings)).hotUpdate, false);
+
+  // 没有可释放的热更新缓存：如实返回失败
+  const stuck = quotaStorage({ other: 'x'.repeat(1000) }, 1010);
+  assert.deepEqual(SHL.persistSettings(stuck, { server: HOT_SERVER }), { ok: false, clearedHot: false });
+  assert.equal(stuck.getItem(SHL.STORAGE_KEYS.settings), null);
+});
+
+test('hotRefreshMode keeps the settings form intact after a background download', () => {
+  assert.equal(SHL.hotRefreshMode('settings'), 'hot_only');
+  assert.equal(SHL.hotRefreshMode('grid'), 'render');
+});
+
+test('hot update requests refuse redirects so they never leave the configured server', () => {
+  const start = SIDEBAR_SOURCE.indexOf('  function hotFetch(url) {');
+  const body = SIDEBAR_SOURCE.slice(start, SIDEBAR_SOURCE.indexOf('\n  }\n', start));
+  assert.ok(start > 0);
+  assert.match(body, /redirect: 'error'/);
+  // 元信息与脚本都经 hotFetch 请求
+  const check = SIDEBAR_SOURCE.slice(SIDEBAR_SOURCE.indexOf('  function checkHotUpdate('));
+  assert.match(check, /hotFetch\(SHL\.hotMetaUrl\(server\)\)/);
+  assert.match(check, /hotFetch\(SHL\.hotScriptUrl\(server, meta\.version\)\)/);
 });
