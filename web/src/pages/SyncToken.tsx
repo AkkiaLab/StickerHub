@@ -65,7 +65,7 @@ export function SyncTokenPage() {
     <section className="page">
       <h2>飞书侧边栏 Sync Token</h2>
       <p className="muted">
-        Sync Token 仅供 macOS 飞书侧边栏只读拉取已启用的贴纸包，不能用于登录或管理控制台。
+        Sync Token 仅供 macOS 飞书侧边栏拉取已启用的贴纸包、缓存飞书客户端上传得到的贴纸标识，不能用于登录或管理控制台。
       </p>
 
       <div className="card">

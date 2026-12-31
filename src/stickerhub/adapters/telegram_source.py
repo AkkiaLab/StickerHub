@@ -962,8 +962,8 @@ def _format_relay_failure(exc: BaseException, pack_offer: bool = False) -> str:
     text = f"⚠️ 转发到飞书失败：{reason}"
     if pack_offer:
         text += (
-            "\n整包登记不受影响：点击下方「登记整个表情包」即可保存到 StickerHub 并在 Web 控制台查看；"
-            "飞书恢复后在 /packs 重新同步即可补传。"
+            "\n整包登记不受影响：点击下方按钮登记（或重新同步）整个表情包即可保存到 StickerHub，"
+            "之后可在 Web 控制台管理，并通过飞书侧边栏发送。"
         )
     return text
 

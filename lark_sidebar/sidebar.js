@@ -4,12 +4,19 @@
  * 由 stickerhub_lark.py 注入到 lark-api.asar 的 lark-api-injected.js 中，在聊天页渲染层运行：
  * 从 StickerHub 后端（/api/sync/packs，Bearer Sync Token）同步贴纸包，提供多包 Tab、搜索、
  * 最近使用与手动刷新，点击贴纸经编辑器 Fiber 上的原生 sendStickerMessage 发出 type=10 贴纸。
+ * 贴纸还没有飞书 key 时，读取原图经飞书客户端 SDK 命令 UPLOAD_SECURE_IMAGE 上传拿到 token，
+ * 立即发送，并异步 PUT /api/sync/items/{id}/feishu-key 上报后端按账号缓存。
  *
  * 注入方式参考 Juns-g/lark-inline-emoji（MIT）：https://github.com/Juns-g/lark-inline-emoji
  *
  * 约束（P0 实测结论）：
  * - 不写入 window.LarkAPI / ShellAPI：两者在飞书 8.x 是不可写、不可配置的只读 Proxy，
- *   本脚本只读取 React Fiber 树，不挂钩任何通信层。
+ *   本脚本只读取 React Fiber 树，并调用 LarkAPI.transport.callSdkApi 上传图片，不挂钩任何通信层。
+ * - 上传（飞书 8.13 实测）：callSdkApi('2108|…|UPLOAD_SECURE_IMAGE', {image: 去掉 data: 前缀的 base64,
+ *   path: '', type: 2(POST)}) 返回 {data: {token: 'img_v3_…', width, height}}，token 可直接作为
+ *   sendStickerMessage 的 image.origin.key 发出原生贴纸（PNG 与 GIF 均可，GIF 保持动画）。
+ * - 飞书桌面端聊天页是 file:// 页面，不做 CORS 拦截，请求也不带可匹配的 Origin：
+ *   后端无需配置跨域白名单，鉴权只靠 Sync Token。
  * - 发送用的 key 一律去掉首尾空白与引号，否则网关会以 call kite service fail 拒绝。
  * - 后端地址与 Sync Token 只来自本机配置（侧边栏设置，保存在飞书渲染层 localStorage），
  *   脚本内不写死任何域名。
@@ -18,7 +25,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.1.0';
+var STICKERHUB_LARK_VERSION = '1.2.0';
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
 
 var SHL = (function () {
@@ -31,6 +38,11 @@ var SHL = (function () {
   var VERSION_RE = /^(\d+)\.(\d+)\.(\d+)$/;
   // 拼进终端命令的后端地址只允许 ASCII 主机名与端口，避免任何 shell 元字符
   var COMMAND_SERVER_RE = /^https?:\/\/[A-Za-z0-9.-]+(:\d{1,5})?$/;
+
+  var UPLOAD_SECURE_IMAGE_CMD =
+    '2108|media.v1.UploadSecureImageRequest|media.v1.UploadSecureImageResponse|1|UPLOAD_SECURE_IMAGE';
+  var UPLOAD_IMAGE_TYPE_POST = 2; // 飞书图片类型枚举 JR：NORMAL=1、POST=2（与编辑器发图一致）
+  var FEISHU_KEY_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
   // ---------------------------------------------------------------- pure logic
 
@@ -352,7 +364,140 @@ var SHL = (function () {
     return null;
   }
 
+  // data:image/...;base64,XXXX -> XXXX（与飞书 uploadSecureImage 服务的处理一致）
+  function stripDataUrl(dataUrl) {
+    return String(dataUrl == null ? '' : dataUrl).replace(/^(.*)?,/, '');
+  }
+
+  function buildUploadPayload(base64) {
+    if (!base64) throw new Error('图片内容为空');
+    return { image: base64, path: '', type: UPLOAD_IMAGE_TYPE_POST };
+  }
+
+  // UPLOAD_SECURE_IMAGE 的返回：{ data: { token, width, height } }
+  function parseUploadResponse(ret) {
+    var data = ret && typeof ret === 'object' ? (ret.data && typeof ret.data === 'object' ? ret.data : ret) : null;
+    var key = normalizeKey(data && (data.token || data.key || data.imageKey));
+    if (!isValidKey(key)) throw new Error('飞书上传未返回有效的图片 key');
+    return { key: key, width: toInt(data.width, 0), height: toInt(data.height, 0) };
+  }
+
+  function isValidKey(key) {
+    return typeof key === 'string' && FEISHU_KEY_RE.test(key);
+  }
+
+  function feishuKeyUrl(server, itemId) {
+    var base = normalizeServer(server);
+    if (!base || itemId == null || !/^\d+$/.test(String(itemId))) return '';
+    return base + '/api/sync/items/' + String(itemId) + '/feishu-key';
+  }
+
+  // 在同步缓存里更新某张贴纸的 key（侧边栏上传或失效清除后调用），返回是否找到该贴纸
+  function setCachedKey(cache, packId, itemId, key) {
+    if (!cache || !Array.isArray(cache.packs)) return false;
+    var found = false;
+    cache.packs.forEach(function (pack) {
+      if (String(pack.id) !== String(packId)) return;
+      pack.items.forEach(function (item) {
+        if (String(item.id) === String(itemId)) { item.key = key; found = true; }
+      });
+    });
+    return found;
+  }
+
+  /*
+   * 点击贴纸后的发送流程（上传 → 发送 → 失败重传 → 写缓存 / 最近记录 → 上报）。
+   * 每次点击绑定点击时的配置快照 ctx（指纹、后端地址、Token）：任何异步步骤完成时，
+   * 只要当前配置指纹已经变化，就丢弃后续的重试、发送、缓存、最近记录与上报，
+   * 避免切换后端或 Token 后把旧账号的上传结果写进新配置。
+   * deps：snapshot() / currentFp() / upload(item) / updateKey(ctx, pack, item, key) /
+   *       afterSend(ctx, pack, item) / report(ctx, item, key) / toast(text, ms) / copyAsImage(item, prefix)
+   * 各入口返回 Promise，结果为 'sent' | 'stale' | 'failed' | 'copied' | 'error'。
+   */
+  function createSendFlow(deps) {
+    var uploads = {};
+
+    function live(ctx) { return Boolean(ctx.fp) && deps.currentFp() === ctx.fp; }
+
+    function upload(ctx, item) {
+      var id = ctx.fp + '|' + item.id;
+      if (uploads[id]) return uploads[id];
+      var pending = Promise.resolve().then(function () { return deps.upload(item); });
+      uploads[id] = pending;
+      var clear = function () { if (uploads[id] === pending) delete uploads[id]; };
+      pending.then(clear, clear);
+      return pending;
+    }
+
+    function sendWithKey(ctx, fn, pack, item, allowRetry) {
+      if (!live(ctx)) return Promise.resolve('stale');
+      var payload;
+      try { payload = buildStickerPayload(item); } catch (e) {
+        deps.toast(String((e && e.message) || e));
+        return Promise.resolve('error');
+      }
+      var onFail = function (e) {
+        if (!live(ctx)) return 'stale';
+        if (allowRetry) {
+          deps.updateKey(ctx, pack, item, '');
+          deps.toast('已缓存的飞书 key 发送失败，正在重新上传…', 2500);
+          return uploadAndSend(ctx, fn, pack, item);
+        }
+        deps.toast('发送失败：' + String((e && e.message) || e) + '（Shift+点击可改为复制图片）', 4000);
+        return 'failed';
+      };
+      var ret;
+      try {
+        ret = fn(payload, {
+          fromPanel: 'customized',
+          onMessageSent: function () { /* 原生回调，发送结果以聊天气泡为准 */ },
+        });
+      } catch (e) {
+        return Promise.resolve(onFail(e));
+      }
+      deps.afterSend(ctx, pack, item);
+      if (ret && typeof ret.then === 'function') {
+        return Promise.resolve(ret).then(function () { return 'sent'; }, onFail);
+      }
+      return Promise.resolve('sent');
+    }
+
+    function uploadAndSend(ctx, fn, pack, item) {
+      deps.toast('首次发送，正在上传到飞书…', 2000);
+      return upload(ctx, item).then(function (res) {
+        if (!live(ctx)) return 'stale';
+        if (res.width && res.height) { item.width = res.width; item.height = res.height; }
+        deps.updateKey(ctx, pack, item, res.key);
+        return sendWithKey(ctx, fn, pack, item, false).then(function (result) {
+          if (result === 'sent' && live(ctx)) deps.report(ctx, item, res.key);
+          return result;
+        });
+      }, function () {
+        if (!live(ctx)) return 'stale';
+        deps.copyAsImage(item, '上传到飞书失败，');
+        return 'copied';
+      });
+    }
+
+    return {
+      // fn 为已解析的原生发送入口；forceUpload 时忽略已缓存的 key
+      send: function (fn, pack, item, forceUpload) {
+        var ctx = deps.snapshot();
+        if (item.key && !forceUpload) return sendWithKey(ctx, fn, pack, item, true);
+        return uploadAndSend(ctx, fn, pack, item);
+      },
+    };
+  }
+
   return {
+    UPLOAD_SECURE_IMAGE_CMD: UPLOAD_SECURE_IMAGE_CMD,
+    createSendFlow: createSendFlow,
+    stripDataUrl: stripDataUrl,
+    buildUploadPayload: buildUploadPayload,
+    parseUploadResponse: parseUploadResponse,
+    isValidKey: isValidKey,
+    feishuKeyUrl: feishuKeyUrl,
+    setCachedKey: setCachedKey,
     CACHE_MAX_AGE_MS: CACHE_MAX_AGE_MS,
     normalizeKey: normalizeKey,
     normalizeServer: normalizeServer,
@@ -458,7 +603,6 @@ function stickerhubLarkBoot(win, doc) {
     'align-content:start}',
     '#shl-panel .shl-cell{aspect-ratio:1;padding:4px;position:relative}',
     '#shl-panel .shl-cell img{width:100%;height:100%;object-fit:contain}',
-    '#shl-panel .shl-cell.nokey{opacity:.55}',
     '#shl-panel .shl-msg{padding:16px;opacity:.7;grid-column:1/-1;white-space:pre-wrap}',
     '#shl-panel .shl-settings{flex:1;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:8px}',
     '#shl-panel .shl-settings input,#shl-panel .shl-settings select{padding:5px 8px;border:1px solid rgba(0,0,0,.15);',
@@ -604,7 +748,7 @@ function stickerhubLarkBoot(win, doc) {
       if (!resp.ok) throw new Error('同步失败（HTTP ' + resp.status + '）');
       return resp.json();
     }, function () {
-      throw new Error('网络请求失败：请检查后端地址，并确认后端 WEB_CORS_ALLOWED_ORIGINS 包含 ' + pageOrigin());
+      throw new Error('网络请求失败：请检查后端地址是否正确、能否从本机访问');
     }).then(function (json) {
       var parsed = SHL.parseSyncResponse(json);
       if (!SHL.shouldApplySync(seq, state.syncSeq, fp, currentFp())) return;
@@ -627,10 +771,6 @@ function stickerhubLarkBoot(win, doc) {
   function dropCache() {
     state.cache = null;
     try { win.localStorage.removeItem(LS_CACHE); } catch (e) { /* ignore */ }
-  }
-
-  function pageOrigin() {
-    try { return String(win.location.origin); } catch (e) { return '(unknown)'; }
   }
 
   function packs() { return SHL.packsForConfig(state.cache, currentFp()); }
@@ -695,40 +835,107 @@ function stickerhubLarkBoot(win, doc) {
 
   // ---------------------------------------------------------------- send
 
-  function sendItem(pack, item, asImage) {
+  var sendFlow = SHL.createSendFlow({
+    snapshot: function () {
+      return { fp: currentFp(), server: state.settings.server, token: String(state.settings.token || '').trim() };
+    },
+    currentFp: currentFp,
+    upload: uploadItem,
+    updateKey: updateKey,
+    afterSend: afterSend,
+    report: reportKey,
+    toast: toast,
+    copyAsImage: copyAsImage,
+  });
+
+  // 点击贴纸：asImage=Shift（复制为图片），forceUpload=Alt（忽略已缓存的 key，重新上传）
+  function sendItem(pack, item, asImage, forceUpload) {
     var editor = currentEditor();
     if (!editor) { toast('请先打开一个聊天'); return; }
-    if (asImage || !item.key) {
-      copyAsImage(item, !item.key);
-      return;
-    }
+    if (asImage) { copyAsImage(item, ''); return; }
     var resolved = resolveSender(editor);
-    var fn = resolved.fn;
-    if (!fn) {
+    if (!resolved.fn) {
       toast(resolved.status === 'none'
         ? '未找到发送入口：请先在要发送的会话中点开一次飞书原生表情面板（😊），再点贴纸'
         : '无法确认要发送到哪个会话：请先点一下目标会话的输入框，再点贴纸', 4000);
       return;
     }
-    var payload;
-    try { payload = SHL.buildStickerPayload(item); } catch (e) { toast(String(e.message || e)); return; }
-    try {
-      fn(payload, {
-        fromPanel: 'customized',
-        onMessageSent: function () { /* 原生回调，发送结果以聊天气泡为准 */ },
-      });
-    } catch (e) {
-      toast('发送失败：' + String((e && e.message) || e) + '（Shift+点击可改为复制图片）', 4000);
-      return;
-    }
-    state.recentStore = { fp: currentFp(), list: SHL.pushRecent(recentList(), pack.id, item.id) };
+    sendFlow.send(resolved.fn, pack, item, forceUpload);
+  }
+
+  function afterSend(ctx, pack, item) {
+    state.recentStore = { fp: ctx.fp, list: SHL.pushRecent(recentList(), pack.id, item.id) };
     save(LS_RECENT, state.recentStore);
     if (state.settings.closeAfterSend) setOpen(false);
-    else if (state.tab === TAB_RECENT) render();
+    else render();
+  }
+
+  // 读取原图并经飞书客户端上传，返回 { key, width, height }
+  function uploadItem(item) {
+    var call = sdkUploader();
+    if (!call) return Promise.reject(new Error('当前飞书版本不支持客户端上传'));
+    return win.fetch(item.url, { credentials: 'omit', cache: 'force-cache', referrerPolicy: 'no-referrer' })
+      .then(function (r) {
+        if (!r.ok) throw new Error('读取原图失败 HTTP ' + r.status);
+        return r.blob();
+      })
+      .then(blobToBase64)
+      .then(function (b64) {
+        return call(SHL.UPLOAD_SECURE_IMAGE_CMD, SHL.buildUploadPayload(b64), { parentContextId: '', collectTrace: false });
+      })
+      .then(SHL.parseUploadResponse);
+  }
+
+  function sdkUploader() {
+    try {
+      var tr = win.LarkAPI && win.LarkAPI.transport;
+      if (tr && typeof tr.callSdkApi === 'function') return tr.callSdkApi.bind(tr);
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function blobToBase64(blob) {
+    return new Promise(function (resolve, reject) {
+      var reader = new win.FileReader();
+      reader.onload = function () { resolve(SHL.stripDataUrl(reader.result)); };
+      reader.onerror = function () { reject(new Error('读取原图失败')); };
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // 更新本地缓存中的 key：只写入点击时那份配置的缓存（发送流程已保证配置未切换）
+  function updateKey(ctx, pack, item, key) {
+    if (ctx.fp !== currentFp()) return;
+    item.key = key;
+    if (state.cache && state.cache.fp === ctx.fp && SHL.setCachedKey(state.cache, pack.id, item.id, key)) {
+      save(LS_CACHE, state.cache);
+    }
+  }
+
+  // 异步上报后端按账号缓存；失败只影响下次是否需要重新上传，不提示用户
+  // 使用点击时的后端地址与 Token，且仅在配置未切换时上报
+  function reportKey(ctx, item, key) {
+    var url = SHL.feishuKeyUrl(ctx.server, item.id);
+    var token = ctx.token;
+    if (ctx.fp !== currentFp() || !url || !token || !SHL.isValidKey(key)) return;
+    try {
+      win.fetch(url, {
+        method: 'PUT',
+        headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image_key: key }),
+        credentials: 'omit',
+        cache: 'no-store',
+        referrerPolicy: 'no-referrer',
+      }).then(function (resp) {
+        if (!resp.ok && win.console) win.console.warn('[StickerHub] 上报飞书 key 失败：HTTP ' + resp.status);
+      }, function () {
+        if (win.console) win.console.warn('[StickerHub] 上报飞书 key 失败：网络错误');
+      });
+    } catch (e) { /* ignore */ }
   }
 
   // 降级：把素材转成 PNG 写入剪贴板，由用户 ⌘V 粘贴发送（GIF 会变为静态首帧）
-  function copyAsImage(item, missingKey) {
+  function copyAsImage(item, prefix) {
     win.fetch(item.url, { credentials: 'omit', cache: 'force-cache', referrerPolicy: 'no-referrer' })
       .then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
@@ -754,7 +961,7 @@ function stickerhubLarkBoot(win, doc) {
         return win.navigator.clipboard.write([new win.ClipboardItem({ 'image/png': png })]);
       })
       .then(function () {
-        toast((missingKey ? '该贴纸暂无飞书 image_key，' : '') + '已复制为图片，按 ⌘V 粘贴发送', 3500);
+        toast((prefix || '') + '已复制为图片，按 ⌘V 粘贴发送', 4000);
       })
       .catch(function (e) {
         toast('复制图片失败：' + String((e && e.message) || e));
@@ -814,10 +1021,10 @@ function stickerhubLarkBoot(win, doc) {
     }
     entries.forEach(function (e) {
       var cell = el('button', {
-        class: 'shl-cell' + (e.item.key ? '' : ' nokey'),
-        title: (e.item.emoji || '') + ' · ' + e.pack.name + (e.item.key ? '' : '（无 image_key，点击复制为图片）') +
-          '\nShift+点击：复制为图片',
-        onclick: function (ev) { sendItem(e.pack, e.item, ev.shiftKey); },
+        class: 'shl-cell',
+        title: (e.item.emoji || '') + ' · ' + e.pack.name + (e.item.key ? '' : '（首次发送会先上传到飞书）') +
+          '\nShift+点击：复制为图片；Alt+点击：重新上传后发送',
+        onclick: function (ev) { sendItem(e.pack, e.item, ev.shiftKey, ev.altKey); },
       }, [img(e.item.thumbUrl, e.item.emoji)]);
       grid.appendChild(cell);
     });
@@ -900,10 +1107,13 @@ function stickerhubLarkBoot(win, doc) {
         syncPacks(true);
       },
     }));
-    box.appendChild(el('div', { text: '跨域配置：后端 WEB_CORS_ALLOWED_ORIGINS 需包含当前页面来源：' }));
-    box.appendChild(el('code', { text: pageOrigin() }));
     box.appendChild(el('div', {
-      text: '使用说明：点击贴纸直接发送原生贴纸；Shift+点击把贴纸复制为图片（⌘V 粘贴）。快捷键 ⌥⇧S 开关侧边栏。' +
+      style: 'opacity:.7',
+      text: '侧边栏只凭 Sync Token 访问后端，后端无需配置跨域白名单（WEB_CORS_ALLOWED_ORIGINS）。',
+    }));
+    box.appendChild(el('div', {
+      text: '使用说明：点击贴纸直接发送原生贴纸（首次发送会先经飞书客户端上传，之后复用）；Alt+点击重新上传后发送；' +
+        'Shift+点击把贴纸复制为图片（⌘V 粘贴）。快捷键 ⌥⇧S 开关侧边栏。' +
         '首次发送若提示未找到发送入口，先点开一次飞书原生表情面板。',
     }));
     var latest = availableUpdate();

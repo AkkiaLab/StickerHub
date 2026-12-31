@@ -51,7 +51,8 @@ async def async_main() -> None:
         binding_service=binding_service,
         normalizer=normalizer,
         storage_dir=default_sticker_storage_dir(settings.binding_db_path),
-        uploader=feishu_sender,
+        # 默认不在登记时经开放平台上传：image_key 由侧边栏经飞书客户端上传后上报
+        uploader=feishu_sender if settings.pack_feishu_upload_enabled else None,
     )
     await pack_library.initialize()
 

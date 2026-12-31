@@ -1,4 +1,8 @@
-"""整包登记与重新同步：拉取来源贴纸包 -> 转码 -> 素材落盘 -> 上传飞书 -> 元数据入库。"""
+"""整包登记与重新同步：拉取来源贴纸包 -> 转码 -> 素材落盘 -> （可选）上传飞书 -> 元数据入库。
+
+飞书 image_key 默认由 macOS 侧边栏在发送时用飞书客户端上传生成并上报缓存；
+只有显式开启 PACK_FEISHU_UPLOAD_ENABLED 时，登记过程才经开放平台上传。
+"""
 
 import asyncio
 import logging
@@ -310,6 +314,10 @@ class PackLibraryService:
         self, user_id: int, pack_id: int, item_id: int, is_disabled: bool
     ) -> bool:
         return await self._store.set_item_disabled(user_id, pack_id, item_id, is_disabled)
+
+    async def set_item_feishu_key(self, user_id: int, item_id: int, image_key: str) -> bool:
+        """侧边栏上报客户端上传得到的飞书 key；条目不属于该账号或侧边栏不可见时返回 False。"""
+        return await self._store.set_item_feishu_key(user_id, item_id, image_key)
 
     async def delete_pack(self, user_id: int, pack_id: int) -> bool:
         """删除贴纸包；同步进行中（任一入口）时抛出 PackBusyError，不做任何改动。"""

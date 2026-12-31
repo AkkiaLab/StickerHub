@@ -2,7 +2,8 @@
 
 鉴权分两类，互不通用：
 - Web 控制台接口：账号密码登录后的 HttpOnly 会话 Cookie；写操作额外校验 Origin。
-- 飞书侧边栏同步接口：`Authorization: Bearer <Sync Token>`，只读，不能访问管理接口。
+- 飞书侧边栏同步接口（`/api/sync/`）：`Authorization: Bearer <Sync Token>`，读取启用的贴纸包，
+  并可上报飞书客户端上传得到的 key；不能访问管理接口，不读会话 Cookie，因此写请求不做 Origin 校验。
 
 侧边栏补丁包（`/api/lark-sidebar*`）无需登录：内容与公开仓库源码一致，不含任何实例配置，
 匿名可下载才能支持终端一行命令安装；后端地址由安装命令参数传入，不写进补丁包。
@@ -42,7 +43,8 @@ MAX_BODY_BYTES = 64 * 1024
 DISPLAY_NAME_MAX_LENGTH = 64
 SYNC_API_VERSION = 1
 # 跨域只开放给侧边栏使用的只读接口
-_CORS_PATH_PREFIXES = ("/api/sync/", "/api/media/")
+_SYNC_PATH_PREFIX = "/api/sync/"
+_CORS_PATH_PREFIXES = (_SYNC_PATH_PREFIX, "/api/media/")
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 _IMAGE_MIME_TYPES = {"image/png", "image/gif", "image/webp", "image/jpeg"}
 
@@ -103,6 +105,11 @@ class ItemUpdateIn(BaseModel):
     is_disabled: bool
 
 
+class FeishuKeyIn(BaseModel):
+    # 飞书客户端上传返回的 token（如 img_v3_...），只允许安全字符
+    image_key: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
+
+
 # ---- 应用工厂 ----
 
 
@@ -151,8 +158,8 @@ def create_web_app(
 
             if cors_allowed and origin:
                 response.headers["Access-Control-Allow-Origin"] = origin
-                response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
-                response.headers["Access-Control-Allow-Headers"] = "Authorization"
+                response.headers["Access-Control-Allow-Methods"] = "GET, PUT, OPTIONS"
+                response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
                 response.headers["Access-Control-Max-Age"] = "600"
             if request.url.path.startswith(_CORS_PATH_PREFIXES):
                 response.headers["Vary"] = "Origin"
@@ -408,6 +415,16 @@ def create_web_app(
             ],
         }
 
+    @app.put("/api/sync/items/{item_id}/feishu-key", status_code=204)
+    async def put_feishu_key(item_id: int, body: FeishuKeyIn, user: SyncUserDep) -> Response:
+        """侧边栏上报经飞书客户端上传得到的 key，按 Sync Token 所属账号缓存。
+
+        条目不存在、不属于该账号、已屏蔽、已移除或所在包未启用时一律 404，不区分原因。
+        """
+        if not await packs.set_item_feishu_key(user.user_id, item_id, body.image_key):
+            raise HTTPException(status_code=404, detail="贴纸不存在")
+        return Response(status_code=204)
+
     @app.get("/api/media/{item_id}")
     async def get_media(
         item_id: int,
@@ -509,6 +526,10 @@ def _reject_unsafe_request(request: Request, trusted_origin: str | None) -> Resp
 
     if request.method in _SAFE_METHODS:
         return None
+    if _is_bearer_sync_request(request):
+        # 侧边栏同步接口只认 Authorization: Bearer <Sync Token>、不读会话 Cookie，没有 CSRF 面；
+        # 飞书桌面端 file:// 页面发出的写请求不带可校验的 Origin，因此不做来源校验
+        return None
     origin = request.headers.get("origin")
     if origin is not None:
         expected = trusted_origin or _origin_of(f"{request.url.scheme}://{request.url.netloc}")
@@ -518,6 +539,10 @@ def _reject_unsafe_request(request: Request, trusted_origin: str | None) -> Resp
     elif request.headers.get("sec-fetch-site") == "cross-site":
         return JSONResponse(status_code=403, content={"detail": "跨站请求被拒绝"})
     return None
+
+
+def _is_bearer_sync_request(request: Request) -> bool:
+    return request.url.path.startswith(_SYNC_PATH_PREFIX) and bool(_bearer_token(request))
 
 
 def _apply_security_headers(request: Request, response: Response) -> None:

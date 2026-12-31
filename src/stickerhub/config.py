@@ -34,6 +34,14 @@ class Settings(BaseSettings):
         ),
     )
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+    pack_feishu_upload_enabled: bool = Field(
+        default=False,
+        alias="PACK_FEISHU_UPLOAD_ENABLED",
+        description=(
+            "整包登记时是否经飞书开放平台上传素材并缓存 image_key。默认关闭："
+            "image_key 由 macOS 侧边栏发送时经飞书客户端上传生成并上报"
+        ),
+    )
 
     # ---- Web 控制台与飞书侧边栏同步 API（默认关闭，保持纯出站部署） ----
     web_enabled: bool = Field(default=False, alias="WEB_ENABLED")

@@ -64,3 +64,9 @@ def test_invalid_web_settings_rejected(
 ) -> None:
     with pytest.raises(ValidationError):
         _settings(monkeypatch, **{key: value})
+
+
+def test_pack_feishu_upload_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _settings(monkeypatch).pack_feishu_upload_enabled is False
+    enabled = _settings(monkeypatch, PACK_FEISHU_UPLOAD_ENABLED="true")
+    assert enabled.pack_feishu_upload_enabled is True

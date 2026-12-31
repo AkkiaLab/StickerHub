@@ -663,3 +663,128 @@ def test_lark_sidebar_download_rate_limited(tmp_path: Path) -> None:
     assert env.client.get("/api/lark-sidebar").status_code == 200
     assert env.client.get("/api/lark-sidebar/download").status_code == 200
     assert env.client.get("/api/lark-sidebar/install.sh").status_code == 429
+
+
+def _sync_token(env: Env) -> str:
+    return str(env.client.post("/api/sync-token").json()["plaintext"])
+
+
+def _item_key(env: Env, item_id: int) -> str | None:
+    with sqlite3.connect(env.db_path) as conn:
+        row = conn.execute("SELECT feishu_image_key FROM pack_items WHERE id = ?", (item_id,))
+        return row.fetchone()[0]
+
+
+def test_sidebar_reports_feishu_key(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    user_id = _register(env.client)
+    _, items = _seed(env, user_id, "pack_a")
+    token = _sync_token(env)
+    # 侧边栏请求：独立客户端、无会话 Cookie；飞书 file:// 页面的写请求不带可校验的 Origin
+    sidebar = TestClient(env.client.app, base_url=BASE_URL)
+    headers = {"Authorization": f"Bearer {token}", "Sec-Fetch-Site": "cross-site"}
+    url = f"/api/sync/items/{items[0]}/feishu-key"
+
+    resp = sidebar.put(url, json={"image_key": "img_v3_fake_client_key"}, headers=headers)
+    assert resp.status_code == 204
+    assert _item_key(env, items[0]) == "img_v3_fake_client_key"
+    synced = sidebar.get("/api/sync/packs", headers=headers).json()["packs"][0]["items"][0]
+    assert synced["feishu_image_key"] == "img_v3_fake_client_key"
+
+    # 覆盖上报（key 失效后重新上传）
+    resp = sidebar.put(url, json={"image_key": "img_v3_fake_client_key2"}, headers=headers)
+    assert resp.status_code == 204 and _item_key(env, items[0]) == "img_v3_fake_client_key2"
+
+
+@pytest.mark.parametrize(
+    "image_key", ["", "a" * 129, "img v3", "img_v3/../x", '"img_v3_x"', "img_v3_中"]
+)
+def test_sidebar_feishu_key_rejects_invalid_format(tmp_path: Path, image_key: str) -> None:
+    env = _build(tmp_path)
+    user_id = _register(env.client)
+    _, items = _seed(env, user_id, "pack_a")
+    token = _sync_token(env)
+    resp = env.client.put(
+        f"/api/sync/items/{items[0]}/feishu-key",
+        json={"image_key": image_key},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    assert resp.status_code == 422
+    assert _item_key(env, items[0]) == "img_fake_pack_a_0"
+
+
+def test_sidebar_feishu_key_requires_sync_token(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    user_id = _register(env.client)
+    _, items = _seed(env, user_id, "pack_a")
+    url = f"/api/sync/items/{items[0]}/feishu-key"
+    body = {"image_key": "img_v3_fake"}
+    anon = TestClient(env.client.app, base_url=BASE_URL)
+
+    assert anon.put(url, json=body).status_code == 401
+    assert anon.put(url, json=body, headers={"Authorization": "Bearer bogus"}).status_code == 401
+    # 会话 Cookie 不能代替 Sync Token
+    assert env.client.put(url, json=body).status_code == 401
+    # 无 Bearer 的跨站写请求仍按原规则拒绝
+    cross = anon.put(url, json=body, headers={"Origin": "https://evil.example.test"})
+    assert cross.status_code == 403
+    assert _item_key(env, items[0]) == "img_fake_pack_a_0"
+
+
+def test_sidebar_feishu_key_is_scoped_to_visible_items_of_owner(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    alice = _register(env.client, "alice")
+    pack_a, items_a = _seed(env, alice, "pack_a")
+    hidden_pack, hidden_items = _seed(env, alice, "pack_hidden")
+    env.client.patch(f"/api/packs/{hidden_pack}", json={"is_enabled": False})
+    env.client.patch(f"/api/packs/{pack_a}/items/{items_a[1]}", json={"is_disabled": True})
+    alice_token = _sync_token(env)
+
+    bob_client = TestClient(env.client.app, base_url=BASE_URL)
+    bob = _register(bob_client, "bob")
+    _, items_b = _seed(env, bob, "pack_b")
+
+    headers = {"Authorization": f"Bearer {alice_token}"}
+    body = {"image_key": "img_v3_fake_attack"}
+    for item_id in (items_b[0], items_a[1], hidden_items[0], 999999):
+        resp = env.client.put(f"/api/sync/items/{item_id}/feishu-key", json=body, headers=headers)
+        assert resp.status_code == 404, item_id
+        assert resp.json() == {"detail": "贴纸不存在"}
+    assert _item_key(env, items_b[0]) == "img_fake_pack_b_0"
+    assert _item_key(env, items_a[1]) == "img_fake_pack_a_1"
+    assert _item_key(env, hidden_items[0]) == "img_fake_pack_hidden_0"
+
+
+def test_sidebar_feishu_key_rate_limited_by_sync_token(tmp_path: Path) -> None:
+    limits = RateLimits(sync_token=SlidingWindowRateLimiter(2, 60))
+    env = _build(tmp_path, limits=limits)
+    user_id = _register(env.client)
+    _, items = _seed(env, user_id, "pack_a")
+    headers = {"Authorization": f"Bearer {_sync_token(env)}"}
+    url = f"/api/sync/items/{items[0]}/feishu-key"
+    codes = [
+        env.client.put(url, json={"image_key": f"img_v3_k{i}"}, headers=headers).status_code
+        for i in range(3)
+    ]
+    assert codes == [204, 204, 429]
+
+
+def test_cors_preflight_allows_feishu_key_put(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    preflight = env.client.options(
+        "/api/sync/items/1/feishu-key",
+        headers={"Origin": SIDEBAR_ORIGIN, "Access-Control-Request-Method": "PUT"},
+    )
+    assert preflight.status_code == 204
+    assert "PUT" in preflight.headers["access-control-allow-methods"]
+    assert "Content-Type" in preflight.headers["access-control-allow-headers"]
+
+
+def test_oversized_bearer_sync_write_still_rejected(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    resp = env.client.put(
+        "/api/sync/items/1/feishu-key",
+        content=b"x" * (70 * 1024),
+        headers={"Authorization": "Bearer fake", "Content-Type": "application/json"},
+    )
+    assert resp.status_code == 413
