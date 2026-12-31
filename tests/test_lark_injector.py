@@ -544,3 +544,91 @@ def test_status_full_restore_false_when_not_patched(env) -> None:
     lark.cmd_install(opts(app, home))
     lark.cmd_restore(opts(app, home))
     assert lark.cmd_status(opts(app, home))["fullRestoreAvailable"] is False
+
+
+# ---- 多份飞书 App：未指定 --app 时沿用上次安装的目标 ----
+
+
+@pytest.fixture(name="two_apps")
+def _two_apps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    default = make_app(tmp_path / "default")
+    custom = make_app(tmp_path / "custom")
+    # 让自动探测只会找到 default，模拟 /Applications 下的另一份飞书
+    monkeypatch.setattr(lark, "APP_CANDIDATES", (str(default),))
+    return default, custom, tmp_path / "home"
+
+
+def _asar_of(app: Path) -> Path:
+    versions = app / "Contents/Frameworks/Lark Framework.framework/Versions"
+    return next(versions.glob("*/Resources/webcontent/lark-api.asar"))
+
+
+def _no_app(home: Path, **kwargs) -> "lark.Options":
+    return lark.Options(app=None, home=str(home), no_restart=True, **kwargs)
+
+
+def test_update_without_app_keeps_recorded_target(two_apps) -> None:
+    default, custom, home = two_apps
+    default_before = _asar_of(default).read_bytes()
+    lark.cmd_install(opts(custom, home, server="https://sticker.example.com"))
+
+    # 一行安装脚本更新时不带 --app
+    assert lark.cmd_install(_no_app(home)) == "injected"
+    assert _asar_of(default).read_bytes() == default_before
+    assert lark.MARKER_START in lark.injected_js(_asar_of(custom).read_bytes())
+    state = lark.Home(str(home)).load_state()
+    assert state["app"] == str(custom)
+    assert state["server"] == "https://sticker.example.com"
+
+    status = lark.cmd_status(_no_app(home))
+    assert status["app"] == str(custom) and status["patched"] is True
+
+    assert lark.cmd_restore(_no_app(home)) == "restored"
+    assert lark.MARKER_START not in lark.injected_js(_asar_of(custom).read_bytes())
+    assert _asar_of(default).read_bytes() == default_before
+    # 还原后状态仍指向原目标
+    assert lark.cmd_status(_no_app(home))["app"] == str(custom)
+
+
+def test_explicit_app_overrides_recorded_target(two_apps) -> None:
+    default, custom, home = two_apps
+    lark.cmd_install(opts(custom, home))
+    lark.cmd_install(opts(default, home))
+    assert lark.Home(str(home)).load_state()["app"] == str(default)
+    assert lark.MARKER_START in lark.injected_js(_asar_of(default).read_bytes())
+
+
+def test_missing_recorded_target_is_reported(two_apps) -> None:
+    default, custom, home = two_apps
+    default_before = _asar_of(default).read_bytes()
+    lark.cmd_install(opts(custom, home))
+    shutil.rmtree(custom)
+    for command in (lark.cmd_install, lark.cmd_reinject, lark.cmd_status, lark.cmd_restore):
+        with pytest.raises(lark.CliError, match="已不存在.*--app"):
+            command(_no_app(home))
+    assert _asar_of(default).read_bytes() == default_before
+
+
+def test_install_records_tool_version_and_path(env) -> None:
+    app, home = env
+    lark.cmd_install(opts(app, home))
+    state = lark.Home(str(home)).load_state()
+    assert state["toolVersion"] == lark.VERSION
+    assert state["toolPath"] == str(Path(lark.__file__).resolve())
+    status = lark.cmd_status(opts(app, home))
+    assert status["lastToolVersion"] == lark.VERSION
+
+
+def test_reinject_refuses_to_downgrade_with_older_tool(env) -> None:
+    app, home = env
+    lark.cmd_install(opts(app, home))
+    store = lark.Home(str(home))
+    state = store.load_state()
+    state.update(
+        {"toolVersion": "99.0.0", "toolPath": "/Users/x/.stickerhub-lark/app/stickerhub_lark.py"}
+    )
+    store.save_state(state)
+    with pytest.raises(lark.CliError, match="99.0.0.*stickerhub_lark.py"):
+        lark.cmd_reinject(opts(app, home))
+    # install 允许显式降级覆盖，只提示
+    assert lark.cmd_install(opts(app, home)) == "injected"

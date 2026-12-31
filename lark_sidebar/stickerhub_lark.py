@@ -591,12 +591,45 @@ def full_restore_backup(home: Home, lark: LarkApp, data: bytes) -> tuple[bytes |
     return backup, ""
 
 
+def target_app(opts: Options, state: dict) -> str | None:
+    """确定要操作的飞书 App：显式 --app 优先，其次沿用上次安装的目标，都没有时自动探测。
+
+    已记录的目标不存在时直接报错，不回退到自动探测，避免改写另一份飞书。
+    """
+    if opts.app:
+        return opts.app
+    recorded = state.get("app")
+    if not recorded:
+        return None
+    if not os.path.isdir(recorded):
+        raise CliError(
+            f"上次安装的飞书 App 已不存在：{recorded}。"
+            "请用 --app 指定要操作的飞书 App 路径，例如 --app /Applications/Lark.app"
+        )
+    return recorded
+
+
+def _version_key(value: object) -> tuple[int, ...] | None:
+    if not isinstance(value, str) or not re.fullmatch(r"\d+\.\d+\.\d+", value):
+        return None
+    return tuple(int(x) for x in value.split("."))
+
+
+def newer_tool_recorded(state: dict) -> str | None:
+    """上次安装所用的注入工具版本比当前新时返回该版本，否则 None。"""
+    recorded = _version_key(state.get("toolVersion"))
+    current = _version_key(VERSION)
+    if recorded is None or current is None or recorded <= current:
+        return None
+    return str(state["toolVersion"])
+
+
 def cmd_status(opts: Options) -> dict:
-    lark = locate(opts.app)
     home = Home(opts.home)
+    state = home.load_state()
+    lark = locate(target_app(opts, state))
     data = _read(lark.asar)
     js = injected_js(data) or b""
-    state = home.load_state()
     patched = MARKER_START in js
     result = {
         "app": lark.app,
@@ -607,6 +640,9 @@ def cmd_status(opts: Options) -> dict:
         "patched": patched,
         "sidebarVersion": embedded_version(js),
         "server": state.get("server") or None,
+        "toolVersion": VERSION,
+        "lastToolVersion": state.get("toolVersion") or None,
+        "lastToolPath": state.get("toolPath") or None,
         "otherPlugins": [n for n, m in OTHER_MARKERS.items() if m in js],
         "pocPatched": POC_MARKER in js,
         "backup": (
@@ -622,8 +658,8 @@ def cmd_status(opts: Options) -> dict:
 
 
 def _do_inject(opts: Options, server: str) -> str:
-    lark = locate(opts.app)
     home = Home(opts.home)
+    lark = locate(target_app(opts, home.load_state()))
     js_path = opts.js or DEFAULT_JS
     if not os.path.isfile(js_path):
         raise CliError(f"找不到侧边栏脚本：{js_path}")
@@ -677,6 +713,8 @@ def _do_inject(opts: Options, server: str) -> str:
             "app": lark.app,
             "lastVersion": lark.version,
             "lastKey": lark.key,
+            "toolVersion": VERSION,
+            "toolPath": os.path.abspath(__file__),
             "updatedAt": datetime.datetime.now().isoformat(timespec="seconds"),
         }
     )
@@ -696,6 +734,12 @@ def _do_inject(opts: Options, server: str) -> str:
 def cmd_install(opts: Options) -> str:
     state = Home(opts.home).load_state()
     server = normalize_server(opts.server) if opts.server else state.get("server", "")
+    newer = newer_tool_recorded(state)
+    if newer:
+        print(
+            f"注意：上次安装使用的是更新的 v{newer}（{state.get('toolPath')}），"
+            f"本次将以 v{VERSION} 覆盖安装。"
+        )
     return _do_inject(opts, server)
 
 
@@ -704,18 +748,22 @@ def cmd_reinject(opts: Options) -> str:
     state = home.load_state()
     if not state.get("installed"):
         raise CliError("还没有安装记录，请先执行 install")
-    if not opts.app and state.get("app"):
-        opts.app = state["app"]
+    newer = newer_tool_recorded(state)
+    if newer:
+        raise CliError(
+            f"上次安装使用的是更新的 v{newer}，当前脚本是 v{VERSION}，重注会降级侧边栏。"
+            f"请改用上次安装所用的脚本：python3 {shell_quote(str(state.get('toolPath')))} reinject"
+        )
     server = normalize_server(opts.server) if opts.server else state.get("server", "")
-    lark = locate(opts.app)
+    lark = locate(target_app(opts, state))
     if state.get("lastKey") and state["lastKey"] != lark.key:
         print(f"检测到飞书已更新：{state.get('lastVersion')} → {lark.version}，重新注入。")
     return _do_inject(opts, server)
 
 
 def cmd_restore(opts: Options) -> str:
-    lark = locate(opts.app)
     home = Home(opts.home)
+    lark = locate(target_app(opts, home.load_state()))
     data = _read(lark.asar)
     js = injected_js(data) or b""
     if MARKER_START not in js:
@@ -760,7 +808,10 @@ COMMANDS = {
 def parse_args(argv: list[str] | None = None) -> tuple[str, Options]:
     parser = argparse.ArgumentParser(description="StickerHub 飞书 macOS 侧边栏注入工具")
     parser.add_argument("command", choices=sorted(COMMANDS))
-    parser.add_argument("--app", help="飞书 App 路径，默认自动探测 /Applications/Lark.app 等")
+    parser.add_argument(
+        "--app",
+        help="飞书 App 路径；默认沿用上次安装的 App，首次安装时自动探测 /Applications/Lark.app 等",
+    )
     parser.add_argument(
         "--server", help="侧边栏默认后端地址（仅协议+主机），也可在侧边栏设置中修改"
     )
