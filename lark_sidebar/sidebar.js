@@ -368,7 +368,10 @@ var SHL = (function () {
     if (!image && objProp(value, 'origin', read)) image = value;
     if (!image) return null;
     var origin = objProp(image, 'origin', read) || {};
-    var key = normalizeKey(read(origin, 'key') || read(image, 'key'));
+    var rawKey = read(origin, 'key') || read(image, 'key');
+    // 只读诊断（dataProp）下只接受字符串 key：对象 / 其他非原始值不做隐式字符串转换，避免触发 toString 等
+    if (read === dataProp && typeof rawKey !== 'string') return null;
+    var key = normalizeKey(rawKey);
     if (!isValidKey(key)) return null;
     return { image: image, origin: origin, key: key };
   }
@@ -481,7 +484,7 @@ var SHL = (function () {
     try { keys = Object.keys(el); } catch (e) { return null; }
     for (var i = 0; i < keys.length; i++) {
       if (keys[i].indexOf('__reactFiber$') === 0 || keys[i].indexOf('__reactInternalInstance$') === 0) {
-        return el[keys[i]];
+        return dataProp(el, keys[i]) || null;
       }
     }
     return null;
@@ -498,10 +501,12 @@ var SHL = (function () {
     return null;
   }
 
-  function sendFnOf(fiber) {
+  // dataOnly：只读诊断用，只看自身数据属性，不触发 getter
+  function sendFnOf(fiber, dataOnly) {
     var mp = fiber && fiber.memoizedProps;
-    if (mp && typeof mp === 'object' && typeof mp.sendStickerMessage === 'function') return mp.sendStickerMessage;
-    return null;
+    if (!mp || typeof mp !== 'object') return null;
+    var fn = dataOnly ? dataProp(mp, 'sendStickerMessage') : mp.sendStickerMessage;
+    return typeof fn === 'function' ? fn : null;
   }
 
   function commonPrefix(a, b) {
@@ -543,7 +548,7 @@ var SHL = (function () {
           }
         }
       }
-      var fn = sendFnOf(node);
+      var fn = sendFnOf(node, opts.dataOnly);
       if (fn) matches.push({ fn: fn, path: path.slice() });
       if (node.child) {
         node = node.child;
@@ -1184,25 +1189,27 @@ var SHL = (function () {
       if (seen.indexOf(value) !== -1 || isOpaqueValue(value)) return;
       seen.push(value);
       budget.nodes++;
+      // 数组只按下标 0..2 取属性描述符，不调用 slice / length / 迭代器，也不直接下标取值
+      var isArr = Array.isArray(value);
       var keys;
-      if (Array.isArray(value)) keys = value.slice(0, 3).map(function (_, i) { return i; });
+      if (isArr) keys = ['0', '1', '2'];
       else {
         try { keys = Object.keys(value); } catch (e) { return; }
       }
       for (var i = 0; i < keys.length && out.length < DIAG_KEY_LOC_MAX; i++) {
         var k = keys[i];
-        if (typeof k === 'string' && DIAG_SKIP_PROPS.indexOf(k) !== -1) continue;
-        var seg = typeof k === 'number' ? '[' + k + ']' : '.' + safeSegment(k);
+        if (!isArr && DIAG_SKIP_PROPS.indexOf(k) !== -1) continue;
+        var seg = isArr ? '[' + k + ']' : '.' + safeSegment(k);
         var desc = describeProp(value, k);
         if (desc.accessor) {
           // getter 不执行，只标出位置（名字像 key 的才标）
-          if (typeof k === 'string' && DIAG_KEY_NAME_RE.test(k)) out.push({ path: path + seg, accessor: true });
+          if (!isArr && DIAG_KEY_NAME_RE.test(k)) out.push({ path: path + seg, accessor: true });
           continue;
         }
         if (!('value' in desc)) continue;
         var v = desc.value;
         if (typeof v === 'string') {
-          if ((typeof k === 'string' && DIAG_KEY_NAME_RE.test(k)) || DIAG_KEY_VALUE_RE.test(v)) {
+          if ((!isArr && DIAG_KEY_NAME_RE.test(k)) || DIAG_KEY_VALUE_RE.test(v)) {
             var shape = keyShape(v);
             out.push({ path: path + seg, length: shape.length, prefix: shape.prefix, validKey: shape.validKey });
           }
@@ -1692,6 +1699,52 @@ var SHL = (function () {
         return head.concat(buf.map(function (l) { return l.text; })).join('\n');
       },
     };
+  }
+
+  /*
+   * 构建设置页「调试控制台（高级）」的 DOM（el(tag, attrs, children) 由调用方提供，便于假 DOM 单测）。
+   * state：{ code, open } 跨重绘保留；输出区在创建时就写入 runner 缓冲的全部文本，
+   * 因此设置页切走再返回、节点尚未挂载时也能看到已有输出。
+   */
+  function buildConsoleView(opts) {
+    var el = opts.el;
+    var runner = opts.runner;
+    var st = opts.state;
+    var details = el('details', { class: 'shl-console' });
+    if (st.open) details.open = true;
+    details.addEventListener('toggle', function () { st.open = details.open; });
+    var input = el('textarea', {
+      class: 'shl-console-in', spellcheck: 'false', rows: '5',
+      placeholder: '输入 JS，⌘+Enter 运行。例如：navigator.userAgent',
+    });
+    input.value = st.code;
+    input.addEventListener('input', function () { st.code = input.value; });
+    // 按键不冒泡到飞书（避免触发快捷键或关闭表情面板）；⌘/Ctrl+Enter 运行
+    ['keydown', 'keyup', 'keypress'].forEach(function (type) {
+      input.addEventListener(type, function (e) {
+        e.stopPropagation();
+        if (type === 'keydown' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+          e.preventDefault();
+          opts.onRun();
+        }
+      });
+    });
+    var out = el('pre', { class: 'shl-console-out' });
+    out.textContent = runner.text();
+    details.appendChild(el('summary', { text: '调试控制台（高级）' }));
+    details.appendChild(el('div', {
+      class: 'shl-hint',
+      text: '在飞书页面里直接执行 JS，仅供排查。不要粘贴来源不明的代码；输出可能含聊天内容或 Token，转发前请自行检查。' +
+        '单个表达式会显示返回值，多条语句需要返回值时写 return；Promise 会等待结果。',
+    }));
+    details.appendChild(input);
+    details.appendChild(el('div', { class: 'shl-row' }, [
+      el('button', { class: 'shl-primary', text: '运行', onclick: opts.onRun }),
+      el('button', { text: '清空', onclick: function () { runner.clear(); } }),
+      el('button', { text: '复制输出', onclick: opts.onCopy }),
+    ]));
+    details.appendChild(out);
+    return { details: details, input: input, out: out };
   }
 
   // ---------------------------------------------------------------- native emoji panel（原生表情面板融合）
@@ -2220,6 +2273,7 @@ var SHL = (function () {
     formatConsoleValue: formatConsoleValue,
     compileConsoleCode: compileConsoleCode,
     createConsoleRunner: createConsoleRunner,
+    buildConsoleView: buildConsoleView,
     CONSOLE_CSP_HINT: CONSOLE_CSP_HINT,
     CONSOLE_MAX_LINES: CONSOLE_MAX_LINES,
     CONSOLE_LINE_MAX: CONSOLE_LINE_MAX,
@@ -2499,7 +2553,7 @@ function stickerhubLarkBoot(win, doc) {
   function peekSender(editor) {
     var others = Array.prototype.slice.call(doc.querySelectorAll(EDITOR_SEL));
     var found = SHL.findSendStickerMessage(SHL.currentRootOf(SHL.nearestFiber(editor)), editor, {
-      otherEditors: others,
+      otherEditors: others, dataOnly: true,
     });
     return SHL.peekSenderStatus(found, state.sendCache, editor, editorIdentity(editor), editor.isConnected);
   }
@@ -3258,42 +3312,13 @@ function stickerhubLarkBoot(win, doc) {
   }
 
   function renderConsole(box) {
-    var details = el('details', { class: 'shl-console' });
-    if (dbg.open) details.open = true;
-    details.addEventListener('toggle', function () { dbg.open = details.open; });
-    var input = el('textarea', {
-      class: 'shl-console-in', spellcheck: 'false', rows: '5',
-      placeholder: '输入 JS，⌘+Enter 运行。例如：navigator.userAgent',
+    var view = SHL.buildConsoleView({
+      el: el, runner: consoleRunner(), state: dbg, onRun: runConsole, onCopy: copyConsoleOutput,
     });
-    input.value = dbg.code;
-    input.addEventListener('input', function () { dbg.code = input.value; });
-    // 按键不冒泡到飞书（避免触发快捷键或关闭表情面板）；⌘/Ctrl+Enter 运行
-    ['keydown', 'keyup', 'keypress'].forEach(function (type) {
-      input.addEventListener(type, function (e) {
-        e.stopPropagation();
-        if (type === 'keydown' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-          e.preventDefault();
-          runConsole();
-        }
-      });
-    });
-    var out = el('pre', { class: 'shl-console-out' });
-    details.appendChild(el('summary', { text: '调试控制台（高级）' }));
-    details.appendChild(el('div', {
-      class: 'shl-hint',
-      text: '在飞书页面里直接执行 JS，仅供排查。不要粘贴来源不明的代码；输出可能含聊天内容或 Token，转发前请自行检查。' +
-        '单个表达式会显示返回值，多条语句需要返回值时写 return；Promise 会等待结果。',
-    }));
-    details.appendChild(input);
-    details.appendChild(el('div', { class: 'shl-row' }, [
-      el('button', { class: 'shl-primary', text: '运行', onclick: runConsole }),
-      el('button', { text: '清空', onclick: function () { consoleRunner().clear(); } }),
-      el('button', { text: '复制输出', onclick: copyConsoleOutput }),
-    ]));
-    details.appendChild(out);
-    box.appendChild(details);
-    root.dbg = { input: input, out: out };
-    paintConsole();
+    box.appendChild(view.details);
+    root.dbg = view;
+    // 设置页在 renderSettings() 返回后才挂载：输出文本已在创建时写入，这里挂载后再滚到底部
+    win.requestAnimationFrame(paintConsole);
   }
 
   function runConsole() {
@@ -3304,7 +3329,7 @@ function stickerhubLarkBoot(win, doc) {
 
   function paintConsole() {
     var d = root.dbg;
-    if (!d || !d.out.isConnected) return;
+    if (!d) return;
     d.out.textContent = consoleRunner().text();
     d.out.scrollTop = d.out.scrollHeight;
   }

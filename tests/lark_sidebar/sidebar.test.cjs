@@ -2045,13 +2045,123 @@ test('settings render a collapsed debug console with key isolation, run/clear/co
   const render = /function renderDiagnostics\(box\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(render.includes('renderConsole(box)'));
   const con = /function renderConsole\(box\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(con.includes("el('details'") && con.includes("text: '调试控制台（高级）'"));
-  assert.ok(con.includes("if (dbg.open) details.open = true;")); // 默认收起，展开状态跨重绘保留
-  assert.ok(con.includes("el('textarea'") && con.includes('e.stopPropagation()'));
-  assert.ok(con.includes("e.key === 'Enter' && (e.metaKey || e.ctrlKey)"));
-  for (const label of ["text: '运行'", "text: '清空'", "text: '复制输出'"]) assert.ok(con.includes(label), label);
+  assert.ok(con.includes('SHL.buildConsoleView(') && con.includes('requestAnimationFrame(paintConsole)'));
   const runner = /function consoleRunner\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(runner.includes('nativeConsole: win.console') && runner.includes('FunctionCtor: win.Function'));
+  const paint = /function paintConsole\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(!paint.includes('isConnected')); // 未挂载时也写入输出
   const css = SHL.panelCss();
   assert.ok(/\.shl-console-out\{[^}]*max-height:220px;overflow:auto/.test(css));
+});
+
+// 最小假 DOM：只实现 buildConsoleView 用到的接口
+function fakeFactory() {
+  return function el(tag, attrs, children) {
+    const node = {
+      tag, attrs: {}, children: [], listeners: {}, textContent: '', value: '', open: false,
+      appendChild(c) { this.children.push(c); return c; },
+      addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+      fire(t, ev) { (this.listeners[t] || []).forEach((fn) => fn(ev)); },
+    };
+    Object.keys(attrs || {}).forEach((k) => {
+      if (k === 'text') node.textContent = attrs[k];
+      else if (k.startsWith('on')) node.addEventListener(k.slice(2), attrs[k]);
+      else node.attrs[k] = attrs[k];
+    });
+    (children || []).forEach((c) => node.appendChild(c));
+    return node;
+  };
+}
+
+function findAll(node, pred, acc = []) {
+  if (pred(node)) acc.push(node);
+  node.children.forEach((c) => findAll(c, pred, acc));
+  return acc;
+}
+
+test('debug console keeps visible output, code and open state when settings are re-rendered', async () => {
+  const el = fakeFactory();
+  const runner = SHL.createConsoleRunner({});
+  const st = { code: '', open: false };
+  let runs = 0;
+  const onRun = () => { runs++; return runner.run(st.code); };
+  const first = SHL.buildConsoleView({ el, runner, state: st, onRun, onCopy: () => {} });
+  assert.equal(first.details.open, false); // 默认收起
+  assert.equal(findAll(first.details, (n) => n.tag === 'summary')[0].textContent, '调试控制台（高级）');
+  assert.deepEqual(findAll(first.details, (n) => n.tag === 'button').map((b) => b.textContent), ['运行', '清空', '复制输出']);
+  first.input.value = '6 * 7';
+  first.input.fire('input');
+  first.details.open = true;
+  first.details.fire('toggle');
+  // 按键全部阻止冒泡；⌘+Enter 运行
+  const stopped = [];
+  const key = (type, extra) => first.input.fire(type, { key: 'a', stopPropagation: () => stopped.push(type), preventDefault() {}, ...extra });
+  key('keyup');
+  key('keypress');
+  key('keydown', { key: 'Enter', metaKey: true });
+  assert.deepEqual(stopped, ['keyup', 'keypress', 'keydown']);
+  assert.equal(runs, 1);
+  await Promise.resolve();
+  assert.equal(runner.text(), '› 6 * 7\n← 42');
+  // 切到其他视图再返回设置页：重新构建（尚未挂载）时输出、代码与展开状态都在
+  const second = SHL.buildConsoleView({ el, runner, state: st, onRun, onCopy: () => {} });
+  assert.equal(second.out.textContent, '› 6 * 7\n← 42');
+  assert.equal(second.input.value, '6 * 7');
+  assert.equal(second.details.open, true);
+  // 清空按钮清空缓冲
+  findAll(second.details, (n) => n.textContent === '清空')[0].fire('click');
+  assert.equal(runner.text(), '');
+});
+
+test('read-only probes never trigger array element getters or implicit key conversions', () => {
+  let calls = 0;
+  const list = [];
+  Object.defineProperty(list, '0', { get: () => { calls++; return { key: 'img_v3_x' }; }, enumerable: true, configurable: true });
+  Object.defineProperty(list, '1', { get: () => { throw new Error('boom'); }, enumerable: true, configurable: true });
+  list[2] = { origin: { key: 'img_v2_ok' } };
+  const keyObj = {};
+  Object.defineProperty(keyObj, 'toString', { get: () => { calls++; return () => 'img_v3_from_tostring'; } });
+  Object.defineProperty(keyObj, 'valueOf', { get: () => { calls++; return () => 'img_v3_from_valueof'; } });
+  keyObj[Symbol.toPrimitive] = () => { calls++; return 'img_v3_from_primitive'; };
+  const props = { list, sticker: { image: { key: keyObj, origin: { key: keyObj } } } };
+  const cell = visibleCell('sticker-img-wrapper');
+  const hostRoot = fiber(3);
+  hostRoot.stateNode = { current: hostRoot };
+  const comp = fiber(0, props);
+  const host = fiber(5, {}, cell);
+  link(hostRoot, [comp]);
+  link(comp, [host]);
+  cell['__reactFiber$probe'] = host;
+  let summary;
+  let probe;
+  assert.doesNotThrow(() => { summary = SHL.summarizeFiber(comp, 1); });
+  assert.doesNotThrow(() => { probe = SHL.probeNativeStickers(probeDoc([cell]), () => ({})); });
+  assert.doesNotThrow(() => SHL.nativeStickerLookup(hostRoot, cell, { dataOnly: true }));
+  assert.equal(calls, 0);
+  assert.deepEqual(summary.imageKeyLocations.map((l) => l.path), ['prop.list[2].origin.key']);
+  // 对象型 key 在只读诊断中视为没有 key，不做字符串转换
+  assert.equal(probe.samples[0].lookup.stopReason, 'host_root');
+  assert.equal(probe.samples[0].lookup.foundKey, false);
+  assert.ok(!JSON.stringify(probe).includes('from_'));
+});
+
+test('diagnostics sender check reads sendStickerMessage only from data properties', () => {
+  const editor = { nodeType: 1 };
+  let calls = 0;
+  const props = {};
+  Object.defineProperty(props, 'sendStickerMessage', { get: () => { calls++; return () => {}; }, enumerable: true });
+  const root = fiber(3);
+  const comp = fiber(0, props);
+  const hostNode = fiber(5, {}, { nodeType: 1, contains: (o) => o === editor });
+  link(root, [comp]);
+  link(comp, [hostNode]);
+  assert.equal(SHL.findSendStickerMessage(root, editor, { dataOnly: true }).status, 'none');
+  assert.equal(calls, 0);
+  // 发送路径不传 dataOnly，读取方式不变
+  assert.equal(SHL.findSendStickerMessage(root, editor).status, 'ok');
+  assert.ok(calls > 0);
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const peek = /function peekSender\(editor\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(peek.includes('dataOnly: true'));
 });
