@@ -1463,6 +1463,27 @@ test('nativeStickerFromTree skips cells whose ownership cannot be confirmed', ()
   link(list, [grid]);
   link(grid, [fiber(5, {}, cellA), fiber(5, {}, cellB)]);
   assert.equal(SHL.nativeStickerFromTree(root, cellA, ''), null);
+  // 单格列表：格子显示 B、格子组件 props 为空，列表组件保留 selectedSticker 指向 A 且无预览。
+  // 外层宿主节点里只有这一格也照样停止上溯，不把 A 的 key 与 B 的预览配在一起
+  const only = cellDom('only');
+  const singleRoot = fiber(3);
+  const listComp = fiber(0, { selectedSticker: nativeSticker('img_v3_native_a', ''), stickers: [] });
+  const singleGrid = fiber(5, {}, { nodeType: 1, querySelectorAll: () => [only] });
+  const cellComp = fiber(0, {});
+  link(singleRoot, [listComp]);
+  link(listComp, [singleGrid]);
+  link(singleGrid, [cellComp]);
+  link(cellComp, [fiber(5, { className: 'sticker-img-wrapper' }, only)]);
+  assert.equal(SHL.nativeStickerFromTree(singleRoot, only, 'blob:file:///shows-b'), null);
+  // 格子宿主与组件之间夹着内层宿主节点（组件在外层 DOM 之上）：同样停止，不记录
+  const inner = cellDom('inner');
+  const wrapRoot = fiber(3);
+  const comp = fiber(0, { sticker: nativeSticker('img_v3_outer', '') });
+  const outerHost = fiber(5, {}, cellDom('outer'));
+  link(wrapRoot, [comp]);
+  link(comp, [outerHost]);
+  link(outerHost, [fiber(5, {}, inner)]);
+  assert.equal(SHL.nativeStickerFromTree(wrapRoot, inner, ''), null);
   // 同一层出现两个不同 key：无法确认，跳过
   const amb = nativeTree([cellA], [nativeSticker('img_v3_x', '')]);
   amb.child.child.memoizedProps.other = nativeSticker('img_v3_y', '');

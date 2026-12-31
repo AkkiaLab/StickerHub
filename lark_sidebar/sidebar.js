@@ -302,8 +302,8 @@ var SHL = (function () {
    * 归属必须可确认，否则返回 null（不记录，不影响原生发送）：
    * - 只在 FiberRoot.current 已提交的树里（child/sibling 遍历，不用 DOM 上可能过期的 Fiber 指针和 return 指针）
    *   找 stateNode 正好是该格子的宿主 Fiber，避免 DOM 已显示 B、旧 Fiber 仍是 A 时把 A 记成 B；
-   * - 只看从该宿主 Fiber 向上、到第一个包含其他贴纸格的宿主节点（即贴纸列表容器）为止的 Fiber，
-   *   至多 NATIVE_FIBER_DEPTH 层，不会读到列表或别的格子的数据；
+   * - 只看该宿主 Fiber 自身及其正上方直接包裹它的组件 Fiber，遇到第一个外层宿主 DOM 节点
+   *   （无论其中有 1 格还是多格）立即停止，至多 NATIVE_FIBER_DEPTH 层，绝不读到列表 / 面板组件的数据；
    * - 取最近一层形如贴纸的 props 值（含 image.origin.key / image.key，或自身即图片对象 origin.key），
    *   同一层出现多个不同 key 时视为无法确认。
    * 小黄脸 Emoji 没有图片 key，不会被识别。
@@ -343,10 +343,6 @@ var SHL = (function () {
     }
     if (node) return null;
     return hit;
-  }
-
-  function cellCount(host) {
-    try { return host.querySelectorAll(NATIVE_STICKER_SEL).length; } catch (e) { return Infinity; }
   }
 
   function stickerImageOf(value) {
@@ -392,8 +388,8 @@ var SHL = (function () {
     for (var i = path.length - 1, d = 0; i >= 0 && d < NATIVE_FIBER_DEPTH; i--, d++) {
       var node = path[i];
       if (node.tag === 3) break;
-      // 越过贴纸列表容器（包含其他贴纸格的宿主节点）就停止：再往上的 props 不再只属于这个格子
-      if (node.tag === 5 && node.stateNode !== cell && cellCount(node.stateNode) > 1) break;
+      // 遇到外层宿主 DOM 节点就停止：再往上的组件（列表、面板）不能确认只属于这个格子，宁可不记录
+      if (node.tag === 5 && node.stateNode !== cell) break;
       var found = stickerInProps(node.memoizedProps);
       if (found === 'ambiguous') return null;
       if (!found) continue;
