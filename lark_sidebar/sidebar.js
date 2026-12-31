@@ -28,7 +28,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.4.0';
+var STICKERHUB_LARK_VERSION = '1.4.1';
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
 
 var SHL = (function () {
@@ -199,22 +199,162 @@ var SHL = (function () {
     return String(packId) + ':' + String(itemId);
   }
 
-  function pushRecent(recent, packId, itemId, max) {
-    var id = recentId(packId, itemId);
-    var list = (Array.isArray(recent) ? recent : []).filter(function (x) { return x !== id; });
-    list.unshift(id);
+  /*
+   * 「最近使用」列表按使用时间倒序混合保存两类记录（共用上限 RECENT_MAX）：
+   * - StickerHub 贴纸：字符串 'packId:itemId'（与旧版本存储兼容）；
+   * - 飞书原生贴纸：{ kind: 'native', key, width, height, preview }，以 'native:' + key 去重。
+   */
+  var NATIVE_PREFIX = 'native:';
+  var NATIVE_PACK = { id: '__native__', name: '飞书原生贴纸' };
+  var PREVIEW_MAX = 2048;
+
+  // 预览图只保存 http(s) / blob: 地址（不保存 data: 等大块内容，也不保存任何可执行的 scheme）
+  function safePreview(url) {
+    var s = typeof url === 'string' ? url.trim() : '';
+    return s.length <= PREVIEW_MAX && /^(https?:|blob:)/i.test(s) ? s : '';
+  }
+
+  // 规范化一条飞书原生贴纸记录；缺少有效 key 时返回 null
+  function nativeRecent(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var key = normalizeKey(raw.key);
+    if (!isValidKey(key)) return null;
+    return {
+      kind: 'native',
+      key: key,
+      width: toInt(raw.width, 0),
+      height: toInt(raw.height, 0),
+      preview: safePreview(raw.preview),
+    };
+  }
+
+  // 记录的去重标识；无法识别的记录返回空串（读取时略过）
+  function recentEntryId(entry) {
+    if (typeof entry === 'string') return entry;
+    var n = nativeRecent(entry);
+    return n ? NATIVE_PREFIX + n.key : '';
+  }
+
+  // 把一条记录（字符串 ID 或原生贴纸对象）排到最前，按 ID 去重并截断到上限；无效记录原样返回旧列表
+  function pushRecentEntry(recent, entry, max) {
+    var value = typeof entry === 'string' ? entry : nativeRecent(entry);
+    var id = recentEntryId(value);
+    var list = (Array.isArray(recent) ? recent : []).filter(function (x) {
+      var xid = recentEntryId(x);
+      return xid && xid !== id;
+    });
+    if (!id) return list.slice(0, max || RECENT_MAX);
+    list.unshift(value);
     return list.slice(0, max || RECENT_MAX);
   }
 
-  // 把最近使用记录映射回当前同步结果中的贴纸，已删除/已屏蔽的自动略过
+  function pushRecent(recent, packId, itemId, max) {
+    return pushRecentEntry(recent, recentId(packId, itemId), max);
+  }
+
+  // 移除一条记录（按 recentEntryId），不影响原贴纸包
+  function removeRecent(recent, id) {
+    var target = String(id == null ? '' : id);
+    return (Array.isArray(recent) ? recent : []).filter(function (x) {
+      var xid = recentEntryId(x);
+      return xid && xid !== target;
+    });
+  }
+
+  /*
+   * 把最近使用记录映射成可渲染、可发送的条目 [{ id, pack, item, native }]：
+   * StickerHub 记录对照当前同步结果，已删除/已屏蔽的自动略过；飞书原生记录直接还原。
+   */
   function resolveRecent(recent, packs) {
     var index = {};
     (packs || []).forEach(function (pack) {
       pack.items.forEach(function (item) { index[recentId(pack.id, item.id)] = { pack: pack, item: item }; });
     });
     var out = [];
-    (Array.isArray(recent) ? recent : []).forEach(function (id) { if (index[id]) out.push(index[id]); });
+    (Array.isArray(recent) ? recent : []).forEach(function (entry) {
+      if (typeof entry === 'string') {
+        if (index[entry]) out.push({ id: entry, pack: index[entry].pack, item: index[entry].item, native: false });
+        return;
+      }
+      var n = nativeRecent(entry);
+      if (!n) return;
+      out.push({
+        id: NATIVE_PREFIX + n.key,
+        pack: NATIVE_PACK,
+        native: true,
+        item: {
+          id: NATIVE_PREFIX + n.key, key: n.key, width: n.width, height: n.height,
+          thumbUrl: n.preview, emoji: '', url: '', native: n,
+        },
+      });
+    });
     return out;
+  }
+
+  // 「发送后自动关闭表情面板」：未显式保存布尔值时默认开启，用户显式关闭（false）时尊重设置
+  function closeAfterSendEnabled(settings) {
+    var v = settings && typeof settings === 'object' ? settings.closeAfterSend : undefined;
+    return typeof v === 'boolean' ? v : true;
+  }
+
+  /*
+   * 从飞书原生贴纸格（.sticker-img-wrapper）读取再次发送所需的信息（只读 React Fiber 的 props）：
+   * 从格子最近的 Fiber 起向上至多 NATIVE_FIBER_DEPTH 层，取第一个形如贴纸的 props 值
+   * （含 image.origin.key / image.key，或自身即图片对象 origin.key），返回 { key, width, height, preview }。
+   * 小黄脸 Emoji 没有图片 key，不会被识别；读不到时返回 null（不记录）。
+   */
+  var NATIVE_FIBER_DEPTH = 15;
+  var NATIVE_STICKER_SEL = '.sticker-img-wrapper';
+
+  function stickerImageOf(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    var image = value.image && typeof value.image === 'object' ? value.image : null;
+    if (!image && value.sticker && typeof value.sticker === 'object') {
+      image = value.sticker.image && typeof value.sticker.image === 'object' ? value.sticker.image : null;
+    }
+    if (!image && value.origin && typeof value.origin === 'object') image = value;
+    if (!image) return null;
+    var origin = image.origin && typeof image.origin === 'object' ? image.origin : {};
+    var key = normalizeKey(origin.key || image.key);
+    if (!isValidKey(key)) return null;
+    return { image: image, origin: origin, key: key };
+  }
+
+  function firstHttpUrl(urls) {
+    if (!Array.isArray(urls)) return '';
+    for (var i = 0; i < urls.length; i++) if (isHttpUrl(urls[i])) return urls[i];
+    return '';
+  }
+
+  function nativeStickerFromFiber(fiber, domPreview) {
+    var node = fiber;
+    for (var d = 0; node && d < NATIVE_FIBER_DEPTH; d++, node = node.return) {
+      var mp = node.memoizedProps;
+      if (!mp || typeof mp !== 'object') continue;
+      var candidates = [mp];
+      var keys;
+      try { keys = Object.keys(mp); } catch (e) { keys = []; }
+      keys.forEach(function (k) { if (k !== 'children') candidates.push(mp[k]); });
+      for (var i = 0; i < candidates.length; i++) {
+        var found = stickerImageOf(candidates[i]);
+        if (!found) continue;
+        var thumb = found.image.thumbnail && typeof found.image.thumbnail === 'object' ? found.image.thumbnail : {};
+        return nativeRecent({
+          key: found.key,
+          width: found.origin.width || found.image.width,
+          height: found.origin.height || found.image.height,
+          preview: firstHttpUrl(thumb.urls) || firstHttpUrl(found.origin.urls) || safePreview(domPreview),
+        });
+      }
+    }
+    return null;
+  }
+
+  // 原生贴纸再次发送的载荷：沿用已实测的 P0 结构（只用 image.origin.{key,width,height}）
+  function buildNativeStickerPayload(entry) {
+    var n = nativeRecent(entry);
+    if (!n) throw new Error('这条飞书原生贴纸记录缺少发送所需的图片 key，请在原生面板重新发送一次');
+    return buildStickerPayload(n);
   }
 
   // 与 P0 实测成功的 S5 载荷一致：只有 image.origin.{key,width,height} 被消息内容使用，stickerId 可空
@@ -443,15 +583,21 @@ var SHL = (function () {
       return pending;
     }
 
-    function sendWithKey(ctx, fn, pack, item, allowRetry) {
+    // native：飞书原生贴纸记录，没有原图可重传，失败时只提示，不重传、不复制
+    function sendWithKey(ctx, fn, pack, item, allowRetry, native) {
       if (!live(ctx)) return Promise.resolve('stale');
       var payload;
-      try { payload = buildStickerPayload(item); } catch (e) {
-        deps.toast(String((e && e.message) || e));
+      try { payload = native ? buildNativeStickerPayload(item) : buildStickerPayload(item); } catch (e) {
+        deps.toast(String((e && e.message) || e), 4000);
         return Promise.resolve('error');
       }
       var onFail = function (e) {
         if (!live(ctx)) return 'stale';
+        if (native) {
+          deps.toast('飞书原生贴纸发送失败：' + String((e && e.message) || e) +
+            '（记录可能已失效，可在原生面板重新发送，或悬停右上角 × 移除这条记录）', 4500);
+          return 'failed';
+        }
         if (allowRetry) {
           deps.updateKey(ctx, pack, item, '');
           deps.toast('已缓存的飞书 key 发送失败，正在重新上传…', 2500);
@@ -506,6 +652,10 @@ var SHL = (function () {
         var ctx = deps.snapshot();
         if (item.key && !forceUpload) return sendWithKey(ctx, fn, pack, item, true);
         return uploadAndSend(ctx, fn, pack, item);
+      },
+      // 「最近使用」中的飞书原生贴纸：直接用记录的 key 发送；成功后同样经 afterSend 排到最前
+      sendNative: function (fn, pack, item) {
+        return sendWithKey(deps.snapshot(), fn, pack, item, false, true);
       },
     };
   }
@@ -1248,6 +1398,14 @@ var SHL = (function () {
       'padding:6px 8px;align-content:start}',
       '.shl-overlay .shl-cell{aspect-ratio:1;padding:4px;position:relative}',
       '.shl-overlay .shl-cell img{width:100%;height:100%;object-fit:contain}',
+      '.shl-overlay .shl-cell .shl-ph{font-size:22px;color:var(--text-caption,#646a73)}',
+      '.shl-overlay .shl-cell .shl-remove{display:none;position:absolute;top:0;right:0;z-index:1;width:16px;height:16px;',
+      'border-radius:8px;font-size:12px;line-height:16px;text-align:center;cursor:pointer;',
+      'color:var(--icon-n2,#646a73);background:var(--bg-float,#fff);',
+      'box-shadow:0 0 0 1px var(--line-border-card,rgba(31,35,41,.15))}',
+      '.shl-overlay .shl-cell:hover .shl-remove{display:block}',
+      '.shl-overlay .shl-cell .shl-remove:hover{color:var(--text-title,#1f2329);',
+      'background:var(--fill-hover,rgba(31,35,41,.08))}',
       '.shl-overlay .shl-msg{padding:16px;grid-column:1/-1;white-space:pre-wrap;color:var(--text-caption,#646a73)}',
       '.shl-overlay .shl-update{display:flex;gap:6px;align-items:center;flex:0 0 auto;padding:4px 8px;',
       'background:var(--fill-selected,rgba(51,112,255,.1));',
@@ -1368,8 +1526,18 @@ var SHL = (function () {
     recentForConfig: recentForConfig,
     shouldApplySync: shouldApplySync,
     searchItems: searchItems,
+    recentId: recentId,
     pushRecent: pushRecent,
+    pushRecentEntry: pushRecentEntry,
+    removeRecent: removeRecent,
+    recentEntryId: recentEntryId,
+    nativeRecent: nativeRecent,
     resolveRecent: resolveRecent,
+    closeAfterSendEnabled: closeAfterSendEnabled,
+    nativeStickerFromFiber: nativeStickerFromFiber,
+    buildNativeStickerPayload: buildNativeStickerPayload,
+    NATIVE_STICKER_SEL: NATIVE_STICKER_SEL,
+    RECENT_MAX: RECENT_MAX,
     buildStickerPayload: buildStickerPayload,
     fiberOf: fiberOf,
     nearestFiber: nearestFiber,
@@ -1628,6 +1796,7 @@ function stickerhubLarkBoot(win, doc) {
     if (SHL.isOwnTarget(t, [root.bar, root.overlay])) return;
     if (root.att && SHL.isOwnTarget(t, [root.att.popup])) {
       state.lastClick = { kind: 'panel', time: Date.now(), button: null };
+      recordNativeSticker(t);
       return;
     }
     var area = t.closest && t.closest(SHL.CHAT_AREA_SEL);
@@ -1636,6 +1805,25 @@ function stickerhubLarkBoot(win, doc) {
     state.lastClick = button && area.contains(button) ?
       { kind: 'toolbar', time: Date.now(), button: button, area: area } :
       { kind: 'other', time: Date.now(), button: null, area: null };
+  }
+
+  /*
+   * 在已注入的聊天表情面板里点了飞书原生贴纸（❤️ 收藏 / 原生贴纸包）：只读取该格子的 Fiber props 记入「最近使用」。
+   * 不拦截、不改写原生点击，发送仍由飞书完成；Reaction 浮层不会被注入，因此不会记录。
+   */
+  function recordNativeSticker(target) {
+    var fp = currentFp();
+    if (!fp || !target.closest) return;
+    var cell = target.closest(SHL.NATIVE_STICKER_SEL);
+    if (!cell || !root.att || !SHL.isOwnTarget(cell, [root.att.popup])) return;
+    var entry = null;
+    try {
+      var image = cell.querySelector && cell.querySelector('img');
+      entry = SHL.nativeStickerFromFiber(SHL.nearestFiber(cell), image ? image.currentSrc || image.src : '');
+    } catch (e) { entry = null; }
+    if (!entry) return;
+    state.recentStore = { fp: fp, list: SHL.pushRecentEntry(recentList(), entry) };
+    save(LS_RECENT, state.recentStore);
   }
 
   // 点工具栏按钮后弹出了聊天表情面板：确认该按钮就是原生表情按钮，记下图标指纹供下次启动直接识别
@@ -1906,8 +2094,12 @@ function stickerhubLarkBoot(win, doc) {
     });
   }
 
-  function sendItem(pack, item, asImage, forceUpload) {
-    if (asImage) { copyAsImage(item, ''); return; }
+  function sendItem(pack, item, asImage, forceUpload, native) {
+    if (asImage) {
+      if (native) toast('飞书原生贴纸不支持复制为图片，请直接点击发送', 3000);
+      else copyAsImage(item, '');
+      return;
+    }
     var status = checkTarget();
     if (status !== 'ok') {
       toast(status === 'unbound' || status === 'moved'
@@ -1923,14 +2115,16 @@ function stickerhubLarkBoot(win, doc) {
         : '无法确认要发送到哪个会话：请先点一下目标会话的输入框，再点贴纸', 4000);
       return;
     }
-    sendFlow.send(resolved.fn, pack, item, forceUpload);
+    if (native) sendFlow.sendNative(resolved.fn, pack, item);
+    else sendFlow.send(resolved.fn, pack, item, forceUpload);
   }
 
   function afterSend(ctx, pack, item) {
-    state.recentStore = { fp: ctx.fp, list: SHL.pushRecent(recentList(), pack.id, item.id) };
+    var entry = item.native ? item.native : SHL.recentId(pack.id, item.id);
+    state.recentStore = { fp: ctx.fp, list: SHL.pushRecentEntry(recentList(), entry) };
     save(LS_RECENT, state.recentStore);
     var att = root.att;
-    if (state.settings.closeAfterSend && SHL.shouldClosePanel(ctx, att, SHL.isPanelOpen(att, getStyle))) {
+    if (SHL.closeAfterSendEnabled(state.settings) && SHL.shouldClosePanel(ctx, att, SHL.isPanelOpen(att, getStyle))) {
       closeNativePanel(att);
     } else {
       render();
@@ -2047,6 +2241,34 @@ function stickerhubLarkBoot(win, doc) {
     return node;
   }
 
+  // 飞书原生贴纸的预览图：地址缺失或已过期时换成占位图标（不触发同步刷新）
+  function nativeImg(src) {
+    var ph = function () { return el('span', { class: 'shl-ph', text: '🖼' }); };
+    if (!src) return ph();
+    var node = el('img', { alt: '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });
+    node.addEventListener('error', function () {
+      if (node.parentNode) node.parentNode.replaceChild(ph(), node);
+    });
+    node.src = src;
+    return node;
+  }
+
+  // 「最近使用」格子右上角的移除按钮：阻止冒泡（不发送），只删这条最近记录并持久化
+  function removeButton(id) {
+    return el('span', {
+      class: 'shl-remove', role: 'button', title: '从最近使用中移除', text: '×',
+      onclick: function (ev) {
+        ev.stopPropagation();
+        ev.preventDefault();
+        var fp = currentFp();
+        if (!fp) return;
+        state.recentStore = { fp: fp, list: SHL.removeRecent(recentList(), id) };
+        save(LS_RECENT, state.recentStore);
+        renderContent();
+      },
+    });
+  }
+
   function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
 
   function render() {
@@ -2143,13 +2365,16 @@ function stickerhubLarkBoot(win, doc) {
           '暂无贴纸包：在 Telegram 机器人登记表情包，并在 Web 控制台启用同步') : '这个包里没有可用的贴纸';
       grid.appendChild(el('div', { class: 'shl-msg', text: hint }));
     }
+    var removable = !state.query && state.tab === TAB_RECENT;
     entries.forEach(function (e) {
       var cell = el('button', {
         class: 'shl-cell',
-        title: (e.item.emoji || '') + ' · ' + e.pack.name + (e.item.key ? '' : '（首次发送会先上传到飞书）') +
+        title: e.native ? e.pack.name :
+          (e.item.emoji || '') + ' · ' + e.pack.name + (e.item.key ? '' : '（首次发送会先上传到飞书）') +
           '\nShift+点击：复制为图片；Alt+点击：重新上传后发送',
-        onclick: function (ev) { sendItem(e.pack, e.item, ev.shiftKey, ev.altKey); },
-      }, [img(e.item.thumbUrl, e.item.emoji)]);
+        onclick: function (ev) { sendItem(e.pack, e.item, ev.shiftKey, ev.altKey, e.native); },
+      }, [e.native ? nativeImg(e.item.thumbUrl) : img(e.item.thumbUrl, e.item.emoji)]);
+      if (removable) cell.appendChild(removeButton(e.id));
       grid.appendChild(cell);
     });
     content.appendChild(grid);
@@ -2160,7 +2385,7 @@ function stickerhubLarkBoot(win, doc) {
     var server = el('input', { type: 'url', placeholder: 'https://sticker.example.com', value: state.settings.server || '' });
     var token = el('input', { type: 'password', placeholder: '在 Web 控制台签发的 Sync Token', value: state.settings.token || '' });
     var close = el('input', { type: 'checkbox' });
-    close.checked = Boolean(state.settings.closeAfterSend);
+    close.checked = SHL.closeAfterSendEnabled(state.settings);
     box.appendChild(el('div', { style: 'font-weight:600', text: 'StickerHub 设置' }));
     var banner = renderUpdateBanner();
     if (banner) box.appendChild(banner);

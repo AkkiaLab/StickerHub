@@ -1176,7 +1176,7 @@ test('sending re-checks the bound target and stops when it cannot be confirmed',
   assert.equal(SHL.sendTargetStatus(att, { ...ok, near: false }), 'moved');
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
-  const body = /function sendItem\(pack, item, asImage, forceUpload\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const body = /function sendItem\(pack, item, asImage, forceUpload, native\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(!body.includes('currentEditor('));
   assert.ok(body.includes('checkTarget()') && body.includes('root.att.editor'));
 });
@@ -1322,4 +1322,150 @@ test('a send that succeeds only after switching from config A to B leaves B unto
   second.resolve();
   assert.equal(await done2, 'stale');
   assert.deepEqual([h2.recent, h2.toggles], [[], 0]);
+});
+
+// ---- AKKIA-787：发送后自动关闭默认启用、飞书原生贴纸进最近使用、最近记录移除 ----
+
+test('closeAfterSend defaults to on and respects an explicit false', () => {
+  assert.equal(SHL.closeAfterSendEnabled({}), true);
+  assert.equal(SHL.closeAfterSendEnabled(null), true);
+  assert.equal(SHL.closeAfterSendEnabled({ server: 'https://a.example.test' }), true);
+  assert.equal(SHL.closeAfterSendEnabled({ closeAfterSend: true }), true);
+  assert.equal(SHL.closeAfterSendEnabled({ closeAfterSend: false }), false);
+  assert.equal(SHL.closeAfterSendEnabled({ closeAfterSend: 'false' }), true); // 非布尔值视为未设置
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  assert.ok(!/state\.settings\.closeAfterSend/.test(js)); // UI 只经 closeAfterSendEnabled 读取
+  assert.ok(js.includes('close.checked = SHL.closeAfterSendEnabled(state.settings)'));
+});
+
+const NATIVE_A = { kind: 'native', key: 'img_v3_native_a', width: 300, height: 280, preview: 'https://cdn.example.test/a.png' };
+
+test('mixed recent list keeps string ids and native entries ordered by last use', () => {
+  let recent = SHL.pushRecent([], 1, 10);
+  recent = SHL.pushRecentEntry(recent, NATIVE_A);
+  recent = SHL.pushRecent(recent, 2, 20);
+  assert.deepEqual(recent.map(SHL.recentEntryId), ['2:20', 'native:img_v3_native_a', '1:10']);
+  // 再次使用原生贴纸：去重并排到最前（key 前后的空白与引号先规范化）
+  recent = SHL.pushRecentEntry(recent, { ...NATIVE_A, key: ' "img_v3_native_a" ', preview: 'javascript:alert(1)' });
+  assert.deepEqual(recent.map(SHL.recentEntryId), ['native:img_v3_native_a', '2:20', '1:10']);
+  assert.equal(recent[0].preview, ''); // 不安全的预览地址被丢弃
+  // 无效记录不入列，也不破坏已有列表
+  assert.deepEqual(SHL.pushRecentEntry(recent, { kind: 'native', key: 'bad key!' }).map(SHL.recentEntryId),
+    ['native:img_v3_native_a', '2:20', '1:10']);
+  // 共用上限
+  let many = [];
+  for (let i = 0; i < SHL.RECENT_MAX + 5; i++) {
+    many = i % 2 ? SHL.pushRecent(many, 1, i) : SHL.pushRecentEntry(many, { key: 'img_v3_n' + i });
+  }
+  assert.equal(many.length, SHL.RECENT_MAX);
+  // 存储里混入的损坏记录被丢弃
+  assert.deepEqual(SHL.pushRecent([null, 5, { kind: 'native' }, '1:10'], 2, 20), ['2:20', '1:10']);
+});
+
+test('resolveRecent restores native entries alongside synced stickers and skips missing ones', () => {
+  const { packs } = SHL.parseSyncResponse(sampleSync());
+  const list = ['2:20', NATIVE_A, '1:99', { kind: 'native', key: '' }, '1:10'];
+  const resolved = SHL.resolveRecent(list, packs);
+  assert.deepEqual(resolved.map((e) => e.id), ['2:20', 'native:img_v3_native_a', '1:10']);
+  assert.deepEqual(resolved.map((e) => e.native), [false, true, false]);
+  const n = resolved[1];
+  assert.equal(n.item.key, 'img_v3_native_a');
+  assert.equal(n.item.thumbUrl, 'https://cdn.example.test/a.png');
+  assert.equal(n.item.native.key, 'img_v3_native_a');
+  assert.equal(n.pack.name, '飞书原生贴纸');
+  // 未同步任何包时，原生记录仍可显示
+  assert.deepEqual(SHL.resolveRecent(list, []).map((e) => e.id), ['native:img_v3_native_a']);
+});
+
+test('removeRecent drops only the targeted entry of either kind', () => {
+  const list = ['2:20', NATIVE_A, '1:10'];
+  assert.deepEqual(SHL.removeRecent(list, 'native:img_v3_native_a'), ['2:20', '1:10']);
+  assert.deepEqual(SHL.removeRecent(list, '2:20').map(SHL.recentEntryId), ['native:img_v3_native_a', '1:10']);
+  assert.deepEqual(SHL.removeRecent(list, 'nope').length, 3);
+  assert.deepEqual(SHL.removeRecent(null, '1:10'), []);
+  assert.equal(list.length, 3); // 不修改原列表
+});
+
+test('nativeStickerFromFiber reads the sticker image from the nearest fiber props', () => {
+  const sticker = {
+    stickerId: '7', stickerSetId: '3',
+    image: {
+      key: 'img_v3_fallback',
+      origin: { key: ' img_v3_native_b ', width: 240, height: 200, urls: ['lark://x', 'https://cdn.example.test/o.png'] },
+      thumbnail: { urls: ['https://cdn.example.test/t.png'] },
+    },
+  };
+  const grid = fiber(0, { stickers: [sticker], onSelect: () => {} });
+  const cell = fiber(0, { sticker, onClick: () => {} });
+  const leaf = fiber(5, { className: 'sticker-img-wrapper', children: [] });
+  leaf.return = cell;
+  cell.return = grid;
+  assert.deepEqual(SHL.nativeStickerFromFiber(leaf, 'blob:file:///x'), {
+    kind: 'native', key: 'img_v3_native_b', width: 240, height: 200, preview: 'https://cdn.example.test/t.png',
+  });
+  // 只有图片对象（origin.key）且没有缩略图：退回 DOM 上的预览地址
+  const imgOnly = fiber(0, { image: { origin: { key: 'img_v3_c', width: 10, height: 12 } } });
+  assert.deepEqual(SHL.nativeStickerFromFiber(imgOnly, 'blob:file:///y'), {
+    kind: 'native', key: 'img_v3_c', width: 10, height: 12, preview: 'blob:file:///y',
+  });
+  assert.equal(SHL.nativeStickerFromFiber(imgOnly, 'data:image/png;base64,AAAA').preview, '');
+  // 小黄脸 Emoji 等没有图片 key 的格子不记录
+  const emoji = fiber(0, { emoji: { key: 'SMILE', unicode: '😀' }, onClick: () => {} });
+  assert.equal(SHL.nativeStickerFromFiber(emoji, ''), null);
+  assert.equal(SHL.nativeStickerFromFiber(null, ''), null);
+  // 查找深度有上限，不会一直上溯到外层列表
+  let deep = fiber(0, { sticker });
+  for (let i = 0; i < 20; i++) { const f = fiber(0, {}); f.return = deep; deep = f; }
+  assert.equal(SHL.nativeStickerFromFiber(deep, ''), null);
+});
+
+test('buildNativeStickerPayload reuses the verified P0 shape and rejects incomplete records', () => {
+  const payload = SHL.buildNativeStickerPayload(NATIVE_A);
+  assert.deepEqual(payload, SHL.buildStickerPayload({ key: 'img_v3_native_a', width: 300, height: 280 }));
+  assert.throws(() => SHL.buildNativeStickerPayload({ kind: 'native', key: '' }), /原生面板重新发送/);
+  assert.throws(() => SHL.buildNativeStickerPayload(null), /原生面板重新发送/);
+});
+
+test('re-sending a native recent entry never uploads, retries or copies', async () => {
+  const h = flowHarness();
+  const [entry] = SHL.resolveRecent([NATIVE_A], []);
+  assert.equal(await h.flow.sendNative(h.fn, entry.pack, entry.item), 'sent');
+  assert.deepEqual(h.sent, ['img_v3_native_a']);
+  assert.deepEqual(h.recent, [['fpA', 'native:img_v3_native_a']]);
+  // 发送被拒：只提示，不重传、不复制、不记最近
+  const h2 = flowHarness();
+  const res = await h2.flow.sendNative(() => Promise.reject(new Error('kite fail')), entry.pack, entry.item);
+  assert.equal(res, 'failed');
+  assert.deepEqual([h2.uploads, h2.keys, h2.copies, h2.recent, h2.reports], [[], [], [], [], []]);
+  assert.match(h2.toasts.at(-1), /飞书原生贴纸发送失败.*移除/);
+  // 记录缺 key：友好提示，不崩溃
+  const h3 = flowHarness();
+  assert.equal(await h3.flow.sendNative(h3.fn, entry.pack, { id: 'native:x', key: '' }), 'error');
+  assert.deepEqual(h3.sent, []);
+  assert.match(h3.toasts.at(-1), /原生面板重新发送/);
+  // 配置已切换：丢弃
+  const h4 = flowHarness();
+  const pending = deferred();
+  const done = h4.flow.sendNative(() => pending.promise, entry.pack, entry.item);
+  h4.switchTo('fpB');
+  pending.resolve();
+  assert.equal(await done, 'stale');
+  assert.deepEqual(h4.recent, []);
+});
+
+test('recent tab UI wires native capture, remove button and native resend', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const remove = /function removeButton\(id\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(remove.includes('ev.stopPropagation()') && remove.includes('SHL.removeRecent('));
+  assert.ok(remove.includes('save(LS_RECENT'));
+  assert.ok(!remove.includes('sendItem'));
+  const capture = /function recordNativeSticker\(target\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(capture.includes('SHL.NATIVE_STICKER_SEL') && capture.includes('SHL.pushRecentEntry('));
+  assert.ok(!capture.includes('preventDefault') && !capture.includes('stopPropagation')); // 不拦截原生点击
+  assert.equal(SHL.NATIVE_STICKER_SEL, '.sticker-img-wrapper');
+  const css = SHL.panelCss();
+  assert.ok(css.includes('.shl-cell:hover .shl-remove{display:block}'));
+  assert.ok(/\.shl-remove\{display:none;position:absolute;top:0;right:0/.test(css));
 });
