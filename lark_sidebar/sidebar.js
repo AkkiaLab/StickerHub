@@ -1363,6 +1363,36 @@ var SHL = (function () {
     return null;
   }
 
+  /*
+   * click 时决定记录哪条原生贴纸（纯函数，便于测试）：
+   * - click 自身查找成功：用 click 的结果；
+   * - 否则只在「按下时读到的格子已从页面移除」（飞书按下即发送并卸载了面板）且在 NATIVE_PENDING_MS 内时
+   *   采用预读结果；click 落在另一个仍在页面上的格子、或同一格子仍在页面上（节点可能已被复用显示别的贴纸）时，
+   *   一律保留 click 的拒绝结果（ambiguous 等），不记录。
+   * 返回 { entry, fp, source: 'click' | 'pending' | 'none', summary }；summary 为 null 时不更新诊断摘要。
+   */
+  var NATIVE_PENDING_MS = 1500;
+
+  function resolveNativeRecord(click, pending, now) {
+    var clickSummary = click ? {
+      matchedSelector: click.match && click.match.selector,
+      hasRoot: click.lookup && click.lookup.hasRoot, hasPath: click.lookup && click.lookup.hasPath,
+      stopReason: click.lookup && click.lookup.reason, foundKey: Boolean(click.entry),
+    } : null;
+    if (click && click.entry) return { entry: click.entry, fp: click.fp, source: 'click', summary: clickSummary };
+    var usable = Boolean(pending && pending.entry && pending.cell && pending.cell.isConnected === false &&
+      typeof now === 'number' && typeof pending.time === 'number' &&
+      now >= pending.time && now - pending.time <= NATIVE_PENDING_MS);
+    // click 命中了某个格子：只有它就是那个已移除的原格子才采用预读
+    if (usable && click && click.cell !== pending.cell) usable = false;
+    if (!usable) return { entry: null, fp: '', source: 'none', summary: clickSummary };
+    return {
+      entry: pending.entry, fp: pending.fp, source: 'pending',
+      summary: { matchedSelector: pending.selector, hasRoot: pending.hasRoot, hasPath: pending.hasPath,
+        stopReason: 'pending', foundKey: true },
+    };
+  }
+
   // 最近一次原生贴纸点击的脱敏摘要：只有选择器常量、两个布尔值、原因码与是否找到 key 这五项
   function summarizeNativeClick(raw) {
     if (!raw || typeof raw !== 'object') return null;
@@ -2350,6 +2380,8 @@ var SHL = (function () {
     CONSOLE_LINE_MAX: CONSOLE_LINE_MAX,
     nativeStickerLookup: nativeStickerLookup,
     nativeCellOf: nativeCellOf,
+    resolveNativeRecord: resolveNativeRecord,
+    NATIVE_PENDING_MS: NATIVE_PENDING_MS,
     probeNativeStickers: probeNativeStickers,
     summarizeFiber: summarizeFiber,
     imageKeyLocations: imageKeyLocations,
@@ -2682,10 +2714,8 @@ function stickerhubLarkBoot(win, doc) {
    * 在已注入的聊天表情面板里点了飞书原生贴纸（❤️ 收藏 / 原生贴纸包）：只读取该格子的 Fiber props 记入「最近使用」。
    * 不拦截、不改写原生点击，发送仍由飞书完成；Reaction 浮层不会被注入，因此不会记录。
    * 点到任何形如原生贴纸格的节点时，在内存里留一份不含 key / URL 的未命中原因（state.nativeClick），供诊断采集。
-   * 按下（pointerdown，捕获阶段）时先读一次并暂存：若飞书在按下后就发送并卸载了面板，click 时格子已不在
-   * 已提交的树里（no_path）或点击落到了别处，仍可用按下时读到的同一格子记录。
+   * 按下（pointerdown，捕获阶段）时先读一次并暂存，click 时由 SHL.resolveNativeRecord 决定是否采用。
    */
-  var NATIVE_PENDING_MS = 1500;
 
   function lookupNativeSticker(target, inPopup) {
     var match = SHL.matchNativeCell(target);
@@ -2717,33 +2747,21 @@ function stickerhubLarkBoot(win, doc) {
     if (!t || t.nodeType !== 1 || !root.att) return;
     if (!SHL.isOwnTarget(t, [root.att.popup])) return;
     var r = lookupNativeSticker(t, true);
-    if (r && r.entry) state.nativePending = { cell: r.cell, entry: r.entry, fp: r.fp, time: Date.now() };
-  }
-
-  // 取出按下时暂存的记录：同一格子，或该格子已从页面移除（面板已随发送关闭）时才使用，且只用一次
-  function takeNativePending(cell) {
-    var p = state.nativePending;
-    state.nativePending = null;
-    if (!p || Date.now() - p.time > NATIVE_PENDING_MS) return null;
-    if (cell ? p.cell === cell : p.cell.isConnected === false) return p;
-    return null;
+    if (r && r.entry) {
+      state.nativePending = {
+        cell: r.cell, entry: r.entry, fp: r.fp, time: Date.now(),
+        selector: r.match.selector, hasRoot: r.lookup.hasRoot, hasPath: r.lookup.hasPath,
+      };
+    }
   }
 
   function recordNativeSticker(target, inPopup) {
     var r = lookupNativeSticker(target, inPopup);
-    var entry = r && r.entry;
-    var fp = r ? r.fp : '';
-    if (!entry) {
-      var pending = takeNativePending(r ? r.cell : null);
-      if (pending) { entry = pending.entry; fp = pending.fp; }
-    }
-    state.nativePending = null;
-    if (r) {
-      state.nativeClick = SHL.summarizeNativeClick({
-        matchedSelector: r.match.selector, hasRoot: r.lookup.hasRoot, hasPath: r.lookup.hasPath,
-        stopReason: entry && !r.entry ? 'pending' : r.lookup.reason, foundKey: Boolean(entry),
-      });
-    }
+    var decision = SHL.resolveNativeRecord(r, state.nativePending, Date.now());
+    state.nativePending = null; // 预读结果只属于这一次按下，无论是否采用都只用一次
+    if (decision.summary) state.nativeClick = SHL.summarizeNativeClick(decision.summary);
+    var entry = decision.entry;
+    var fp = decision.fp;
     if (!entry || !fp || fp !== currentFp()) return;
     state.recentStore = { fp: fp, list: SHL.pushRecentEntry(recentList(), entry) };
     save(LS_RECENT, state.recentStore);

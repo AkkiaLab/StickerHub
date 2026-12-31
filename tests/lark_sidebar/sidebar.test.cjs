@@ -1604,6 +1604,71 @@ test('nativeCellOf resolves clicks on the cell or on the padding of a single-cel
   assert.equal(SHL.summarizeNativeClick({ matchedSelector: '.sticker-img-wrapper', stopReason: 'pending', foundKey: true }).stopReason, 'pending');
 });
 
+test('resolveNativeRecord only falls back to the pointerdown read when that cell was removed in the same press', () => {
+  const NOW = 10000;
+  const entryA = { kind: 'native', key: 'img_v3_native_a', width: 0, height: 0, preview: '' };
+  const entryB = { kind: 'native', key: 'img_v3_native_b', width: 0, height: 0, preview: '' };
+  const cellA = { isConnected: true };
+  const pending = (cell, extra = {}) => ({ cell, entry: entryA, fp: 'fp1', time: NOW - 100,
+    selector: '.sticker-img-wrapper', hasRoot: true, hasPath: true, ...extra });
+  const click = (cell, reason, entry = null) => ({ match: { selector: '.sticker-img-wrapper' }, cell, entry, fp: 'fp1',
+    lookup: { reason, hasRoot: true, hasPath: reason !== 'no_path' } });
+  // click 自身找到：用 click 的结果
+  let d = SHL.resolveNativeRecord(click(cellA, 'found', entryB), pending(cellA), NOW);
+  assert.deepEqual([d.source, d.entry.key, d.summary.stopReason, d.summary.foundKey], ['click', 'img_v3_native_b', 'found', true]);
+  // 同一节点仍在页面上、click 判为 ambiguous（节点被复用显示别的贴纸）：不写入，诊断保留 ambiguous
+  d = SHL.resolveNativeRecord(click(cellA, 'ambiguous'), pending(cellA), NOW);
+  assert.deepEqual([d.source, d.entry, d.summary.stopReason, d.summary.foundKey], ['none', null, 'ambiguous', false]);
+  // 另一个仍在页面上的格子：不采用预读
+  d = SHL.resolveNativeRecord(click({ isConnected: true }, 'outer_host'), pending({ isConnected: false }), NOW);
+  assert.deepEqual([d.source, d.entry], ['none', null]);
+  // 原格子已卸载、click 落在同一（已移除）格子：采用预读
+  const gone = { isConnected: false };
+  d = SHL.resolveNativeRecord(click(gone, 'no_path'), pending(gone), NOW);
+  assert.deepEqual([d.source, d.entry.key, d.fp, d.summary.stopReason, d.summary.foundKey], ['pending', 'img_v3_native_a', 'fp1', 'pending', true]);
+  // 原格子已卸载、click 落在非格子上（r 为空）：采用预读并同步更新诊断摘要
+  d = SHL.resolveNativeRecord(null, pending(gone), NOW);
+  assert.deepEqual([d.source, d.summary], ['pending', { matchedSelector: '.sticker-img-wrapper', hasRoot: true, hasPath: true, stopReason: 'pending', foundKey: true }]);
+  // 非格子点击且没有可用预读：不更新诊断摘要
+  assert.deepEqual(SHL.resolveNativeRecord(null, null, NOW), { entry: null, fp: '', source: 'none', summary: null });
+  assert.equal(SHL.resolveNativeRecord(null, pending(cellA), NOW).source, 'none'); // 原格子仍在页面上
+  // 超时或时间异常：不采用
+  assert.equal(SHL.resolveNativeRecord(null, pending(gone, { time: NOW - SHL.NATIVE_PENDING_MS - 1 }), NOW).source, 'none');
+  assert.equal(SHL.resolveNativeRecord(null, pending(gone, { time: NOW + 5 }), NOW).source, 'none');
+  assert.equal(SHL.resolveNativeRecord(null, pending(gone, { entry: null }), NOW).source, 'none');
+});
+
+test('native pending read is consumed once by the real click handler', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const body = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const run = new Function('SHL', 'state', 'currentFp', 'recentList', 'save', 'LS_RECENT', 'lookupNativeSticker',
+    'function recordNativeSticker(target, inPopup) {' + body + '\n}\nreturn recordNativeSticker;');
+  const entryA = { kind: 'native', key: 'img_v3_native_a', width: 0, height: 0, preview: '' };
+  const gone = { isConnected: false };
+  const state = { nativeClick: null, recentStore: null,
+    nativePending: { cell: gone, entry: entryA, fp: 'fp1', time: Date.now(), selector: '.sticker-img-wrapper', hasRoot: true, hasPath: true } };
+  let saves = 0;
+  const record = run(SHL, state, () => 'fp1', () => (state.recentStore ? state.recentStore.list : []), () => { saves++; }, 'k', () => null);
+  record({}, true);
+  assert.equal(saves, 1);
+  assert.deepEqual(state.recentStore.list.map(SHL.recentEntryId), ['native:img_v3_native_a']);
+  assert.equal(state.nativeClick.stopReason, 'pending');
+  assert.equal(state.nativePending, null);
+  record({}, true); // 再次点击：预读已消费，不再写入，诊断保持上一次
+  assert.equal(saves, 1);
+  assert.equal(state.nativeClick.stopReason, 'pending');
+  // 同一已连接节点被复用、click 判为 ambiguous：不写入
+  const live = { isConnected: true };
+  state.nativePending = { cell: live, entry: entryA, fp: 'fp1', time: Date.now(), selector: '.sticker-img-wrapper' };
+  const record2 = run(SHL, state, () => 'fp1', () => [], () => { saves++; }, 'k',
+    () => ({ match: { selector: '.sticker-img-wrapper' }, cell: live, entry: null, fp: 'fp1', lookup: { reason: 'ambiguous', hasRoot: true, hasPath: true } }));
+  record2({}, true);
+  assert.equal(saves, 1);
+  assert.deepEqual([state.nativeClick.stopReason, state.nativeClick.foundKey], ['ambiguous', false]);
+  assert.equal(state.nativePending, null);
+});
+
 test('buildNativeStickerPayload reuses the verified P0 shape and rejects incomplete records', () => {
   const payload = SHL.buildNativeStickerPayload(NATIVE_A);
   assert.deepEqual(payload, SHL.buildStickerPayload({ key: 'img_v3_native_a', width: 300, height: 280 }));
@@ -1656,9 +1721,8 @@ test('recent tab UI wires native capture, remove button and native resend', () =
   const down = /function onDocPointerDown\(e\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(down.includes('lookupNativeSticker(t, true)') && down.includes('root.att.popup'));
   assert.ok(!down.includes('preventDefault') && !down.includes('stopPropagation') && !down.includes('save('));
-  const take = /function takeNativePending\(cell\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(take.includes('state.nativePending = null') && take.includes('NATIVE_PENDING_MS'));
-  assert.ok(take.includes('p.cell === cell') && take.includes('p.cell.isConnected === false'));
+  assert.ok(capture.includes('SHL.resolveNativeRecord(r, state.nativePending, Date.now())'));
+  assert.ok(capture.includes('state.nativePending = null'));
   assert.ok(capture.includes('fp !== currentFp()'));
   const placeholder = /function nativeImg\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(placeholder.includes('NATIVE_PREVIEW_HINT') && placeholder.includes('预览失效'));
@@ -2003,8 +2067,8 @@ test('settings diagnostics wire the external link tests, async probe and native 
   const lookup = /function lookupNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(lookup.includes('trace: lookup') && lookup.includes("'outside_popup'") && lookup.includes("'no_config'"));
   // 内存里只保存五字段摘要，查找过程的临时数据留在局部变量
-  assert.ok(/state\.nativeClick = SHL\.summarizeNativeClick\(\{[\s\S]*?\}\);/.test(capture));
-  assert.ok(!/state\.nativeClick = (lookup|trace)\b/.test(capture) && !capture.includes('Date.now()'));
+  assert.ok(capture.includes('state.nativeClick = SHL.summarizeNativeClick(decision.summary)'));
+  assert.equal((capture.match(/state\.nativeClick =/g) || []).length, 1);
 });
 
 test('probes never run getters on Fiber props or LarkAPI while enumerating', () => {
