@@ -1,6 +1,9 @@
 import asyncio
+import hashlib
 import sqlite3
 import struct
+import subprocess
+import sys
 import threading
 from dataclasses import dataclass
 from pathlib import Path
@@ -9,6 +12,7 @@ import pytest
 from argon2 import PasswordHasher
 from fastapi.testclient import TestClient
 
+from stickerhub.adapters.lark_sidebar_bundle import LarkSidebarBundle, load_lark_sidebar_bundle
 from stickerhub.adapters.web_app import RateLimits, WebConfig, create_web_app
 from stickerhub.core.errors import PackBusyError
 from stickerhub.core.models import RemoteSticker, RemoteStickerPack, StickerAsset
@@ -108,6 +112,7 @@ def _build(
     registration: bool = True,
     limits: RateLimits | None = None,
     batch_size: int = 10,
+    lark_sidebar: LarkSidebarBundle | None = None,
 ) -> Env:
     db_path = tmp_path / "data" / "stickerhub.db"
     storage = default_sticker_storage_dir(str(db_path))
@@ -139,6 +144,7 @@ def _build(
         config=WebConfig(base_url=BASE_URL, cors_allowed_origins=[SIDEBAR_ORIGIN]),
         pack_source=source,
         rate_limits=limits,
+        lark_sidebar=lark_sidebar,
     )
     client = TestClient(app, base_url=BASE_URL)
     return Env(client, db_path, auth, library, source, storage)
@@ -301,6 +307,7 @@ def test_sync_token_and_sidebar_sync(tmp_path: Path) -> None:
     assert resp.status_code == 200
     body = resp.json()
     assert body["version"] == 1
+    assert body["lark_sidebar"] is None
     assert [p["id"] for p in body["packs"]] == [enabled]
     [item] = body["packs"][0]["items"]
     assert item["id"] == items[1]
@@ -582,3 +589,77 @@ def test_relogin_during_real_delete_cleanup_is_refused(
         media = env.client.get(item["url"].removeprefix(BASE_URL))
         assert media.status_code == 200 and media.content == _png(8 + index, 8)
     assert len(list(env.storage.rglob("*.png"))) == 3
+
+
+# ---- 飞书侧边栏补丁包 ----
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _bundle(tmp_path: Path) -> LarkSidebarBundle:
+    out = tmp_path / "lark-sidebar"
+    subprocess.run(
+        [sys.executable, str(ROOT / "lark_sidebar" / "build_bundle.py"), "--out", str(out)],
+        check=True,
+        capture_output=True,
+    )
+    bundle = load_lark_sidebar_bundle(str(out))
+    assert bundle is not None
+    return bundle
+
+
+def test_lark_sidebar_endpoints_are_public_and_match_manifest(tmp_path: Path) -> None:
+    bundle = _bundle(tmp_path)
+    env = _build(tmp_path, lark_sidebar=bundle)
+    anon = TestClient(env.client.app, base_url=BASE_URL)
+
+    meta = anon.get("/api/lark-sidebar")
+    assert meta.status_code == 200
+    assert meta.json() == {
+        "version": bundle.version,
+        "file": bundle.file_name,
+        "size": bundle.size,
+        "sha256": bundle.sha256,
+    }
+    assert meta.headers["cache-control"] == "no-store"
+
+    download = anon.get("/api/lark-sidebar/download")
+    assert download.status_code == 200
+    assert download.headers["content-type"] == "application/gzip"
+    assert bundle.file_name in download.headers["content-disposition"]
+    assert hashlib.sha256(download.content).hexdigest() == bundle.sha256
+
+    installer = anon.get("/api/lark-sidebar/install.sh")
+    assert installer.status_code == 200
+    assert installer.text.startswith("#!/bin/sh")
+    assert installer.headers["content-type"].startswith("text/plain")
+    # 补丁包与安装脚本不含任何实例地址
+    assert BASE_URL.encode() not in download.content
+    assert BASE_URL not in installer.text
+
+    # 不开放跨域
+    cross = anon.get("/api/lark-sidebar", headers={"Origin": SIDEBAR_ORIGIN})
+    assert "access-control-allow-origin" not in cross.headers
+
+
+def test_sync_packs_reports_bundled_sidebar_version(tmp_path: Path) -> None:
+    bundle = _bundle(tmp_path)
+    env = _build(tmp_path, lark_sidebar=bundle)
+    _register(env.client)
+    token = env.client.post("/api/sync-token").json()["plaintext"]
+    body = env.client.get("/api/sync/packs", headers={"Authorization": f"Bearer {token}"}).json()
+    assert body["lark_sidebar"] == {"version": bundle.version}
+
+
+def test_lark_sidebar_endpoints_404_without_bundle(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    for path in ("/api/lark-sidebar", "/api/lark-sidebar/download", "/api/lark-sidebar/install.sh"):
+        assert env.client.get(path).status_code == 404
+
+
+def test_lark_sidebar_download_rate_limited(tmp_path: Path) -> None:
+    limits = RateLimits(sidebar_download_ip=SlidingWindowRateLimiter(2, 60))
+    env = _build(tmp_path, limits=limits, lark_sidebar=_bundle(tmp_path))
+    assert env.client.get("/api/lark-sidebar").status_code == 200
+    assert env.client.get("/api/lark-sidebar/download").status_code == 200
+    assert env.client.get("/api/lark-sidebar/install.sh").status_code == 429

@@ -19,6 +19,7 @@ def test_web_defaults_keep_headless_mode(monkeypatch: pytest.MonkeyPatch) -> Non
     assert settings.web_host == "127.0.0.1" and settings.web_port == 8080
     assert settings.web_registration_enabled is False
     assert settings.web_cors_allowed_origins == []
+    assert settings.web_lark_sidebar_dir == ""
 
 
 def test_empty_values_fall_back_to_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -41,8 +42,10 @@ def test_web_settings_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
         WEB_PORT="9000",
         WEB_BASE_URL="https://sticker.example.test/",
         WEB_CORS_ALLOWED_ORIGINS='["https://sidebar.example.test/"]',
+        WEB_LARK_SIDEBAR_DIR="/opt/lark-sidebar",
     )
     assert settings.web_enabled is True and settings.web_port == 9000
+    assert settings.web_lark_sidebar_dir == "/opt/lark-sidebar"
     assert settings.web_base_url == "https://sticker.example.test"
     assert settings.web_cors_allowed_origins == ["https://sidebar.example.test"]
 

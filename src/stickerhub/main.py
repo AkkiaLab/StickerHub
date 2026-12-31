@@ -4,6 +4,7 @@ from typing import Any
 
 from stickerhub.adapters.feishu_longconn import FeishuLongConnectionReceiver
 from stickerhub.adapters.feishu_sender import FeishuSender
+from stickerhub.adapters.lark_sidebar_bundle import load_lark_sidebar_bundle
 from stickerhub.adapters.telegram_source import (
     PackBatchMarkerHandler,
     TelegramPackSource,
@@ -187,6 +188,7 @@ async def _build_web_server(
             static_dir=settings.web_static_dir,
         ),
         pack_source=pack_source,
+        lark_sidebar=load_lark_sidebar_bundle(settings.web_lark_sidebar_dir),
     )
     logger.info(
         "Web 控制台与同步 API 已启用: registration=%s cors_origins=%s",

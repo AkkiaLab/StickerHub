@@ -62,6 +62,11 @@ class Settings(BaseSettings):
         alias="WEB_STATIC_DIR",
         description="Web 控制台前端构建产物目录；为空时不挂载静态资源",
     )
+    web_lark_sidebar_dir: str = Field(
+        default="",
+        alias="WEB_LARK_SIDEBAR_DIR",
+        description="飞书 macOS 侧边栏补丁包目录（build_bundle.py 产物）；为空时不提供下载",
+    )
 
     model_config = SettingsConfigDict(
         env_file=".env",
