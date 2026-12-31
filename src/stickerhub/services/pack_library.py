@@ -30,6 +30,9 @@ logger = logging.getLogger(__name__)
 PACK_SYNC_BATCH_SIZE = 10
 # 飞书开放平台上传图片（im/v1/images）的体积上限
 FEISHU_IMAGE_MAX_BYTES = 10 * 1024 * 1024
+# 单次同步内飞书上传连续失败达到该次数后，本次同步剩余条目不再尝试上传（素材仍落盘入库），
+# 避免飞书持续 403/超时时每张贴纸都等满请求超时；之后可通过重新同步补传
+UPLOAD_FAILURE_LIMIT = 3
 
 ItemOutcome = Literal["added", "updated", "unchanged", "failed"]
 PackKey = tuple[int, str]
@@ -41,6 +44,29 @@ _MIME_EXTENSIONS = {
     "image/webp": ".webp",
     "image/jpeg": ".jpg",
 }
+
+
+class _UploadGate:
+    """单次同步内的飞书上传熔断状态。"""
+
+    __slots__ = ("consecutive_failures", "limit", "tripped")
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.consecutive_failures = 0
+        self.tripped = False
+
+    def record_success(self) -> None:
+        self.consecutive_failures = 0
+
+    def record_failure(self) -> None:
+        self.consecutive_failures += 1
+        if not self.tripped and self.consecutive_failures >= self.limit:
+            self.tripped = True
+            logger.warning(
+                "飞书图片上传连续失败 %s 次，本次同步剩余条目跳过上传，可稍后重新同步补传",
+                self.consecutive_failures,
+            )
 
 
 def default_sticker_storage_dir(db_path: str) -> Path:
@@ -58,6 +84,7 @@ class PackLibraryService:
         uploader: ImageUploader | None = None,
         batch_size: int = PACK_SYNC_BATCH_SIZE,
         max_upload_bytes: int = FEISHU_IMAGE_MAX_BYTES,
+        upload_failure_limit: int = UPLOAD_FAILURE_LIMIT,
     ) -> None:
         self._store = store
         self._binding_service = binding_service
@@ -66,6 +93,7 @@ class PackLibraryService:
         self._uploader = uploader
         self._batch_size = batch_size
         self._max_upload_bytes = max_upload_bytes
+        self._upload_failure_limit = upload_failure_limit
         # 进程内同步/删除协调：Telegram 与 Web 两个入口共用同一个服务实例。
         # 以逻辑键（账号 + 来源包名）而非 pack_id 互斥：删除提交后重新登记会生成新 pack_id，
         # 但素材路径相同，必须等旧包的文件清理结束后才允许再次同步。
@@ -163,6 +191,7 @@ class PackLibraryService:
             total,
         )
 
+        upload_gate = _UploadGate(self._upload_failure_limit)
         processed = 0
         for batch_index in range(total_batches):
             if should_cancel and should_cancel():
@@ -180,6 +209,7 @@ class PackLibraryService:
                         sticker=sticker,
                         position=start + offset,
                         existing=existing.get(sticker.file_unique_id),
+                        upload_gate=upload_gate,
                     )
                     for offset, sticker in enumerate(batch)
                 ]
@@ -343,13 +373,19 @@ class PackLibraryService:
         sticker: RemoteSticker,
         position: int,
         existing: PackItemRecord | None,
+        upload_gate: _UploadGate,
     ) -> tuple[ItemOutcome, bool]:
-        """同步单张贴纸，返回 (结果类型, 是否飞书上传失败)。"""
+        """同步单张贴纸，返回 (结果类型, 是否飞书上传失败)。
+
+        飞书上传失败不影响素材落盘与入库：条目照常保存，只是 image_key 为空。
+        """
         try:
             if existing and existing.file_path and self._resolve(existing.file_path).is_file():
-                return await self._refresh_existing(pack_id, sticker, position, existing)
+                return await self._refresh_existing(
+                    pack_id, sticker, position, existing, upload_gate
+                )
             return await self._download_item(
-                user_id, pack_id, set_name, sticker, position, existing
+                user_id, pack_id, set_name, sticker, position, existing, upload_gate
             )
         except Exception:  # noqa: BLE001
             logger.exception(
@@ -366,6 +402,7 @@ class PackLibraryService:
         sticker: RemoteSticker,
         position: int,
         existing: PackItemRecord,
+        upload_gate: _UploadGate,
     ) -> tuple[ItemOutcome, bool]:
         """本地素材已存在：只刷新元数据，缺 image_key 时用本地素材补传。"""
         changed = (
@@ -387,7 +424,7 @@ class PackLibraryService:
                 content=content,
                 is_animated=existing.is_animated,
             )
-            image_key = await self._try_upload(asset, sticker.file_unique_id)
+            image_key = await self._try_upload(asset, sticker.file_unique_id, upload_gate)
             upload_failed = image_key is None
             changed = changed or image_key is not None
 
@@ -410,6 +447,7 @@ class PackLibraryService:
         sticker: RemoteSticker,
         position: int,
         existing: PackItemRecord | None,
+        upload_gate: _UploadGate,
     ) -> tuple[ItemOutcome, bool]:
         asset = await sticker.fetch()
         normalized = await self._normalizer.normalize(asset)
@@ -424,7 +462,7 @@ class PackLibraryService:
             await asyncio.to_thread(self._remove_file, existing.file_path)
 
         size = detect_image_size(normalized.content) or (sticker.width, sticker.height)
-        image_key = await self._try_upload(normalized, sticker.file_unique_id)
+        image_key = await self._try_upload(normalized, sticker.file_unique_id, upload_gate)
         upload_failed = self._uploader is not None and image_key is None
 
         await self._store.upsert_item(
@@ -447,8 +485,13 @@ class PackLibraryService:
         )
         return ("updated" if existing else "added"), upload_failed
 
-    async def _try_upload(self, asset: StickerAsset, unique_id: str) -> str | None:
+    async def _try_upload(
+        self, asset: StickerAsset, unique_id: str, upload_gate: _UploadGate
+    ) -> str | None:
         if not self._uploader:
+            return None
+        if upload_gate.tripped:
+            logger.debug("飞书上传已熔断，跳过上传: sticker=%s", unique_id)
             return None
         if len(asset.content) > self._max_upload_bytes:
             logger.warning(
@@ -459,10 +502,13 @@ class PackLibraryService:
             )
             return None
         try:
-            return await self._uploader.upload_image(asset)
+            image_key = await self._uploader.upload_image(asset)
         except Exception:  # noqa: BLE001
             logger.exception("上传飞书图片失败: sticker=%s", unique_id)
+            upload_gate.record_failure()
             return None
+        upload_gate.record_success()
+        return image_key
 
     def _resolve(self, relative_path: str) -> Path:
         root = self._storage_dir.resolve()
