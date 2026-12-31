@@ -767,7 +767,7 @@ test('peekSenderStatus matches resolveSender outcomes without touching the send 
 test('diagnostics UI uses the read-only sender check, never resolveSender', () => {
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
-  const body = /function diagnosticsText\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const body = /function diagnosticsText\(runtime\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(body.includes('peekSender('));
   assert.ok(!body.includes('resolveSender('));
   const peek = /function peekSender\(editor\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
@@ -1541,7 +1541,7 @@ test('recent tab UI wires native capture, remove button and native resend', () =
   assert.ok(remove.includes('ev.stopPropagation()') && remove.includes('SHL.removeRecent('));
   assert.ok(remove.includes('save(LS_RECENT'));
   assert.ok(!remove.includes('sendItem'));
-  const capture = /function recordNativeSticker\(target\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const capture = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(capture.includes('SHL.NATIVE_STICKER_SEL') && capture.includes('SHL.pushRecentEntry('));
   assert.ok(capture.includes('SHL.nativeStickerFromTree(') && capture.includes('SHL.currentRootOf('));
   const placeholder = /function nativeImg\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
@@ -1552,4 +1552,335 @@ test('recent tab UI wires native capture, remove button and native resend', () =
   const css = SHL.panelCss();
   assert.ok(css.includes('.shl-cell:hover .shl-remove{display:block}'));
   assert.ok(/\.shl-remove\{display:none;position:absolute;top:0;right:0/.test(css));
+});
+
+// ---- 设置页诊断扩展：原生贴纸 Fiber 结构与渲染层能力探测（AKKIA-792） ----
+
+const PROBE_SECRET_KEY = 'img_v3_0abcSECRETkey_9z';
+const PROBE_SECRET_URL = 'https://cdn.example.test/secret-path/o.png?token=t0ps3cret';
+
+function secretSticker() {
+  return { image: { origin: { key: PROBE_SECRET_KEY, urls: [PROBE_SECRET_URL], width: 120, height: 120 }, thumbnail: { urls: [PROBE_SECRET_URL] } } };
+}
+
+function visibleCell(cls, fiberNode) {
+  const node = {
+    nodeType: 1, tagName: 'DIV', className: cls, textContent: '私密聊天内容',
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 60, height: 60 }),
+    querySelectorAll: () => [], parentNode: null,
+  };
+  if (fiberNode) node['__reactFiber$probe'] = fiberNode;
+  return node;
+}
+
+// 复现疑似根因：贴纸数据在外层宿主节点之上的组件里（当前实现在第一个外层宿主处停止）
+function outerDataTree(cell) {
+  const hostRoot = fiber(3);
+  hostRoot.stateNode = { current: hostRoot };
+  function StickerItem() {}
+  const item = fiber(0, { data: secretSticker(), index: 3, onClick: () => {} });
+  item.type = StickerItem;
+  const wrap = fiber(5, { className: 'sticker-wrap' }, { nodeType: 1, tagName: 'DIV', className: 'sticker-wrap' });
+  wrap.type = 'div';
+  const host = fiber(5, { className: 'sticker-img-wrapper', children: [{ $$typeof: 1, props: { src: PROBE_SECRET_URL } }] }, cell);
+  host.type = 'div';
+  link(hostRoot, [item]);
+  link(item, [wrap]);
+  link(wrap, [host]);
+  return { hostRoot, host };
+}
+
+function probeDoc(cells) {
+  return { querySelectorAll: (sel) => (sel === '.sticker-img-wrapper' ? cells : []) };
+}
+
+test('native lookup reports why a click was not recorded with the same verdict as nativeStickerFromTree', () => {
+  const cell = cellDom('c');
+  const { hostRoot } = outerDataTree(cell);
+  const r = SHL.nativeStickerLookup(hostRoot, cell);
+  assert.deepEqual([r.reason, r.hasRoot, r.hasPath, r.depth, r.found], ['outer_host', true, true, 1, null]);
+  const trace = {};
+  assert.equal(SHL.nativeStickerFromTree(hostRoot, cell, '', { trace }), null);
+  assert.deepEqual(trace, { reason: 'outer_host', hasRoot: true, hasPath: true, depth: 1 });
+  assert.equal(SHL.nativeStickerLookup(null, cell).reason, 'no_root');
+  assert.equal(SHL.nativeStickerLookup(hostRoot, cellDom('gone')).reason, 'no_path');
+  const okTrace = {};
+  const ok = nativeTree([cell], [nativeSticker('img_v3_ok', '')]);
+  assert.equal(SHL.nativeStickerFromTree(ok, cell, '', { trace: okTrace }).key, 'img_v3_ok');
+  assert.equal(okTrace.reason, 'found');
+  const emoji = nativeTree([cell], [{ key: 'SMILE' }]);
+  assert.equal(SHL.nativeStickerLookup(emoji, cell).reason, 'outer_host');
+  const bareRoot = fiber(3);
+  const comp = fiber(0, {});
+  link(bareRoot, [comp]);
+  link(comp, [fiber(5, {}, cell)]);
+  assert.deepEqual([SHL.nativeStickerLookup(bareRoot, cell).reason, SHL.nativeStickerLookup(bareRoot, cell).depth], ['host_root', 2]);
+  const amb = nativeTree([cell], [nativeSticker('img_v3_x', '')]);
+  amb.child.child.memoizedProps.other = nativeSticker('img_v3_y', '');
+  assert.equal(SHL.nativeStickerLookup(amb, cell).reason, 'ambiguous');
+  const deepRoot = fiber(3);
+  let top = fiber(0, {});
+  link(deepRoot, [top]);
+  for (let i = 0; i < 20; i++) { const f = fiber(0, {}); link(top, [f]); top = f; }
+  link(top, [fiber(5, {}, cell)]);
+  assert.equal(SHL.nativeStickerLookup(deepRoot, cell).reason, 'depth_limit');
+});
+
+test('nativeStickerProbe walks 15 committed fibers past outer hosts and only outputs key paths, never values', () => {
+  const cells = [visibleCell('sticker-img-wrapper'), visibleCell('sticker-img-wrapper'), visibleCell('sticker-img-wrapper')];
+  const trees = cells.map((c) => outerDataTree(c));
+  cells.forEach((c, i) => { c['__reactFiber$probe'] = trees[i].host; });
+  const probe = SHL.probeNativeStickers(probeDoc(cells), () => ({ display: 'block' }));
+  assert.equal(probe.selector, '.sticker-img-wrapper');
+  assert.equal(probe.visibleCount, 3);
+  assert.equal(probe.samples.length, 2); // 只取前 2 个样本
+  const s0 = probe.samples[0];
+  assert.equal(s0.source, 'committed');
+  assert.deepEqual(s0.lookup, { stopReason: 'outer_host', hasRoot: true, hasPath: true, depth: 1, foundKey: false });
+  assert.deepEqual(s0.chain.map((n) => [n.depth, n.tag, n.typeName, n.hostTag]), [
+    [0, 5, 'div', 'div'], [1, 5, 'div', 'div'], [2, 0, 'StickerItem', ''], [3, 3, '', ''],
+  ]);
+  assert.equal(s0.chain[1].hostCls, 'sticker-wrap');
+  assert.deepEqual(s0.chain[2].propKeys, ['data', 'index', 'onClick']);
+  assert.deepEqual(s0.chain[2].imageKeyLocations, [
+    { path: 'prop.data.image.origin.key', length: PROBE_SECRET_KEY.length, prefix: 'img_v3', validKey: true },
+  ]);
+  assert.deepEqual(s0.chain[0].imageKeyLocations, []); // children（React 元素）不展开
+  const text = JSON.stringify(probe);
+  for (const leak of [PROBE_SECRET_KEY, 'SECRETkey', PROBE_SECRET_URL, 'cdn.example.test', 't0ps3cret', '私密聊天内容']) {
+    assert.ok(!text.includes(leak), leak);
+  }
+});
+
+test('nativeStickerProbe caps the chain at 15 fibers and falls back to the DOM return chain', () => {
+  const cell = visibleCell('sticker-img-wrapper');
+  const deepRoot = fiber(3);
+  let top = fiber(0, {});
+  link(deepRoot, [top]);
+  for (let i = 0; i < 25; i++) { const f = fiber(0, {}); link(top, [f]); top = f; }
+  const host = fiber(5, {}, cell);
+  link(top, [host]);
+  cell['__reactFiber$probe'] = host;
+  // 根节点没有 FiberRoot：无法确认已提交的树，退回 return 链
+  const probe = SHL.probeNativeStickers(probeDoc([cell]), () => ({}));
+  assert.equal(probe.samples[0].source, 'return');
+  assert.equal(probe.samples[0].lookup.stopReason, 'no_root');
+  assert.equal(probe.samples[0].chain.length, 15);
+  deepRoot.stateNode = { current: deepRoot };
+  const committed = SHL.probeNativeStickers(probeDoc([cell]), () => ({}));
+  assert.equal(committed.samples[0].source, 'committed');
+  assert.equal(committed.samples[0].chain.length, 15);
+  assert.equal(committed.samples[0].lookup.stopReason, 'depth_limit');
+  // 没有 Fiber、没有可见格子
+  const bare = SHL.probeNativeStickers(probeDoc([visibleCell('sticker-img-wrapper')]), () => ({}));
+  assert.deepEqual([bare.samples[0].hasFiber, bare.samples[0].source, bare.samples[0].chain], [false, 'none', []]);
+  const hidden = visibleCell('sticker-img-wrapper');
+  hidden.getBoundingClientRect = () => ({ left: 0, top: 0, width: 0, height: 0 });
+  assert.deepEqual(SHL.probeNativeStickers(probeDoc([hidden]), () => ({})), { selector: '', visibleCount: 0, samples: [] });
+});
+
+test('image key locations mask data-like prop names and bound recursion', () => {
+  const cyclic = { a: {} };
+  cyclic.a.self = cyclic;
+  const locs = SHL.imageKeyLocations({
+    [PROBE_SECRET_KEY]: { key: PROBE_SECRET_KEY },
+    m1234567: { imageKey: 'abc' },
+    list: [{ origin: { key: 'img_v2_x' } }, 1, 2, { key: 'skipped' }],
+    plain: 'img_v3_value_under_any_name',
+    title: '私密聊天内容',
+    cyclic,
+    dom: { nodeType: 1, nodeName: 'DIV', key: 'x' },
+  });
+  assert.deepEqual(locs.map((l) => l.path), [
+    'prop.*.key', 'prop.*.imageKey', 'prop.list[0].origin.key', 'prop.plain',
+  ]);
+  assert.deepEqual(locs[2], { path: 'prop.list[0].origin.key', length: 8, prefix: 'img_v2', validKey: true });
+  assert.ok(!JSON.stringify(locs).includes('img_v3_value') && !JSON.stringify(locs).includes(PROBE_SECRET_KEY));
+  assert.deepEqual(SHL.imageKeyLocations(null), []);
+  const fiberNode = fiber(0, { [PROBE_SECRET_KEY]: 1, 'bad name': 2, ok: 3 });
+  fiberNode.type = { displayName: 'Sticker<script>' };
+  const sum = SHL.summarizeFiber(fiberNode, 4);
+  assert.deepEqual([sum.typeName, sum.propKeys], ['', ['*', 'ok']]);
+});
+
+test('native click summary only keeps selector constants, booleans and known reason codes', () => {
+  const at = 1000;
+  assert.deepEqual(SHL.summarizeNativeClick({
+    matchedSelector: '.sticker-img-wrapper', hasRoot: true, hasPath: true, stopReason: 'outer_host', foundKey: false,
+    depth: 1, at, key: PROBE_SECRET_KEY, preview: PROBE_SECRET_URL,
+  }, at + 4200), {
+    matchedSelector: '.sticker-img-wrapper', hasRoot: true, hasPath: true, stopReason: 'outer_host', foundKey: false,
+    depth: 1, ageSec: 4,
+  });
+  const odd = SHL.summarizeNativeClick({ matchedSelector: PROBE_SECRET_URL, stopReason: PROBE_SECRET_KEY }, 0);
+  assert.deepEqual([odd.matchedSelector, odd.stopReason, odd.ageSec], ['', 'error', null]);
+  assert.equal(SHL.summarizeNativeClick(null, 0), null);
+  // 选择器按优先级匹配，只返回内置常量
+  const target = { closest: (sel) => (sel === '[class*="sticker-item"]' ? { cell: true } : null) };
+  assert.equal(SHL.matchNativeCell(target).selector, '[class*="sticker-item"]');
+  assert.equal(SHL.matchNativeCell({ closest: () => null }), null);
+  assert.equal(SHL.DIAG_NATIVE_CELL_SELECTORS[0], SHL.NATIVE_STICKER_SEL);
+});
+
+test('collectDiagnostics adds nativeStickerProbe with the last click and passes runtimeProbe through', () => {
+  const cell = visibleCell('sticker-img-wrapper');
+  const { host } = outerDataTree(cell);
+  cell['__reactFiber$probe'] = host;
+  const doc = { ...probeDoc([cell]), documentElement: null, body: null };
+  const report = SHL.collectDiagnostics({
+    version: '1.4.2', doc, getStyle: () => ({}), editors: [], editor: null,
+    nativeClick: { matchedSelector: '.sticker-img-wrapper', stopReason: 'outer_host', hasRoot: true, hasPath: true, at: 0 },
+    now: 2000, runtimeProbe: { csp: { meta: [] } },
+  });
+  assert.equal(report.nativeStickerProbe.samples[0].lookup.stopReason, 'outer_host');
+  assert.equal(report.nativeStickerProbe.lastClick.ageSec, 2);
+  assert.deepEqual(report.runtimeProbe, { csp: { meta: [] } });
+  assert.ok(!JSON.stringify(report).includes(PROBE_SECRET_KEY) && !JSON.stringify(report).includes('cdn.example.test'));
+  const none = SHL.collectDiagnostics({ version: '1', doc: probeDoc([]), getStyle: () => ({}), editors: [] });
+  assert.deepEqual([none.nativeStickerProbe.lastClick, none.runtimeProbe], [null, null]);
+});
+
+function fakeProbeEnv(opts) {
+  const o = opts || {};
+  const listeners = {};
+  const win = { Function, setTimeout, clearTimeout };
+  const appended = [];
+  const head = {
+    appendChild(node) {
+      node.parentNode = head;
+      appended.push(node);
+      if (node.textContent && o.inline) new Function('window', node.textContent)(win);
+      if (node.src !== undefined && node.src) {
+        setTimeout(() => {
+          if (o.blob === 'ok') { win.__stickerhub_lark_probe__ = 'blob'; node.onload(); }
+          else if (o.blob === 'error') {
+            (listeners.securitypolicyviolation || []).forEach((fn) => fn({ effectiveDirective: 'script-src-elem', blockedURI: PROBE_SECRET_URL }));
+            node.onerror();
+          }
+        }, 1);
+      }
+    },
+    removeChild(node) { node.parentNode = null; appended.splice(appended.indexOf(node), 1); },
+  };
+  const revoked = [];
+  if (o.blob) {
+    win.Blob = function Blob() {};
+    win.URL = { createObjectURL: () => 'blob:file:///probe', revokeObjectURL: (u) => revoked.push(u) };
+  }
+  const doc = {
+    head,
+    createElement: () => ({ textContent: '', src: '' }),
+    querySelectorAll: () => (o.csp ? [{ getAttribute: (n) => (n === 'http-equiv' ? 'Content-Security-Policy' : o.csp) }] : []),
+    addEventListener: (t, fn) => { (listeners[t] = listeners[t] || []).push(fn); },
+    removeEventListener: (t, fn) => { listeners[t] = (listeners[t] || []).filter((f) => f !== fn); },
+  };
+  if (o.noFunction) win.Function = function () { const e = new Error('blocked'); e.name = 'EvalError'; throw e; };
+  return { win, doc, appended, revoked, listeners };
+}
+
+function fakeStorage(limit) {
+  const data = new Map();
+  return {
+    data,
+    setItem(k, v) { if (v.length > limit) { const e = new Error('full'); e.name = 'QuotaExceededError'; throw e; } data.set(k, v); },
+    removeItem(k) { data.delete(k); },
+  };
+}
+
+test('runtime probe measures CSP, 200 KB storage and cleans up every artefact', async () => {
+  const env = fakeProbeEnv({ inline: true, blob: 'ok', csp: "script-src 'self'" });
+  env.win.LarkAPI = { openUrl() {}, transport: { callSdkApi() {}, shellOpenExternal: 1 }, version: '8' };
+  const storage = fakeStorage(1e7);
+  const res = await SHL.runRuntimeProbe({ win: env.win, doc: env.doc, storage, windowOpen: SHL.windowOpenOutcome(null), anchorClicks: 2 });
+  assert.deepEqual(res.csp.meta, ["script-src 'self'"]);
+  assert.deepEqual(res.csp.newFunction, { allowed: true, errorName: '' });
+  assert.deepEqual(res.csp.inlineScript, { allowed: true, errorName: '' });
+  assert.deepEqual(res.csp.blobScript, { allowed: true, errorName: '' });
+  assert.deepEqual(res.localStorage200k, { ok: true, errorName: '' });
+  assert.equal(storage.data.size, 0); // 测试键已删除
+  assert.deepEqual(env.appended, []); // 探测脚本已移除
+  assert.deepEqual(env.revoked, ['blob:file:///probe']);
+  assert.ok(!('__stickerhub_lark_probe__' in env.win));
+  assert.deepEqual((env.listeners.securitypolicyviolation || []), []);
+  assert.deepEqual(res.externalLinkApis.LarkAPI.candidates, [
+    { path: 'LarkAPI.openUrl', type: 'function' }, { path: 'LarkAPI.transport.shellOpenExternal', type: 'number' },
+  ]);
+  assert.equal(res.externalLinkApis.ShellAPI.type, 'undefined');
+  assert.deepEqual(res.windowOpenResult, { called: true, returnType: 'null', errorName: '' });
+  assert.equal(res.anchorTestClicks, 2);
+});
+
+test('runtime probe reports blocked scripts, quota errors and missing APIs without leaking URLs', async () => {
+  const env = fakeProbeEnv({ inline: false, blob: 'error', noFunction: true });
+  let called = 0;
+  env.win.ShellAPI = new Proxy({}, {
+    ownKeys: () => { throw new Error('nope'); },
+    get: () => { called++; return undefined; },
+  });
+  const res = await SHL.runRuntimeProbe({ win: env.win, doc: env.doc, storage: fakeStorage(1000) });
+  assert.deepEqual(res.csp.newFunction, { allowed: false, errorName: 'EvalError' });
+  assert.deepEqual(res.csp.inlineScript, { allowed: false, errorName: 'blocked' });
+  assert.deepEqual(res.csp.blobScript, { allowed: false, errorName: 'load_error' });
+  assert.deepEqual(res.csp.violatedDirectives, ['script-src-elem']);
+  assert.deepEqual(res.localStorage200k, { ok: false, errorName: 'QuotaExceededError' });
+  assert.deepEqual(res.externalLinkApis.ShellAPI.candidates, []);
+  assert.equal(res.windowOpenResult, null);
+  assert.ok(!JSON.stringify(res).includes(PROBE_SECRET_URL));
+  // blob 不可用 / 超时
+  const none = await SHL.runRuntimeProbe({ win: fakeProbeEnv({}).win, doc: fakeProbeEnv({}).doc, storage: null });
+  assert.deepEqual(none.csp.blobScript, { allowed: false, errorName: 'unsupported' });
+  assert.deepEqual(none.localStorage200k, { ok: false, errorName: 'unavailable' });
+  const slow = fakeProbeEnv({ blob: 'never' });
+  const timed = await SHL.runRuntimeProbe({ win: slow.win, doc: slow.doc, storage: null, blobTimeoutMs: 5 });
+  assert.deepEqual(timed.csp.blobScript, { allowed: false, errorName: 'timeout' });
+  assert.deepEqual(slow.appended, []);
+  // 页面对象缺失时逐项降级为异常名，不抛出、不中断
+  const broken = await SHL.runRuntimeProbe({ win: {}, doc: null, storage: null });
+  assert.deepEqual(broken.csp.inlineScript, { allowed: false, errorName: 'TypeError' });
+  assert.deepEqual(broken.csp.blobScript, { allowed: false, errorName: 'unsupported' });
+  assert.deepEqual(broken.csp.meta, []);
+});
+
+test('external API enumeration is read-only, never calls functions and masks odd names', () => {
+  let calls = 0;
+  const spy = () => { calls++; };
+  const win = { LarkAPI: { openExternal: spy, [PROBE_SECRET_URL]: spy, nested: { deeper: { browserOpen: spy, more: { linkX: spy } } } } };
+  const out = SHL.probeExternalApis(win);
+  assert.deepEqual(out.LarkAPI.candidates.map((c) => c.path), ['LarkAPI.openExternal', 'LarkAPI.nested.deeper.browserOpen']);
+  assert.equal(calls, 0);
+  assert.ok(!JSON.stringify(out).includes('cdn.example.test'));
+  const throwing = { get LarkAPI() { throw new Error('x'); } };
+  assert.equal(SHL.probeExternalApis(throwing).LarkAPI.type, 'throws');
+});
+
+test('external link tests only target the configured backend root or example.com, never a token', () => {
+  assert.equal(SHL.externalTestUrl('https://sticker.example.com/'), 'https://sticker.example.com/');
+  assert.equal(SHL.externalTestUrl('https://sticker.example.com/api?token=abc'), 'https://example.com');
+  assert.equal(SHL.externalTestUrl(''), 'https://example.com');
+  assert.equal(SHL.externalTestUrl('javascript:alert(1)'), 'https://example.com');
+  assert.deepEqual(SHL.windowOpenOutcome({}, null), { called: true, returnType: 'object', errorName: '' });
+  const err = new Error('denied: ' + PROBE_SECRET_URL);
+  err.name = 'SecurityError';
+  assert.deepEqual(SHL.windowOpenOutcome(undefined, err), { called: true, returnType: 'throws', errorName: 'SecurityError' });
+  const odd = new Error('x');
+  odd.name = 'Bad Name <x>';
+  assert.equal(SHL.windowOpenOutcome(undefined, odd).errorName, 'Error');
+});
+
+test('settings diagnostics wire the external link tests, async probe and native click trace', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const render = /function renderDiagnostics\(box\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(render.includes("target: '_blank'") && render.includes("rel: 'noopener noreferrer'"));
+  assert.ok(render.includes('SHL.externalTestUrl(state.settings.server)'));
+  assert.ok(render.includes('测试 <a> 打开浏览器') && render.includes('测试 window.open'));
+  const open = /function testWindowOpen\(url\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(open.includes("win.open(url, '_blank', 'noopener,noreferrer')"));
+  assert.ok(open.includes('SHL.windowOpenOutcome('));
+  const text = /function diagnosticsText\(runtime\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(text.includes('nativeClick: state.nativeClick') && text.includes('runtimeProbe: runtime'));
+  assert.ok(!text.includes('state.settings')); // 不把后端地址与 Token 放进诊断
+  const capture = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(capture.includes('{ trace: trace }') && capture.includes("'outside_popup'") && capture.includes("'no_config'"));
+  assert.ok(!/trace\.(key|preview|url)\s*=/.test(capture));
 });

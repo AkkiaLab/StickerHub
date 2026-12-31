@@ -28,7 +28,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.4.1';
+var STICKERHUB_LARK_VERSION = '1.4.2';
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
 
 var SHL = (function () {
@@ -382,26 +382,50 @@ var SHL = (function () {
     return picked;
   }
 
-  function nativeStickerFromTree(root, cell, domPreview, options) {
+  /*
+   * 上溯查找并给出停止原因（诊断用的原因码与 nativeStickerFromTree 的判定完全一致）：
+   * no_root / no_path / host_root / outer_host / ambiguous / depth_limit / path_end / found
+   */
+  function nativeStickerLookup(root, cell, options) {
+    var out = { reason: 'no_root', hasRoot: Boolean(root), hasPath: false, depth: 0, found: null };
+    if (!root) return out;
     var path = hostPathOf(root, cell, options && options.limit);
-    if (!path) return null;
-    for (var i = path.length - 1, d = 0; i >= 0 && d < NATIVE_FIBER_DEPTH; i--, d++) {
+    if (!path) { out.reason = 'no_path'; return out; }
+    out.hasPath = true;
+    out.reason = 'path_end';
+    for (var i = path.length - 1, d = 0; i >= 0; i--, d++) {
+      out.depth = d;
+      if (d >= NATIVE_FIBER_DEPTH) { out.reason = 'depth_limit'; return out; }
       var node = path[i];
-      if (node.tag === 3) break;
+      if (node.tag === 3) { out.reason = 'host_root'; return out; }
       // 遇到外层宿主 DOM 节点就停止：再往上的组件（列表、面板）不能确认只属于这个格子，宁可不记录
-      if (node.tag === 5 && node.stateNode !== cell) break;
+      if (node.tag === 5 && node.stateNode !== cell) { out.reason = 'outer_host'; return out; }
       var found = stickerInProps(node.memoizedProps);
-      if (found === 'ambiguous') return null;
-      if (!found) continue;
-      var thumb = found.image.thumbnail && typeof found.image.thumbnail === 'object' ? found.image.thumbnail : {};
-      return nativeRecent({
-        key: found.key,
-        width: found.origin.width || found.image.width,
-        height: found.origin.height || found.image.height,
-        preview: firstHttpUrl(thumb.urls) || firstHttpUrl(found.origin.urls) || safePreview(domPreview),
-      });
+      if (found === 'ambiguous') { out.reason = 'ambiguous'; return out; }
+      if (found) { out.reason = 'found'; out.found = found; return out; }
     }
-    return null;
+    return out;
+  }
+
+  // options.trace（可选对象）：写入不含 key / URL 的查找结果 { reason, hasRoot, hasPath, depth }，供诊断使用
+  function nativeStickerFromTree(root, cell, domPreview, options) {
+    var r = nativeStickerLookup(root, cell, options);
+    var trace = options && options.trace;
+    if (trace && typeof trace === 'object') {
+      trace.reason = r.reason;
+      trace.hasRoot = r.hasRoot;
+      trace.hasPath = r.hasPath;
+      trace.depth = r.depth;
+    }
+    var found = r.found;
+    if (!found) return null;
+    var thumb = found.image.thumbnail && typeof found.image.thumbnail === 'object' ? found.image.thumbnail : {};
+    return nativeRecent({
+      key: found.key,
+      width: found.origin.width || found.image.width,
+      height: found.origin.height || found.image.height,
+      preview: firstHttpUrl(thumb.urls) || firstHttpUrl(found.origin.urls) || safePreview(domPreview),
+    });
   }
 
   // 原生贴纸再次发送的载荷：沿用已实测的 P0 结构（只用 image.origin.{key,width,height}）
@@ -982,7 +1006,8 @@ var SHL = (function () {
    * 汇总诊断信息。env：{ version, viewport: {width,height,dpr}, doc, getStyle(node),
    *   editors: 可见输入框数组, editor: 当前输入框或 null, senderStatus: 发送入口解析状态字符串,
    *   areaRects: 聊天输入区矩形数组, emojiButton: { method, node, learned } 或 null,
-   *   attached: 是否已注入原生表情面板 }
+   *   attached: 是否已注入原生表情面板, nativeClick: 最近一次原生贴纸点击的查找结果或 null, now: 当前时间戳,
+   *   runtimeProbe: runRuntimeProbe 的结果或 null }
    * 每个分区独立 try，单个分区出错只记录 error，不影响其他分区。
    */
   function collectDiagnostics(env) {
@@ -1028,12 +1053,444 @@ var SHL = (function () {
           parentCls: b.node && b.node.parentElement ? tagCls(b.node.parentElement) : '',
         };
       }),
+      nativeStickerProbe: diagSection(function () {
+        var probe = probeNativeStickers(doc, getStyle);
+        probe.lastClick = summarizeNativeClick(env.nativeClick, env.now);
+        return probe;
+      }),
+      runtimeProbe: diagSection(function () { return env.runtimeProbe || null; }),
     };
   }
 
   function toNumber(v) {
     var n = Number(v);
     return isFinite(n) ? Math.round(n * 100) / 100 : 0;
+  }
+
+  // ---------------------------------------------------------------- diagnostics：原生贴纸 Fiber 结构（只读、脱敏）
+  /*
+   * nativeStickerProbe：定位「原生贴纸点击后没有记入最近使用」。取前 2 个可见的原生贴纸格，
+   * 从格子的宿主 Fiber 向上最多 NATIVE_FIBER_DEPTH 层（诊断专用，不在外层宿主 DOM 处截断），
+   * 每层只输出结构：tag、组件名（标识符形态）、宿主标签与类名、props 键名，以及「形如图片 key」的
+   * 字段所在路径、长度与前缀类别。任何 key 值、URL、文本都不输出；名字不像代码标识符的键一律写成 *。
+   */
+  var DIAG_NATIVE_CELL_SELECTORS = [
+    NATIVE_STICKER_SEL, '[class*="sticker-img"]', '[class*="sticker-item"]', '[class*="stickerItem"]',
+    '[class*="sticker-cell"]', '[class*="stickerCell"]',
+  ];
+  var DIAG_NATIVE_SAMPLES = 2;
+  var DIAG_PROP_KEYS_MAX = 40;
+  var DIAG_KEY_LOC_MAX = 20;
+  var DIAG_KEY_LOC_DEPTH = 5;
+  var DIAG_KEY_LOC_NODES = 400;
+  var DIAG_SEGMENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,39}$/;
+  var DIAG_TYPE_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$.]{0,59}$/;
+  var DIAG_KEY_NAME_RE = /key$|token/i;
+  var DIAG_KEY_VALUE_RE = /^img_v\d+_/;
+  var DIAG_SKIP_PROPS = ['children', '_owner', '_store', 'return', 'stateNode', 'alternate', 'ref'];
+  var NATIVE_STOP_REASONS = [
+    'no_config', 'selector_mismatch', 'not_attached', 'outside_popup', 'no_root', 'no_path', 'host_root',
+    'outer_host', 'ambiguous', 'depth_limit', 'path_end', 'found', 'error',
+  ];
+
+  // 键名只保留代码标识符形态；疑似数据（img_ 前缀、长数字串）一律写成 *
+  function safeSegment(name) {
+    var s = String(name == null ? '' : name);
+    return DIAG_SEGMENT_RE.test(s) && !/^img_/i.test(s) && !/\d{5,}/.test(s) ? s : '*';
+  }
+
+  function safeKeysOf(value, max) {
+    var keys;
+    try { keys = Object.keys(value); } catch (e) { return []; }
+    var out = [];
+    for (var i = 0; i < keys.length && out.length < (max || DIAG_PROP_KEYS_MAX); i++) {
+      var seg = safeSegment(keys[i]);
+      if (out.indexOf(seg) === -1 || seg !== '*') out.push(seg);
+    }
+    return out;
+  }
+
+  function fiberTypeName(type) {
+    var name = '';
+    try {
+      if (typeof type === 'string') name = type;
+      else if (typeof type === 'function') name = type.displayName || type.name || '';
+      else if (type && typeof type === 'object') {
+        name = type.displayName ||
+          (type.render && (type.render.displayName || type.render.name)) ||
+          (type.type && (type.type.displayName || type.type.name)) || '';
+      }
+    } catch (e) { name = ''; }
+    name = typeof name === 'string' ? name : '';
+    return DIAG_TYPE_NAME_RE.test(name) ? name : '';
+  }
+
+  // 值本身不输出：只给长度、前缀类别（img_vN / other）与是否为可发送的 key
+  function keyShape(value) {
+    var m = /^(img_v\d{1,2})_/.exec(value);
+    var key = normalizeKey(value);
+    return { length: value.length, prefix: m ? m[1] : 'other', validKey: isValidKey(key) };
+  }
+
+  function isOpaqueValue(v) {
+    try {
+      return (typeof v.nodeType === 'number' && typeof v.nodeName === 'string') || v.$$typeof !== undefined ||
+        (typeof v.tag === 'number' && 'memoizedProps' in v);
+    } catch (e) { return true; }
+  }
+
+  // props 中形如图片 key 的字符串字段所在路径（例如 prop.sticker.image.origin.key）
+  function imageKeyLocations(props) {
+    var out = [];
+    if (!props || typeof props !== 'object') return out;
+    var seen = [];
+    var budget = { nodes: 0 };
+    (function walk(value, path, depth) {
+      if (out.length >= DIAG_KEY_LOC_MAX || budget.nodes >= DIAG_KEY_LOC_NODES) return;
+      if (!value || typeof value !== 'object' || depth > DIAG_KEY_LOC_DEPTH) return;
+      if (seen.indexOf(value) !== -1 || isOpaqueValue(value)) return;
+      seen.push(value);
+      budget.nodes++;
+      var keys;
+      if (Array.isArray(value)) keys = value.slice(0, 3).map(function (_, i) { return i; });
+      else {
+        try { keys = Object.keys(value); } catch (e) { return; }
+      }
+      for (var i = 0; i < keys.length && out.length < DIAG_KEY_LOC_MAX; i++) {
+        var k = keys[i];
+        if (typeof k === 'string' && DIAG_SKIP_PROPS.indexOf(k) !== -1) continue;
+        var seg = typeof k === 'number' ? '[' + k + ']' : '.' + safeSegment(k);
+        var v;
+        try { v = value[k]; } catch (e) { continue; }
+        if (typeof v === 'string') {
+          if ((typeof k === 'string' && DIAG_KEY_NAME_RE.test(k)) || DIAG_KEY_VALUE_RE.test(v)) {
+            var shape = keyShape(v);
+            out.push({ path: path + seg, length: shape.length, prefix: shape.prefix, validKey: shape.validKey });
+          }
+        } else if (v && typeof v === 'object') {
+          walk(v, path + seg, depth + 1);
+        }
+      }
+    })(props, 'prop', 1);
+    return out;
+  }
+
+  function summarizeFiber(node, depth) {
+    var isHost = node.tag === 5;
+    return {
+      depth: depth,
+      tag: typeof node.tag === 'number' ? node.tag : -1,
+      typeName: fiberTypeName(node.type),
+      hostTag: isHost ? tagOf(node.stateNode) : '',
+      hostCls: isHost ? classOf(node.stateNode) : '',
+      propKeys: node.memoizedProps && typeof node.memoizedProps === 'object' ? safeKeysOf(node.memoizedProps) : [],
+      imageKeyLocations: imageKeyLocations(node.memoizedProps),
+    };
+  }
+
+  // 已提交树里能找到格子时沿根路径上溯；找不到时退回 DOM 上 Fiber 的 return 链（并标明来源）
+  function fiberChainOf(cell, root, max) {
+    var limit = max || NATIVE_FIBER_DEPTH;
+    var chain = [];
+    var path = root ? hostPathOf(root, cell) : null;
+    if (path) {
+      for (var i = path.length - 1; i >= 0 && chain.length < limit; i--) chain.push(path[i]);
+      return { source: 'committed', nodes: chain };
+    }
+    var f = fiberOf(cell);
+    for (var n = f, j = 0; n && j < limit; n = n.return, j++) chain.push(n);
+    return { source: chain.length ? 'return' : 'none', nodes: chain };
+  }
+
+  function visibleNativeCells(doc, getStyle) {
+    for (var i = 0; i < DIAG_NATIVE_CELL_SELECTORS.length; i++) {
+      var all = [];
+      try { all = Array.prototype.slice.call(doc.querySelectorAll(DIAG_NATIVE_CELL_SELECTORS[i])); } catch (e) { all = []; }
+      var visible = all.filter(function (n) { return isVisibleNode(n, getStyle); });
+      if (visible.length) return { selector: DIAG_NATIVE_CELL_SELECTORS[i], total: visible.length, nodes: visible };
+    }
+    return null;
+  }
+
+  function probeNativeStickers(doc, getStyle) {
+    var found = visibleNativeCells(doc, getStyle);
+    if (!found) return { selector: '', visibleCount: 0, samples: [] };
+    return {
+      selector: found.selector,
+      visibleCount: found.total,
+      samples: found.nodes.slice(0, DIAG_NATIVE_SAMPLES).map(function (cell) {
+        var start = nearestFiber(cell);
+        var root = currentRootOf(start);
+        var lookup = nativeStickerLookup(root, cell);
+        var chain = fiberChainOf(cell, root, NATIVE_FIBER_DEPTH);
+        return {
+          cellCls: classOf(cell),
+          hasFiber: Boolean(fiberOf(cell)),
+          lookup: { stopReason: lookup.reason, hasRoot: lookup.hasRoot, hasPath: lookup.hasPath,
+            depth: lookup.depth, foundKey: Boolean(lookup.found) },
+          source: chain.source,
+          chain: chain.nodes.map(summarizeFiber),
+        };
+      }),
+    };
+  }
+
+  // 点击格子时匹配到的原生贴纸选择器（只返回内置常量），没有匹配时返回 null
+  function matchNativeCell(target) {
+    if (!target || typeof target.closest !== 'function') return null;
+    for (var i = 0; i < DIAG_NATIVE_CELL_SELECTORS.length; i++) {
+      var cell = null;
+      try { cell = target.closest(DIAG_NATIVE_CELL_SELECTORS[i]); } catch (e) { cell = null; }
+      if (cell) return { selector: DIAG_NATIVE_CELL_SELECTORS[i], cell: cell };
+    }
+    return null;
+  }
+
+  // 最近一次原生贴纸点击的脱敏摘要：只含选择器常量、布尔值、原因码与层数
+  function summarizeNativeClick(raw, now) {
+    if (!raw || typeof raw !== 'object') return null;
+    var at = Number(raw.at);
+    return {
+      matchedSelector: DIAG_NATIVE_CELL_SELECTORS.indexOf(raw.matchedSelector) !== -1 ? raw.matchedSelector : '',
+      hasRoot: Boolean(raw.hasRoot),
+      hasPath: Boolean(raw.hasPath),
+      stopReason: NATIVE_STOP_REASONS.indexOf(raw.stopReason) !== -1 ? raw.stopReason : 'error',
+      foundKey: Boolean(raw.foundKey),
+      depth: toNumber(raw.depth),
+      ageSec: isFinite(at) && now ? Math.max(0, Math.round((now - at) / 1000)) : null,
+    };
+  }
+
+  // ---------------------------------------------------------------- diagnostics：渲染层能力探测（只读、即时清理）
+  /*
+   * runtimeProbe：为浏览器一键登录与渲染层热更新铺路，只测本机渲染层能力，不发任何网络请求。
+   * - csp：<meta> CSP 原文（飞书自身策略）与 new Function / 内联 <script> / blob: <script> 是否可执行，
+   *   测试脚本只设置一个探测标志，执行后立即移除节点、撤销 blob URL、删除标志；
+   * - localStorage200k：写入 200 KB 测试键后立即删除；
+   * - externalLinkApis：只读枚举 LarkAPI / ShellAPI 上名字像外链能力的属性路径与类型，不调用、不写入；
+   * - 外链测试按钮的结果只记录返回值类型与异常名，不记录地址。
+   */
+  var PROBE_FLAG = '__stickerhub_lark_probe__';
+  var PROBE_LS_KEY = 'stickerhub_lark_probe_200k';
+  var PROBE_LS_BYTES = 200 * 1024;
+  var PROBE_BLOB_TIMEOUT_MS = 1500;
+  var PROBE_CSP_MAX = 2000;
+  var PROBE_API_NAMES = ['LarkAPI', 'ShellAPI'];
+  var PROBE_API_RE = /open|url|link|browser|external|shell/i;
+  var PROBE_API_DEPTH = 3;
+  var PROBE_API_SCAN_MAX = 600;
+  var PROBE_API_HITS_MAX = 80;
+  var PROBE_DIRECTIVE_RE = /^[a-z-]{1,40}$/;
+  var EXTERNAL_TEST_FALLBACK = 'https://example.com';
+
+  function errorName(e) {
+    var n = e && typeof e === 'object' ? e.name : '';
+    return typeof n === 'string' && /^[A-Za-z]{1,40}$/.test(n) ? n : 'Error';
+  }
+
+  // 外链测试的目标：已配置的后端根地址（只有 scheme + host，不带路径、参数与 Token），未配置时用 example.com
+  function externalTestUrl(server) {
+    var s = normalizeServer(server);
+    return s ? s + '/' : EXTERNAL_TEST_FALLBACK;
+  }
+
+  function windowOpenOutcome(ret, err) {
+    if (err) return { called: true, returnType: 'throws', errorName: errorName(err) };
+    return { called: true, returnType: ret === null ? 'null' : typeof ret, errorName: '' };
+  }
+
+  function probeLocalStorage(storage) {
+    if (!storage) return { ok: false, errorName: 'unavailable' };
+    var res = { ok: false, errorName: '' };
+    try {
+      storage.setItem(PROBE_LS_KEY, new Array(PROBE_LS_BYTES + 1).join('x'));
+      res.ok = true;
+    } catch (e) {
+      res.errorName = errorName(e);
+    } finally {
+      try { storage.removeItem(PROBE_LS_KEY); } catch (e) { /* ignore */ }
+    }
+    return res;
+  }
+
+  function cspMetas(doc) {
+    var nodes = [];
+    try { nodes = Array.prototype.slice.call(doc.querySelectorAll('meta[http-equiv]')); } catch (e) { nodes = []; }
+    return nodes.filter(function (n) {
+      return attrOf(n, 'http-equiv').toLowerCase() === 'content-security-policy';
+    }).slice(0, 3).map(function (n) { return truncate(attrOf(n, 'content'), PROBE_CSP_MAX); });
+  }
+
+  function probeNewFunction(win) {
+    try {
+      var F = win.Function || Function;
+      return new F('return 1')() === 1 ? { allowed: true, errorName: '' } : { allowed: false, errorName: 'unexpected' };
+    } catch (e) { return { allowed: false, errorName: errorName(e) }; }
+  }
+
+  function scriptParent(doc) { return doc.head || doc.documentElement || doc.body; }
+
+  function probeInlineScript(win, doc) {
+    var script = null;
+    try {
+      delete win[PROBE_FLAG];
+      script = doc.createElement('script');
+      script.textContent = 'window["' + PROBE_FLAG + '"]="inline";';
+      scriptParent(doc).appendChild(script);
+      var ok = win[PROBE_FLAG] === 'inline';
+      return { allowed: ok, errorName: ok ? '' : 'blocked' };
+    } catch (e) {
+      return { allowed: false, errorName: errorName(e) };
+    } finally {
+      if (script && script.parentNode) script.parentNode.removeChild(script);
+      try { delete win[PROBE_FLAG]; } catch (e) { /* ignore */ }
+    }
+  }
+
+  function probeBlobScript(win, doc, timeoutMs) {
+    return new Promise(function (resolve) {
+      var URLs = win.URL;
+      if (typeof win.Blob !== 'function' || !URLs || typeof URLs.createObjectURL !== 'function') {
+        resolve({ allowed: false, errorName: 'unsupported' });
+        return;
+      }
+      var script = null;
+      var url = '';
+      var timer = null;
+      var settled = false;
+      function finish(res) {
+        if (settled) return;
+        settled = true;
+        if (timer) win.clearTimeout(timer);
+        if (script && script.parentNode) script.parentNode.removeChild(script);
+        try { if (url) URLs.revokeObjectURL(url); } catch (e) { /* ignore */ }
+        try { delete win[PROBE_FLAG]; } catch (e) { /* ignore */ }
+        resolve(res);
+      }
+      try {
+        delete win[PROBE_FLAG];
+        url = URLs.createObjectURL(new win.Blob(['window["' + PROBE_FLAG + '"]="blob";'], { type: 'text/javascript' }));
+        script = doc.createElement('script');
+        script.onload = function () {
+          var ok = win[PROBE_FLAG] === 'blob';
+          finish({ allowed: ok, errorName: ok ? '' : 'blocked' });
+        };
+        script.onerror = function () { finish({ allowed: false, errorName: 'load_error' }); };
+        timer = win.setTimeout(function () { finish({ allowed: false, errorName: 'timeout' }); }, timeoutMs || PROBE_BLOB_TIMEOUT_MS);
+        script.src = url;
+        scriptParent(doc).appendChild(script);
+      } catch (e) {
+        finish({ allowed: false, errorName: errorName(e) });
+      }
+    });
+  }
+
+  // CSP 拦截事件只记录指令名（如 script-src），不记录被拦截的地址
+  function watchCspViolations(doc) {
+    var directives = [];
+    var handler = function (e) {
+      var d = String((e && (e.effectiveDirective || e.violatedDirective)) || '').split(' ')[0];
+      if (PROBE_DIRECTIVE_RE.test(d) && directives.indexOf(d) === -1) directives.push(d);
+    };
+    try { doc.addEventListener('securitypolicyviolation', handler); } catch (e) { /* ignore */ }
+    return function stop() {
+      try { doc.removeEventListener('securitypolicyviolation', handler); } catch (e) { /* ignore */ }
+      return directives;
+    };
+  }
+
+  function probeCsp(win, doc, timeoutMs) {
+    var stop = watchCspViolations(doc);
+    var result = { meta: cspMetas(doc), newFunction: probeNewFunction(win), inlineScript: probeInlineScript(win, doc) };
+    return probeBlobScript(win, doc, timeoutMs).then(function (blob) {
+      result.blobScript = blob;
+      result.violatedDirectives = stop();
+      return result;
+    });
+  }
+
+  function valueType(v) {
+    if (v === null) return 'null';
+    if (Array.isArray(v)) return 'array';
+    return typeof v;
+  }
+
+  function ownNames(obj) {
+    var names = [];
+    try { names = Object.getOwnPropertyNames(obj); } catch (e) { names = []; }
+    try {
+      for (var k in obj) if (names.indexOf(k) === -1) names.push(k);
+    } catch (e) { /* Proxy 可能拒绝枚举 */ }
+    return names;
+  }
+
+  // 只读枚举：读取属性只为判断类型，从不调用函数、不写入；路径段一律按标识符过滤
+  function probeExternalApi(win, name) {
+    var rootObj;
+    try { rootObj = win[name]; } catch (e) { return { type: 'throws', candidates: [], scanned: 0, truncated: false }; }
+    var out = { type: valueType(rootObj), candidates: [], scanned: 0, truncated: false };
+    if (!rootObj || (typeof rootObj !== 'object' && typeof rootObj !== 'function')) return out;
+    var seen = [rootObj];
+    var queue = [{ obj: rootObj, path: name, depth: 1 }];
+    while (queue.length) {
+      var cur = queue.shift();
+      var names = ownNames(cur.obj);
+      for (var i = 0; i < names.length; i++) {
+        if (out.scanned >= PROBE_API_SCAN_MAX) { out.truncated = true; return out; }
+        out.scanned++;
+        var seg = safeSegment(names[i]);
+        if (seg === '*' || seg === 'prototype' || seg === 'constructor') continue;
+        var path = cur.path + '.' + seg;
+        var v;
+        var type;
+        try { v = cur.obj[names[i]]; type = valueType(v); } catch (e) { v = undefined; type = 'throws'; }
+        if (PROBE_API_RE.test(seg)) {
+          if (out.candidates.length >= PROBE_API_HITS_MAX) { out.truncated = true; return out; }
+          out.candidates.push({ path: path, type: type });
+        }
+        if (v && typeof v === 'object' && cur.depth < PROBE_API_DEPTH && seen.indexOf(v) === -1 && !isOpaqueValue(v)) {
+          seen.push(v);
+          queue.push({ obj: v, path: path, depth: cur.depth + 1 });
+        }
+      }
+    }
+    return out;
+  }
+
+  function probeExternalApis(win) {
+    var out = {};
+    PROBE_API_NAMES.forEach(function (name) {
+      try { out[name] = probeExternalApi(win, name); } catch (e) { out[name] = { error: DIAG_ERROR_CODE }; }
+    });
+    return out;
+  }
+
+  function probeSection(fn) {
+    try { return Promise.resolve(fn()).catch(function () { return { error: DIAG_ERROR_CODE }; }); } catch (e) {
+      return Promise.resolve({ error: DIAG_ERROR_CODE });
+    }
+  }
+
+  /*
+   * env：{ win, doc, storage, windowOpen: windowOpenOutcome 结果或 null, anchorClicks: 点击 <a> 测试的次数,
+   *   blobTimeoutMs }。每项独立兜底，单项出错只记录固定错误码。
+   */
+  function runRuntimeProbe(env) {
+    var win = env.win;
+    var doc = env.doc;
+    return Promise.all([
+      probeSection(function () { return probeCsp(win, doc, env.blobTimeoutMs); }),
+      probeSection(function () { return probeLocalStorage(env.storage); }),
+      probeSection(function () { return probeExternalApis(win); }),
+    ]).then(function (r) {
+      return {
+        csp: r[0],
+        localStorage200k: r[1],
+        externalLinkApis: r[2],
+        windowOpenResult: env.windowOpen || null,
+        anchorTestClicks: toNumber(env.anchorClicks),
+      };
+    });
   }
 
   // ---------------------------------------------------------------- native emoji panel（原生表情面板融合）
@@ -1477,6 +1934,8 @@ var SHL = (function () {
       'border-top:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
       '.shl-overlay .shl-hint{color:var(--text-caption,#646a73)}',
       '.shl-overlay .shl-row{display:flex;gap:6px;flex-wrap:wrap}',
+      '.shl-overlay .shl-link-btn{padding:1px 6px;border-radius:6px;color:inherit;text-decoration:none;',
+      'background:var(--fill-hover,rgba(31,35,41,.08))}',
       '.shl-overlay .shl-diag-out{width:100%;box-sizing:border-box;min-height:120px;padding:6px;border-radius:6px;',
       'border:1px solid var(--line-border-component,rgba(31,35,41,.15));background:transparent;color:inherit;',
       'font:11px/1.4 ui-monospace,Menlo,monospace}',
@@ -1549,6 +2008,18 @@ var SHL = (function () {
     isPanelOpen: isPanelOpen,
     panelCss: panelCss,
     collectDiagnostics: collectDiagnostics,
+    nativeStickerLookup: nativeStickerLookup,
+    probeNativeStickers: probeNativeStickers,
+    summarizeFiber: summarizeFiber,
+    imageKeyLocations: imageKeyLocations,
+    matchNativeCell: matchNativeCell,
+    summarizeNativeClick: summarizeNativeClick,
+    runRuntimeProbe: runRuntimeProbe,
+    probeLocalStorage: probeLocalStorage,
+    probeExternalApis: probeExternalApis,
+    externalTestUrl: externalTestUrl,
+    windowOpenOutcome: windowOpenOutcome,
+    DIAG_NATIVE_CELL_SELECTORS: DIAG_NATIVE_CELL_SELECTORS,
     findNativePanel: findNativePanel,
     ancestorChain: ancestorChain,
     summarizeNode: summarizeNode,
@@ -1635,6 +2106,7 @@ function stickerhubLarkBoot(win, doc) {
     loadingFp: '',
     settings: load(LS_SETTINGS, {}) || {},
     lastEditor: null,
+    nativeClick: null, // 最近一次原生贴纸点击的查找结果（只含原因码与布尔值，供诊断）
     updateDismissed: load(LS_UPDATE_DISMISSED, ''), // 已点「稍后」的版本号
     sendCache: null, // { fn, editor, editorId }
     emojiSignature: load(LS_EMOJI_ICON, '') || '', // 运行时确认过的原生表情按钮图标指纹
@@ -1850,9 +2322,10 @@ function stickerhubLarkBoot(win, doc) {
     var t = e.target;
     if (!t || t.nodeType !== 1) return;
     if (SHL.isOwnTarget(t, [root.bar, root.overlay])) return;
-    if (root.att && SHL.isOwnTarget(t, [root.att.popup])) {
+    var inPopup = Boolean(root.att && SHL.isOwnTarget(t, [root.att.popup]));
+    recordNativeSticker(t, inPopup);
+    if (inPopup) {
       state.lastClick = { kind: 'panel', time: Date.now(), button: null };
-      recordNativeSticker(t);
       return;
     }
     var area = t.closest && t.closest(SHL.CHAT_AREA_SEL);
@@ -1866,18 +2339,27 @@ function stickerhubLarkBoot(win, doc) {
   /*
    * 在已注入的聊天表情面板里点了飞书原生贴纸（❤️ 收藏 / 原生贴纸包）：只读取该格子的 Fiber props 记入「最近使用」。
    * 不拦截、不改写原生点击，发送仍由飞书完成；Reaction 浮层不会被注入，因此不会记录。
+   * 点到任何形如原生贴纸格的节点时，在内存里留一份不含 key / URL 的未命中原因（state.nativeClick），供诊断采集。
    */
-  function recordNativeSticker(target) {
-    var fp = currentFp();
-    if (!fp || !target.closest) return;
+  function recordNativeSticker(target, inPopup) {
+    var match = SHL.matchNativeCell(target);
+    if (!match) return;
+    var trace = { matchedSelector: match.selector, at: Date.now(), stopReason: 'error' };
+    state.nativeClick = trace;
     var cell = target.closest(SHL.NATIVE_STICKER_SEL);
-    if (!cell || !root.att || !SHL.isOwnTarget(cell, [root.att.popup])) return;
+    if (!cell) { trace.stopReason = 'selector_mismatch'; return; }
+    if (!root.att) { trace.stopReason = 'not_attached'; return; }
+    if (!inPopup || !SHL.isOwnTarget(cell, [root.att.popup])) { trace.stopReason = 'outside_popup'; return; }
+    var fp = currentFp();
+    if (!fp) { trace.stopReason = 'no_config'; return; }
     var entry = null;
     try {
       var image = cell.querySelector && cell.querySelector('img');
       var treeRoot = SHL.currentRootOf(SHL.nearestFiber(cell));
-      entry = SHL.nativeStickerFromTree(treeRoot, cell, image ? image.currentSrc || image.src : '');
-    } catch (e) { entry = null; }
+      entry = SHL.nativeStickerFromTree(treeRoot, cell, image ? image.currentSrc || image.src : '', { trace: trace });
+    } catch (e) { entry = null; trace.stopReason = 'error'; }
+    trace.stopReason = trace.reason || trace.stopReason;
+    trace.foundKey = Boolean(entry);
     if (!entry) return;
     state.recentStore = { fp: fp, list: SHL.pushRecentEntry(recentList(), entry) };
     save(LS_RECENT, state.recentStore);
@@ -2509,7 +2991,7 @@ function stickerhubLarkBoot(win, doc) {
 
   // ---------------------------------------------------------------- diagnostics
 
-  var diag = { countdown: 0, timer: null, output: '' };
+  var diag = { countdown: 0, timer: null, output: '', busy: false, windowOpen: null, anchorClicks: 0 };
 
   function renderDiagnostics(box) {
     box.appendChild(el('div', { class: 'shl-section', text: '诊断信息' }));
@@ -2517,22 +2999,46 @@ function stickerhubLarkBoot(win, doc) {
       class: 'shl-hint',
       text: '采集飞书界面结构（元素类名、位置、样式、工具栏图标、表情面板外层容器与主题色），用于适配新版飞书。只读，' +
         '不含聊天内容、昵称、会话名、后端地址、Token 或图片地址。需要采集原生贴纸页时请用「3 秒后采集」，' +
-        '点击后立即切到飞书原生贴纸 Tab。',
+        '点击后立即切到飞书原生贴纸 Tab。另含渲染层能力探测（CSP、本地存储容量、外链相关接口名）与原生贴纸的' +
+        '组件结构摘要（只有字段名与长度，不含贴纸 key 与图片地址）；原生贴纸没有记进「最近」时，先在原生面板点一次贴纸再采集。',
     }));
     var delayBtn = el('button', { class: 'shl-primary', onclick: function () { runDiagnostics(3); } });
     var nowBtn = el('button', { text: '立即采集并复制', onclick: function () { runDiagnostics(0); } });
     var out = el('div', {});
     box.appendChild(el('div', { class: 'shl-row' }, [delayBtn, nowBtn]));
+    var testUrl = SHL.externalTestUrl(state.settings.server);
+    box.appendChild(el('div', {
+      class: 'shl-hint',
+      text: '外链测试：分别点下面两个按钮，看是否在系统默认浏览器打开 ' + testUrl + '（只打开地址本身，不带 Token），' +
+        '把结果连同诊断信息一起反馈。',
+    }));
+    box.appendChild(el('div', { class: 'shl-row' }, [
+      el('a', {
+        class: 'shl-link-btn', href: testUrl, target: '_blank', rel: 'noopener noreferrer', text: '测试 <a> 打开浏览器',
+        onclick: function () { diag.anchorClicks++; },
+      }),
+      el('button', { text: '测试 window.open', onclick: function () { testWindowOpen(testUrl); } }),
+    ]));
     box.appendChild(out);
     root.diag = { delayBtn: delayBtn, nowBtn: nowBtn, out: out };
     paintDiagnostics();
   }
 
   // 只更新诊断区块，不整页重绘，避免冲掉设置页里尚未保存的输入
+  function testWindowOpen(url) {
+    var res;
+    try { res = SHL.windowOpenOutcome(win.open(url, '_blank', 'noopener,noreferrer'), null); } catch (e) {
+      res = SHL.windowOpenOutcome(undefined, e);
+    }
+    diag.windowOpen = res;
+    toast('window.open 返回 ' + res.returnType + (res.errorName ? '（' + res.errorName + '）' : '') +
+      '；noopener 时返回 null 属正常，请以浏览器是否打开为准', 4000);
+  }
+
   function paintDiagnostics() {
     var d = root.diag;
     if (!d) return;
-    var busy = diag.countdown > 0;
+    var busy = diag.countdown > 0 || diag.busy;
     d.delayBtn.textContent = busy ? diag.countdown + ' 秒后采集：请立即切到飞书原生贴纸 Tab' : '3 秒后采集并复制';
     d.delayBtn.disabled = busy;
     d.nowBtn.disabled = busy;
@@ -2546,7 +3052,7 @@ function stickerhubLarkBoot(win, doc) {
   }
 
   function runDiagnostics(delaySec) {
-    if (diag.countdown > 0) return;
+    if (diag.countdown > 0 || diag.busy) return;
     if (!delaySec) { finishDiagnostics(); return; }
     diag.countdown = delaySec;
     toast('请立即切到飞书原生贴纸 Tab', delaySec * 1000);
@@ -2561,7 +3067,7 @@ function stickerhubLarkBoot(win, doc) {
     }, 1000);
   }
 
-  function diagnosticsText() {
+  function diagnosticsText(runtime) {
     var editor = currentEditor();
     var status = 'no-editor';
     if (editor) {
@@ -2578,17 +3084,39 @@ function stickerhubLarkBoot(win, doc) {
       areaRects: chatAreas().map(SHL.rectOf),
       emojiButton: emojiButtonForDiag(),
       attached: Boolean(root.att && SHL.isAttached(root.att)),
+      nativeClick: state.nativeClick || null,
+      now: Date.now(),
+      runtimeProbe: runtime || null,
     });
     return JSON.stringify(report, null, 2);
   }
 
+  function runtimeProbe() {
+    var storage = null;
+    try { storage = win.localStorage; } catch (e) { storage = null; }
+    try {
+      return SHL.runRuntimeProbe({
+        win: win, doc: doc, storage: storage, windowOpen: diag.windowOpen, anchorClicks: diag.anchorClicks,
+      }).catch(function () { return { error: 'section_failed' }; });
+    } catch (e) { return Promise.resolve({ error: 'section_failed' }); }
+  }
+
   function finishDiagnostics() {
-    var text;
-    try { text = diagnosticsText(); } catch (e) {
-      paintDiagnostics();
-      toast('采集失败：' + String((e && e.message) || e), 4000);
-      return;
-    }
+    diag.busy = true;
+    paintDiagnostics();
+    runtimeProbe().then(function (runtime) {
+      diag.busy = false;
+      var text;
+      try { text = diagnosticsText(runtime); } catch (e) {
+        paintDiagnostics();
+        toast('采集失败：' + String((e && e.message) || e), 4000);
+        return;
+      }
+      copyDiagnostics(text);
+    });
+  }
+
+  function copyDiagnostics(text) {
     var pending;
     try { pending = win.navigator.clipboard.writeText(text); } catch (e) { pending = Promise.reject(e); }
     Promise.resolve(pending).then(function () {
