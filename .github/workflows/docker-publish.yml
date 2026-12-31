@@ -73,7 +73,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          files=(dist/stickerhub-lark-sidebar-*.tar.gz dist/stickerhub-lark-sidebar-*.tar.gz.sha256)
+          files=(
+            dist/stickerhub-lark-sidebar-*.tar.gz
+            dist/stickerhub-lark-sidebar-*.tar.gz.sha256
+            dist/manifest.json
+          )
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
           else
