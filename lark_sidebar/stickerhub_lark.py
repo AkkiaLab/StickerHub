@@ -12,9 +12,13 @@ MIT License, Copyright (c) 2026 Juns. https://github.com/Juns-g/lark-inline-emoj
   python3 stickerhub_lark.py install [--server https://sticker.example.com]
   python3 stickerhub_lark.py reinject      # 飞书更新后按上次的设置重新注入
   python3 stickerhub_lark.py restore       # 还原原版 lark-api.asar
+  python3 stickerhub_lark.py watch install|status|uninstall
+                                            # 可选：飞书升级导致补丁失效时弹系统通知提醒重注
 通用选项：--app /Applications/Lark.app  --no-restart  --dry-run
+install / reinject 加 --watch 时注入成功后顺带启用升级提醒。
 
-只依赖 Python 3 标准库，不修改 Contents/Info.plist。
+只依赖 Python 3 标准库，不修改 Contents/Info.plist。升级提醒是只读的 LaunchAgent：
+只读取飞书 App 判断补丁是否还在，不会自动重注或修改飞书。
 """
 
 from __future__ import annotations
@@ -34,10 +38,11 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-VERSION = "1.4.2"
+VERSION = "1.5.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_JS = os.path.join(HERE, "sidebar.js")
 DEFAULT_HOME = os.path.expanduser("~/.stickerhub-lark")
+DEFAULT_LAUNCH_AGENTS = os.path.expanduser("~/Library/LaunchAgents")
 
 BLOCK_SIZE = 4 * 1024 * 1024
 MARKER_START = b"/* STICKERHUB_LARK_START */"
@@ -555,6 +560,9 @@ class Options:
     home: str = DEFAULT_HOME
     no_restart: bool = False
     dry_run: bool = False
+    action: str | None = None
+    watch: bool = False
+    launch_agents_dir: str = DEFAULT_LAUNCH_AGENTS
 
 
 def _read(path: str) -> bytes:
@@ -799,17 +807,259 @@ def cmd_restore(opts: Options) -> str:
     return "restored"
 
 
+# ---------------------------------------------------------------- upgrade reminder (LaunchAgent)
+
+WATCH_LABEL = "io.github.akkialab.stickerhub-lark-watch"
+WATCH_ACTIONS = ("install", "status", "uninstall", "check")
+# 兜底的定时检查间隔（秒）；Info.plist 变化时 launchd 也会立即触发一次
+WATCH_INTERVAL = 6 * 3600
+WATCH_THROTTLE = 60
+NOTIFY_TITLE = "StickerHub 飞书贴纸"
+
+
+def watch_plist_path(launch_agents_dir: str) -> str:
+    return os.path.join(launch_agents_dir, WATCH_LABEL + ".plist")
+
+
+def watch_python() -> str:
+    """LaunchAgent 使用的解释器：优先系统自带 /usr/bin/python3，路径不随 Python 升级变化。"""
+    return "/usr/bin/python3" if os.path.isfile("/usr/bin/python3") else sys.executable
+
+
+def build_watch_plist(tool: str, home: str, app: str, python: str) -> bytes:
+    """生成升级提醒 LaunchAgent 的 plist。
+
+    只运行 ``watch check``（只读检查）；监听 Info.plist 变化并定时兜底，不常驻、不写飞书 App。
+    """
+    args = [python, tool, "watch", "check", "--app", app]
+    if home != DEFAULT_HOME:
+        args += ["--home", home]
+    doc = {
+        "Label": WATCH_LABEL,
+        "ProgramArguments": args,
+        "WatchPaths": [os.path.join(app, "Contents/Info.plist")],
+        "StartInterval": WATCH_INTERVAL,
+        "RunAtLoad": True,
+        "ThrottleInterval": WATCH_THROTTLE,
+        "ProcessType": "Background",
+        "LowPriorityIO": True,
+        "Nice": 10,
+    }
+    return plistlib.dumps(doc, sort_keys=False)
+
+
+def watch_state_file(home: str) -> str:
+    return os.path.join(home, "watch.json")
+
+
+def load_watch_state(home: str) -> dict:
+    try:
+        with open(watch_state_file(home), encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_watch_state(home: str, state: dict) -> None:
+    os.makedirs(home, mode=0o700, exist_ok=True)
+    tmp = watch_state_file(home) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, watch_state_file(home))
+
+
+def launchctl(args: list[str]) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["launchctl", *args], capture_output=True, text=True, timeout=30, check=False
+    )
+
+
+def notify(title: str, message: str) -> bool:
+    """发送 macOS 系统通知；文本经 argv 传入 AppleScript，不拼接进脚本源码。"""
+    if not is_macos():
+        return False
+    try:
+        result = subprocess.run(
+            [
+                "osascript",
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                title,
+                message,
+            ],
+            capture_output=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
+def _gui_domain() -> str:
+    return f"gui/{os.getuid()}"
+
+
+def watch_check(opts: Options) -> str:
+    """只读检查一次：已安装侧边栏但当前 asar 不含标记时提醒重注，同一飞书版本只提醒一次。
+
+    只读取 Info.plist、可执行文件与 lark-api.asar，唯一的写入是 ~/.stickerhub-lark/watch.json。
+    """
+    home = Home(opts.home)
+    state = home.load_state()
+    watch = load_watch_state(opts.home)
+    now = datetime.datetime.now().isoformat(timespec="seconds")
+    result = "ok"
+    try:
+        if not state.get("installed"):
+            result = "not-installed"
+        else:
+            lark = locate(target_app(opts, state))
+            js = injected_js(_read(lark.asar)) or b""
+            if MARKER_START in js:
+                watch["notifiedKey"] = ""
+                result = "patched"
+            elif watch.get("notifiedKey") == lark.key:
+                result = "already-notified"
+            else:
+                tool = state.get("toolPath") or os.path.abspath(__file__)
+                sent = notify(
+                    NOTIFY_TITLE,
+                    f"飞书已更新到 {lark.version}，贴纸补丁已失效。"
+                    f"请在终端执行 python3 {tool} reinject 重新注入。",
+                )
+                if sent:
+                    watch["notifiedKey"] = lark.key
+                result = "notified" if sent else "notify-failed"
+    except (CliError, OSError, ValueError, KeyError, struct.error):
+        # 飞书正在更新（文件写到一半）或 App 被移走时静默跳过，下次触发再检查
+        result = "unreadable"
+    watch.update({"lastCheckAt": now, "lastResult": result})
+    save_watch_state(opts.home, watch)
+    return result
+
+
+def watch_install(opts: Options) -> str:
+    if not is_macos():
+        raise CliError("升级提醒基于 macOS LaunchAgent，只支持 macOS")
+    state = Home(opts.home).load_state()
+    lark = locate(target_app(opts, state))
+    tool = os.path.abspath(__file__)
+    plist = build_watch_plist(tool, opts.home, lark.app, watch_python())
+    path = watch_plist_path(opts.launch_agents_dir)
+    if opts.dry_run:
+        print(f"dry-run：将写入 {path} 并加载 LaunchAgent，未改动任何文件")
+        return "dry-run"
+    os.makedirs(opts.launch_agents_dir, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as f:
+        f.write(plist)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    launchctl(["bootout", f"{_gui_domain()}/{WATCH_LABEL}"])
+    result = launchctl(["bootstrap", _gui_domain(), path])
+    if result.returncode != 0:
+        raise CliError(
+            f"已写入 {path}，但 launchctl 加载失败：{(result.stderr or '').strip()}。"
+            f"可稍后执行 launchctl bootstrap {_gui_domain()} {shell_quote(path)}"
+        )
+    print(f"已启用飞书升级提醒（LaunchAgent {WATCH_LABEL}）：{path}")
+    print(
+        "飞书更新导致贴纸补丁失效时会弹出系统通知提醒重注；只读检查，不会自动修改飞书。"
+        f"关闭：python3 {shell_quote(tool)} watch uninstall"
+    )
+    return "installed"
+
+
+def watch_uninstall(opts: Options) -> str:
+    path = watch_plist_path(opts.launch_agents_dir)
+    exists = os.path.isfile(path)
+    if opts.dry_run:
+        print(f"dry-run：将卸载 LaunchAgent {WATCH_LABEL}" + (f" 并删除 {path}" if exists else ""))
+        return "dry-run"
+    if is_macos():
+        launchctl(["bootout", f"{_gui_domain()}/{WATCH_LABEL}"])
+    if exists:
+        os.remove(path)
+        print(f"已关闭飞书升级提醒并删除 {path}")
+        return "uninstalled"
+    print("未启用飞书升级提醒，无需卸载")
+    return "noop"
+
+
+def watch_status(opts: Options) -> dict:
+    path = watch_plist_path(opts.launch_agents_dir)
+    plist: dict = {}
+    if os.path.isfile(path):
+        try:
+            with open(path, "rb") as f:
+                plist = plistlib.load(f)
+        except (OSError, plistlib.InvalidFileException, ValueError):
+            plist = {}
+    args = plist.get("ProgramArguments") or []
+    tool = args[1] if len(args) > 1 else None
+    loaded = None
+    if is_macos():
+        loaded = launchctl(["print", f"{_gui_domain()}/{WATCH_LABEL}"]).returncode == 0
+    watch = load_watch_state(opts.home)
+    result = {
+        "enabled": os.path.isfile(path),
+        "plist": path if os.path.isfile(path) else None,
+        "loaded": loaded,
+        "toolPath": tool,
+        "toolExists": bool(tool) and os.path.isfile(tool),
+        "lastCheckAt": watch.get("lastCheckAt"),
+        "lastResult": watch.get("lastResult"),
+    }
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return result
+
+
+def cmd_watch(opts: Options) -> object:
+    handlers = {
+        "install": watch_install,
+        "status": watch_status,
+        "uninstall": watch_uninstall,
+        "check": watch_check,
+    }
+    if opts.action not in handlers:
+        raise CliError("用法：watch install|status|uninstall|check")
+    return handlers[opts.action](opts)
+
+
+def _install_with_watch(inject_cmd):
+    def run(opts: Options) -> str:
+        result = inject_cmd(opts)
+        if opts.watch and result == "injected":
+            watch_install(opts)
+        return result
+
+    return run
+
+
 COMMANDS = {
     "status": cmd_status,
-    "install": cmd_install,
-    "reinject": cmd_reinject,
+    "install": _install_with_watch(cmd_install),
+    "reinject": _install_with_watch(cmd_reinject),
     "restore": cmd_restore,
+    "watch": cmd_watch,
 }
 
 
 def parse_args(argv: list[str] | None = None) -> tuple[str, Options]:
     parser = argparse.ArgumentParser(description="StickerHub 飞书 macOS 侧边栏注入工具")
     parser.add_argument("command", choices=sorted(COMMANDS))
+    parser.add_argument(
+        "action",
+        nargs="?",
+        choices=WATCH_ACTIONS,
+        help="watch 的子命令：install 启用升级提醒、status 查看、uninstall 关闭、check 检查一次",
+    )
     parser.add_argument(
         "--app",
         help="飞书 App 路径；默认沿用上次安装的 App，首次安装时自动探测 /Applications/Lark.app 等",
@@ -819,10 +1069,22 @@ def parse_args(argv: list[str] | None = None) -> tuple[str, Options]:
     )
     parser.add_argument("--js", help="侧边栏脚本路径，默认同目录 sidebar.js")
     parser.add_argument("--home", default=DEFAULT_HOME, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--launch-agents-dir", default=DEFAULT_LAUNCH_AGENTS, help=argparse.SUPPRESS
+    )
+    parser.add_argument(
+        "--watch",
+        action="store_true",
+        help="install / reinject 成功后启用飞书升级提醒（只读 LaunchAgent，可用 watch uninstall 关闭）",
+    )
     parser.add_argument("--no-restart", action="store_true", help="不自动退出/重启飞书")
     parser.add_argument("--dry-run", action="store_true", help="只检查，不写入任何文件")
     parser.add_argument("--version", action="version", version=VERSION)
     ns = parser.parse_args(argv)
+    if ns.command == "watch" and not ns.action:
+        parser.error("watch 需要子命令：install、status、uninstall 或 check")
+    if ns.command != "watch" and ns.action:
+        parser.error(f"{ns.command} 不接受子命令 {ns.action}")
     return ns.command, Options(
         app=ns.app,
         server=ns.server,
@@ -830,6 +1092,9 @@ def parse_args(argv: list[str] | None = None) -> tuple[str, Options]:
         home=ns.home,
         no_restart=ns.no_restart,
         dry_run=ns.dry_run,
+        action=ns.action,
+        watch=ns.watch,
+        launch_agents_dir=ns.launch_agents_dir,
     )
 
 

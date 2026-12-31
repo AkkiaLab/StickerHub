@@ -632,3 +632,209 @@ def test_reinject_refuses_to_downgrade_with_older_tool(env) -> None:
         lark.cmd_reinject(opts(app, home))
     # install 允许显式降级覆盖，只提示
     assert lark.cmd_install(opts(app, home)) == "injected"
+
+
+# ---------------------------------------------------------------- upgrade reminder (watch)
+
+
+@pytest.fixture(name="watch_env")
+def _watch_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    app = make_app(tmp_path)
+    home = tmp_path / "home"
+    agents = tmp_path / "LaunchAgents"
+    calls: dict[str, list] = {"launchctl": [], "notify": []}
+
+    def fake_launchctl(args):
+        calls["launchctl"].append(args)
+        return subprocess.CompletedProcess(args, 0, "", "")
+
+    def fake_notify(title, message):
+        calls["notify"].append((title, message))
+        return True
+
+    monkeypatch.setattr(lark, "is_macos", lambda: True)
+    monkeypatch.setattr(lark, "launchctl", fake_launchctl)
+    monkeypatch.setattr(lark, "notify", fake_notify)
+    monkeypatch.setattr(lark, "quit_lark", lambda: None)
+    monkeypatch.setattr(lark, "open_lark", lambda _app: None)
+    monkeypatch.setattr(lark, "has_quarantine", lambda _path: False)
+    monkeypatch.setattr(lark, "codesign_ok", lambda _app: None)
+    return app, home, agents, calls
+
+
+def watch_opts(app: Path, home: Path, agents: Path, action: str, **kwargs) -> "lark.Options":
+    return lark.Options(
+        app=str(app),
+        home=str(home),
+        no_restart=True,
+        action=action,
+        launch_agents_dir=str(agents),
+        **kwargs,
+    )
+
+
+def simulate_lark_update(app: Path, version: str = "148.0.0.1") -> None:
+    """飞书自更新：换掉 Info.plist / 可执行文件并带来一份未注入的新 asar。"""
+    shutil.rmtree(app)
+    make_app(app.parent, version=version)
+
+
+def test_watch_plist_is_readonly_check_with_triggers(tmp_path: Path) -> None:
+    raw = lark.build_watch_plist(
+        "/x/stickerhub_lark.py", lark.DEFAULT_HOME, "/Applications/Lark.app", "/usr/bin/python3"
+    )
+    doc = plistlib.loads(raw)
+    assert doc["Label"] == lark.WATCH_LABEL
+    assert doc["ProgramArguments"] == [
+        "/usr/bin/python3",
+        "/x/stickerhub_lark.py",
+        "watch",
+        "check",
+        "--app",
+        "/Applications/Lark.app",
+    ]
+    assert doc["WatchPaths"] == ["/Applications/Lark.app/Contents/Info.plist"]
+    assert doc["StartInterval"] == lark.WATCH_INTERVAL and doc["RunAtLoad"] is True
+    assert "KeepAlive" not in doc
+    custom = plistlib.loads(
+        lark.build_watch_plist("/x/t.py", str(tmp_path / "h"), "/A.app", "/usr/bin/python3")
+    )
+    assert custom["ProgramArguments"][-2:] == ["--home", str(tmp_path / "h")]
+
+
+def test_watch_install_status_uninstall(watch_env, capsys) -> None:
+    app, home, agents, calls = watch_env
+    asar_before = asar_path(app).read_bytes()
+    assert lark.watch_install(watch_opts(app, home, agents, "install")) == "installed"
+    plist_file = agents / f"{lark.WATCH_LABEL}.plist"
+    doc = plistlib.loads(plist_file.read_bytes())
+    assert doc["ProgramArguments"][2:4] == ["watch", "check"]
+    assert doc["ProgramArguments"][1] == str(ROOT / "lark_sidebar" / "stickerhub_lark.py")
+    assert [c[0] for c in calls["launchctl"]] == ["bootout", "bootstrap"]
+    assert calls["launchctl"][1][2] == str(plist_file)
+    # 启用提醒不改动飞书 App
+    assert asar_path(app).read_bytes() == asar_before
+
+    capsys.readouterr()
+    status = lark.watch_status(watch_opts(app, home, agents, "status"))
+    assert status["enabled"] is True and status["loaded"] is True and status["toolExists"]
+
+    assert lark.watch_uninstall(watch_opts(app, home, agents, "uninstall")) == "uninstalled"
+    assert not plist_file.exists()
+    assert calls["launchctl"][-1][0] == "bootout"
+    assert lark.watch_uninstall(watch_opts(app, home, agents, "uninstall")) == "noop"
+
+
+def test_watch_install_dry_run_and_non_macos(watch_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, home, agents, calls = watch_env
+    assert lark.watch_install(watch_opts(app, home, agents, "install", dry_run=True)) == "dry-run"
+    assert not agents.exists() and not calls["launchctl"]
+    monkeypatch.setattr(lark, "is_macos", lambda: False)
+    with pytest.raises(lark.CliError, match="只支持 macOS"):
+        lark.watch_install(watch_opts(app, home, agents, "install"))
+
+
+def test_watch_install_reports_launchctl_failure(
+    watch_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, home, agents, _ = watch_env
+    monkeypatch.setattr(
+        lark,
+        "launchctl",
+        lambda args: subprocess.CompletedProcess(args, 5, "", "Bootstrap failed: 5"),
+    )
+    with pytest.raises(lark.CliError, match="launchctl 加载失败"):
+        lark.watch_install(watch_opts(app, home, agents, "install"))
+
+
+def test_watch_check_notifies_once_per_lark_version(watch_env) -> None:
+    app, home, agents, calls = watch_env
+    check = watch_opts(app, home, agents, "check")
+    assert lark.watch_check(check) == "not-installed"
+
+    lark.cmd_install(opts(app, home))
+    assert lark.watch_check(check) == "patched"
+    assert not calls["notify"]
+
+    simulate_lark_update(app)
+    before = asar_path(app).read_bytes()
+    assert lark.watch_check(check) == "notified"
+    assert len(calls["notify"]) == 1
+    title, message = calls["notify"][0]
+    assert title == lark.NOTIFY_TITLE and "148.0.0.1" in message and "reinject" in message
+    # 只读：检查与提醒都不改动飞书 App
+    assert asar_path(app).read_bytes() == before
+    assert lark.watch_check(check) == "already-notified"
+    assert len(calls["notify"]) == 1
+
+    # 重注后清除去重记录，下次飞书更新再提醒
+    lark.cmd_reinject(opts(app, home))
+    assert lark.watch_check(check) == "patched"
+    simulate_lark_update(app, version="149.0.0.1")
+    assert lark.watch_check(check) == "notified"
+    assert len(calls["notify"]) == 2
+    state = json.loads((home / "watch.json").read_text())
+    assert state["lastResult"] == "notified" and state["lastCheckAt"]
+
+
+def test_watch_check_retries_when_notification_fails(
+    watch_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, home, agents, _ = watch_env
+    lark.cmd_install(opts(app, home))
+    simulate_lark_update(app)
+    monkeypatch.setattr(lark, "notify", lambda _t, _m: False)
+    check = watch_opts(app, home, agents, "check")
+    assert lark.watch_check(check) == "notify-failed"
+    monkeypatch.setattr(lark, "notify", lambda _t, _m: True)
+    assert lark.watch_check(check) == "notified"
+
+
+def test_watch_check_skips_after_restore_and_unreadable_asar(watch_env) -> None:
+    app, home, agents, calls = watch_env
+    check = watch_opts(app, home, agents, "check")
+    lark.cmd_install(opts(app, home))
+    asar_path(app).write_bytes(b"half-written")
+    assert lark.watch_check(check) == "unreadable"
+    shutil.rmtree(app)
+    assert lark.watch_check(check) == "unreadable"
+    make_app(app.parent)
+    lark.cmd_install(opts(app, home))
+    lark.cmd_restore(opts(app, home))
+    assert lark.watch_check(check) == "not-installed"
+    assert not calls["notify"]
+
+
+def test_install_with_watch_flag_enables_reminder(watch_env) -> None:
+    app, home, agents, _ = watch_env
+    install = lark.COMMANDS["install"]
+    assert install(watch_opts(app, home, agents, None, dry_run=True, watch=True)) == "dry-run"
+    assert not (agents / f"{lark.WATCH_LABEL}.plist").exists()
+    assert install(watch_opts(app, home, agents, None, watch=True)) == "injected"
+    assert (agents / f"{lark.WATCH_LABEL}.plist").is_file()
+
+
+def test_parse_args_watch_actions(capsys) -> None:
+    command, parsed = lark.parse_args(["watch", "status"])
+    assert command == "watch" and parsed.action == "status"
+    command, parsed = lark.parse_args(["install", "--watch"])
+    assert command == "install" and parsed.watch is True and parsed.action is None
+    for argv in (["watch"], ["install", "status"], ["watch", "bogus"]):
+        with pytest.raises(SystemExit):
+            lark.parse_args(argv)
+    capsys.readouterr()
+
+
+def test_notify_passes_text_as_arguments(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen = {}
+
+    def fake_run(cmd, **_kwargs):
+        seen["cmd"] = cmd
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(lark, "is_macos", lambda: True)
+    monkeypatch.setattr(lark.subprocess, "run", fake_run)
+    message = 'a" & do shell script "x'
+    assert lark.notify("t", message) is True
+    assert seen["cmd"][-2:] == ["t", message]
+    assert all(message not in part for part in seen["cmd"][:-2])

@@ -3,10 +3,12 @@
 #
 # 用法（在 Mac 本机终端执行，<后端地址> 为 StickerHub Web 控制台的访问地址）：
 #   curl -fsSL <后端地址>/api/lark-sidebar/install.sh | sh -s -- --server <后端地址>
-# --server 之后的参数原样传给 `stickerhub_lark.py install`（如 --app、--no-restart、--dry-run）。
+# --server 之后的参数原样传给 `stickerhub_lark.py install`（如 --app、--no-restart、--dry-run，
+# 或 --watch 同时启用只读的飞书升级提醒）。
 #
 # 补丁包解压到 ~/.stickerhub-lark/app/，之后可直接执行：
 #   python3 ~/.stickerhub-lark/app/stickerhub_lark.py reinject|restore|status
+#   python3 ~/.stickerhub-lark/app/stickerhub_lark.py watch install|status|uninstall
 set -eu
 # 兼容 macOS /bin/sh（bash 3.2 POSIX 模式）：变量一律写成 ${NAME}，否则紧跟的中文等多字节字符
 # 会被当作变量名的一部分（如 "v$VERSION…" 报 unbound variable）；也不在 $(...) 中使用 heredoc。
