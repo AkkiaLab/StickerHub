@@ -298,13 +298,56 @@ var SHL = (function () {
   }
 
   /*
-   * 从飞书原生贴纸格（.sticker-img-wrapper）读取再次发送所需的信息（只读 React Fiber 的 props）：
-   * 从格子最近的 Fiber 起向上至多 NATIVE_FIBER_DEPTH 层，取第一个形如贴纸的 props 值
-   * （含 image.origin.key / image.key，或自身即图片对象 origin.key），返回 { key, width, height, preview }。
-   * 小黄脸 Emoji 没有图片 key，不会被识别；读不到时返回 null（不记录）。
+   * 从飞书原生贴纸格（.sticker-img-wrapper）读取再次发送所需的信息（只读 React Fiber 的 props）。
+   * 归属必须可确认，否则返回 null（不记录，不影响原生发送）：
+   * - 只在 FiberRoot.current 已提交的树里（child/sibling 遍历，不用 DOM 上可能过期的 Fiber 指针和 return 指针）
+   *   找 stateNode 正好是该格子的宿主 Fiber，避免 DOM 已显示 B、旧 Fiber 仍是 A 时把 A 记成 B；
+   * - 只看从该宿主 Fiber 向上、到第一个包含其他贴纸格的宿主节点（即贴纸列表容器）为止的 Fiber，
+   *   至多 NATIVE_FIBER_DEPTH 层，不会读到列表或别的格子的数据；
+   * - 取最近一层形如贴纸的 props 值（含 image.origin.key / image.key，或自身即图片对象 origin.key），
+   *   同一层出现多个不同 key 时视为无法确认。
+   * 小黄脸 Emoji 没有图片 key，不会被识别。
    */
   var NATIVE_FIBER_DEPTH = 15;
   var NATIVE_STICKER_SEL = '.sticker-img-wrapper';
+
+  // 在已提交树中找 stateNode === el 的宿主 Fiber，返回根到它的路径；找不到、不唯一或遍历不完整时返回 null
+  function hostPathOf(root, el, limit) {
+    if (!root || !el) return null;
+    var max = limit || FIBER_SCAN_LIMIT;
+    var path = [root];
+    var hit = null;
+    var node = root;
+    var visited = 0;
+    while (node && visited < max) {
+      visited++;
+      if (node.tag === 5 && node.stateNode === el) {
+        if (hit) return null;
+        hit = path.slice();
+      }
+      if (node.child) {
+        node = node.child;
+        path.push(node);
+        continue;
+      }
+      node = null;
+      while (path.length) {
+        var cur = path.pop();
+        if (cur === root) break;
+        if (cur.sibling) {
+          node = cur.sibling;
+          path.push(node);
+          break;
+        }
+      }
+    }
+    if (node) return null;
+    return hit;
+  }
+
+  function cellCount(host) {
+    try { return host.querySelectorAll(NATIVE_STICKER_SEL).length; } catch (e) { return Infinity; }
+  }
 
   function stickerImageOf(value) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
@@ -326,26 +369,41 @@ var SHL = (function () {
     return '';
   }
 
-  function nativeStickerFromFiber(fiber, domPreview) {
-    var node = fiber;
-    for (var d = 0; node && d < NATIVE_FIBER_DEPTH; d++, node = node.return) {
-      var mp = node.memoizedProps;
-      if (!mp || typeof mp !== 'object') continue;
-      var candidates = [mp];
-      var keys;
-      try { keys = Object.keys(mp); } catch (e) { keys = []; }
-      keys.forEach(function (k) { if (k !== 'children') candidates.push(mp[k]); });
-      for (var i = 0; i < candidates.length; i++) {
-        var found = stickerImageOf(candidates[i]);
-        if (!found) continue;
-        var thumb = found.image.thumbnail && typeof found.image.thumbnail === 'object' ? found.image.thumbnail : {};
-        return nativeRecent({
-          key: found.key,
-          width: found.origin.width || found.image.width,
-          height: found.origin.height || found.image.height,
-          preview: firstHttpUrl(thumb.urls) || firstHttpUrl(found.origin.urls) || safePreview(domPreview),
-        });
-      }
+  // 某个 Fiber 的 props 里形如贴纸的值：唯一 key 时返回它，多个不同 key 时返回 'ambiguous'，没有时返回 null
+  function stickerInProps(mp) {
+    if (!mp || typeof mp !== 'object') return null;
+    var candidates = [mp];
+    var keys;
+    try { keys = Object.keys(mp); } catch (e) { keys = []; }
+    keys.forEach(function (k) { if (k !== 'children') candidates.push(mp[k]); });
+    var picked = null;
+    for (var i = 0; i < candidates.length; i++) {
+      var found = stickerImageOf(candidates[i]);
+      if (!found) continue;
+      if (picked && picked.key !== found.key) return 'ambiguous';
+      if (!picked) picked = found;
+    }
+    return picked;
+  }
+
+  function nativeStickerFromTree(root, cell, domPreview, options) {
+    var path = hostPathOf(root, cell, options && options.limit);
+    if (!path) return null;
+    for (var i = path.length - 1, d = 0; i >= 0 && d < NATIVE_FIBER_DEPTH; i--, d++) {
+      var node = path[i];
+      if (node.tag === 3) break;
+      // 越过贴纸列表容器（包含其他贴纸格的宿主节点）就停止：再往上的 props 不再只属于这个格子
+      if (node.tag === 5 && node.stateNode !== cell && cellCount(node.stateNode) > 1) break;
+      var found = stickerInProps(node.memoizedProps);
+      if (found === 'ambiguous') return null;
+      if (!found) continue;
+      var thumb = found.image.thumbnail && typeof found.image.thumbnail === 'object' ? found.image.thumbnail : {};
+      return nativeRecent({
+        key: found.key,
+        width: found.origin.width || found.image.width,
+        height: found.origin.height || found.image.height,
+        preview: firstHttpUrl(thumb.urls) || firstHttpUrl(found.origin.urls) || safePreview(domPreview),
+      });
     }
     return null;
   }
@@ -1398,7 +1456,9 @@ var SHL = (function () {
       'padding:6px 8px;align-content:start}',
       '.shl-overlay .shl-cell{aspect-ratio:1;padding:4px;position:relative}',
       '.shl-overlay .shl-cell img{width:100%;height:100%;object-fit:contain}',
-      '.shl-overlay .shl-cell .shl-ph{font-size:22px;color:var(--text-caption,#646a73)}',
+      '.shl-overlay .shl-cell .shl-ph{display:flex;flex-direction:column;align-items:center;justify-content:center;',
+      'width:100%;height:100%;font-size:22px;line-height:1.1;color:var(--text-caption,#646a73)}',
+      '.shl-overlay .shl-cell .shl-ph-text{font-size:10px;margin-top:2px}',
       '.shl-overlay .shl-cell .shl-remove{display:none;position:absolute;top:0;right:0;z-index:1;width:16px;height:16px;',
       'border-radius:8px;font-size:12px;line-height:16px;text-align:center;cursor:pointer;',
       'color:var(--icon-n2,#646a73);background:var(--bg-float,#fff);',
@@ -1534,7 +1594,7 @@ var SHL = (function () {
     nativeRecent: nativeRecent,
     resolveRecent: resolveRecent,
     closeAfterSendEnabled: closeAfterSendEnabled,
-    nativeStickerFromFiber: nativeStickerFromFiber,
+    nativeStickerFromTree: nativeStickerFromTree,
     buildNativeStickerPayload: buildNativeStickerPayload,
     NATIVE_STICKER_SEL: NATIVE_STICKER_SEL,
     RECENT_MAX: RECENT_MAX,
@@ -1819,7 +1879,8 @@ function stickerhubLarkBoot(win, doc) {
     var entry = null;
     try {
       var image = cell.querySelector && cell.querySelector('img');
-      entry = SHL.nativeStickerFromFiber(SHL.nearestFiber(cell), image ? image.currentSrc || image.src : '');
+      var treeRoot = SHL.currentRootOf(SHL.nearestFiber(cell));
+      entry = SHL.nativeStickerFromTree(treeRoot, cell, image ? image.currentSrc || image.src : '');
     } catch (e) { entry = null; }
     if (!entry) return;
     state.recentStore = { fp: fp, list: SHL.pushRecentEntry(recentList(), entry) };
@@ -2241,9 +2302,17 @@ function stickerhubLarkBoot(win, doc) {
     return node;
   }
 
-  // 飞书原生贴纸的预览图：地址缺失或已过期时换成占位图标（不触发同步刷新）
+  var NATIVE_PREVIEW_HINT = '这张飞书原生贴纸的预览图已失效，点击仍会发送原来那张贴纸。\n' +
+    '在飞书原生面板（❤️ 收藏或原生贴纸包）里再发送一次这张贴纸，即可刷新预览；不需要的记录可点右上角 × 移除。';
+
+  // 飞书原生贴纸的预览图：地址缺失或已过期时换成「预览失效」占位（带悬停说明，不触发同步刷新）
   function nativeImg(src) {
-    var ph = function () { return el('span', { class: 'shl-ph', text: '🖼' }); };
+    var ph = function () {
+      return el('span', { class: 'shl-ph', title: NATIVE_PREVIEW_HINT }, [
+        el('span', { text: '🖼' }),
+        el('span', { class: 'shl-ph-text', text: '预览失效' }),
+      ]);
+    };
     if (!src) return ph();
     var node = el('img', { alt: '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });
     node.addEventListener('error', function () {
