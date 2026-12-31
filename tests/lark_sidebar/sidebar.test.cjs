@@ -596,7 +596,7 @@ test('diagnostics walks up from the native sticker grid with node summaries', ()
 });
 
 test('ancestor chain is capped and class names are truncated', () => {
-  let node = fakeEl('div', { class: 'leaf ' + 'x'.repeat(300) });
+  let node = fakeEl('div', { class: 'leaf ' + Array.from({ length: 40 }, (_, i) => 'cls' + i).join(' ') });
   for (let i = 0; i < 20; i++) node = fakeEl('div', { class: 'lvl' + i }, [node]);
   let leaf = node;
   while (leaf.children.length) leaf = leaf.children[0];
@@ -1601,7 +1601,7 @@ test('native lookup reports why a click was not recorded with the same verdict a
   assert.deepEqual([r.reason, r.hasRoot, r.hasPath, r.depth, r.found], ['outer_host', true, true, 1, null]);
   const trace = {};
   assert.equal(SHL.nativeStickerFromTree(hostRoot, cell, '', { trace }), null);
-  assert.deepEqual(trace, { reason: 'outer_host', hasRoot: true, hasPath: true, depth: 1 });
+  assert.deepEqual(trace, { reason: 'outer_host', hasRoot: true, hasPath: true });
   assert.equal(SHL.nativeStickerLookup(null, cell).reason, 'no_root');
   assert.equal(SHL.nativeStickerLookup(hostRoot, cellDom('gone')).reason, 'no_path');
   const okTrace = {};
@@ -1636,7 +1636,7 @@ test('nativeStickerProbe walks 15 committed fibers past outer hosts and only out
   assert.equal(probe.samples.length, 2); // 只取前 2 个样本
   const s0 = probe.samples[0];
   assert.equal(s0.source, 'committed');
-  assert.deepEqual(s0.lookup, { stopReason: 'outer_host', hasRoot: true, hasPath: true, depth: 1, foundKey: false });
+  assert.deepEqual(s0.lookup, { stopReason: 'outer_host', hasRoot: true, hasPath: true, foundKey: false });
   assert.deepEqual(s0.chain.map((n) => [n.depth, n.tag, n.typeName, n.hostTag]), [
     [0, 5, 'div', 'div'], [1, 5, 'div', 'div'], [2, 0, 'StickerItem', ''], [3, 3, '', ''],
   ]);
@@ -1705,16 +1705,17 @@ test('image key locations mask data-like prop names and bound recursion', () => 
 
 test('native click summary only keeps selector constants, booleans and known reason codes', () => {
   const at = 1000;
+  // 只有约定的五个字段：时间、层数等其他数据一律不保存、不导出
   assert.deepEqual(SHL.summarizeNativeClick({
     matchedSelector: '.sticker-img-wrapper', hasRoot: true, hasPath: true, stopReason: 'outer_host', foundKey: false,
     depth: 1, at, key: PROBE_SECRET_KEY, preview: PROBE_SECRET_URL,
-  }, at + 4200), {
+  }), {
     matchedSelector: '.sticker-img-wrapper', hasRoot: true, hasPath: true, stopReason: 'outer_host', foundKey: false,
-    depth: 1, ageSec: 4,
   });
-  const odd = SHL.summarizeNativeClick({ matchedSelector: PROBE_SECRET_URL, stopReason: PROBE_SECRET_KEY }, 0);
-  assert.deepEqual([odd.matchedSelector, odd.stopReason, odd.ageSec], ['', 'error', null]);
-  assert.equal(SHL.summarizeNativeClick(null, 0), null);
+  const odd = SHL.summarizeNativeClick({ matchedSelector: PROBE_SECRET_URL, stopReason: PROBE_SECRET_KEY });
+  assert.deepEqual(Object.keys(odd), ['matchedSelector', 'hasRoot', 'hasPath', 'stopReason', 'foundKey']);
+  assert.deepEqual([odd.matchedSelector, odd.stopReason], ['', 'error']);
+  assert.equal(SHL.summarizeNativeClick(null), null);
   // 选择器按优先级匹配，只返回内置常量
   const target = { closest: (sel) => (sel === '[class*="sticker-item"]' ? { cell: true } : null) };
   assert.equal(SHL.matchNativeCell(target).selector, '[class*="sticker-item"]');
@@ -1730,10 +1731,12 @@ test('collectDiagnostics adds nativeStickerProbe with the last click and passes 
   const report = SHL.collectDiagnostics({
     version: '1.4.2', doc, getStyle: () => ({}), editors: [], editor: null,
     nativeClick: { matchedSelector: '.sticker-img-wrapper', stopReason: 'outer_host', hasRoot: true, hasPath: true, at: 0 },
-    now: 2000, runtimeProbe: { csp: { meta: [] } },
+    runtimeProbe: { csp: { meta: [] } },
   });
   assert.equal(report.nativeStickerProbe.samples[0].lookup.stopReason, 'outer_host');
-  assert.equal(report.nativeStickerProbe.lastClick.ageSec, 2);
+  assert.deepEqual(report.nativeStickerProbe.lastClick, {
+    matchedSelector: '.sticker-img-wrapper', hasRoot: true, hasPath: true, stopReason: 'outer_host', foundKey: false,
+  });
   assert.deepEqual(report.runtimeProbe, { csp: { meta: [] } });
   assert.ok(!JSON.stringify(report).includes(PROBE_SECRET_KEY) && !JSON.stringify(report).includes('cdn.example.test'));
   const none = SHL.collectDiagnostics({ version: '1', doc: probeDoc([]), getStyle: () => ({}), editors: [] });
@@ -1850,7 +1853,7 @@ test('external API enumeration is read-only, never calls functions and masks odd
   assert.equal(calls, 0);
   assert.ok(!JSON.stringify(out).includes('cdn.example.test'));
   const throwing = { get LarkAPI() { throw new Error('x'); } };
-  assert.equal(SHL.probeExternalApis(throwing).LarkAPI.type, 'throws');
+  assert.equal(SHL.probeExternalApis(throwing).LarkAPI.type, 'accessor'); // window 上的 getter 也不执行
 });
 
 test('external link tests only target the configured backend root or example.com, never a token', () => {
@@ -1881,6 +1884,174 @@ test('settings diagnostics wire the external link tests, async probe and native 
   assert.ok(text.includes('nativeClick: state.nativeClick') && text.includes('runtimeProbe: runtime'));
   assert.ok(!text.includes('state.settings')); // 不把后端地址与 Token 放进诊断
   const capture = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(capture.includes('{ trace: trace }') && capture.includes("'outside_popup'") && capture.includes("'no_config'"));
-  assert.ok(!/trace\.(key|preview|url)\s*=/.test(capture));
+  assert.ok(capture.includes('{ trace: lookup }') && capture.includes("'outside_popup'") && capture.includes("'no_config'"));
+  // 内存里只保存五字段摘要，查找过程的临时数据留在局部变量
+  assert.ok(/state\.nativeClick = SHL\.summarizeNativeClick\(\{[\s\S]*?\}\);/.test(capture));
+  assert.ok(!/state\.nativeClick = (lookup|trace)\b/.test(capture) && !capture.includes('Date.now()'));
+});
+
+test('probes never run getters on Fiber props or LarkAPI while enumerating', () => {
+  let calls = 0;
+  const trap = () => { calls++; return { image: { origin: { key: PROBE_SECRET_KEY } } }; };
+  const props = { data: {}, index: 1 };
+  Object.defineProperty(props, 'sticker', { get: trap, enumerable: true });
+  Object.defineProperty(props, 'imageKey', { get: () => { calls++; return PROBE_SECRET_KEY; }, enumerable: true });
+  Object.defineProperty(props.data, 'image', { get: trap, enumerable: true });
+  Object.defineProperty(props.data, '$$typeof', { get: () => { calls++; return undefined; }, enumerable: false });
+  const cell = visibleCell('sticker-img-wrapper');
+  const hostRoot = fiber(3);
+  hostRoot.stateNode = { current: hostRoot };
+  const comp = fiber(0, props);
+  comp.type = Object.defineProperty(function Item() {}, 'displayName', { get: () => { calls++; return 'X'; } });
+  const host = fiber(5, {}, cell);
+  link(hostRoot, [comp]);
+  link(comp, [host]);
+  cell['__reactFiber$probe'] = host;
+  const probe = SHL.probeNativeStickers(probeDoc([cell]), () => ({}));
+  assert.equal(calls, 0);
+  const layer = probe.samples[0].chain[1];
+  assert.deepEqual(layer.propKeys, ['data', 'index', 'sticker', 'imageKey']);
+  assert.deepEqual(layer.imageKeyLocations, [{ path: 'prop.imageKey', accessor: true }]);
+  assert.equal(layer.typeName, 'Item');
+  assert.equal(probe.samples[0].lookup.stopReason, 'host_root'); // 诊断查找只看数据属性
+  // 记录路径（非诊断）照常读取数据，行为不变
+  const plain = nativeTree([cellDom('p')], [nativeSticker('img_v3_plain', '')]);
+  assert.equal(SHL.nativeStickerLookup(plain, plain.child.child.child.stateNode).reason, 'found');
+
+  let apiCalls = 0;
+  const api = { transport: {} };
+  Object.defineProperty(api, 'openUrl', { get: () => { apiCalls++; return () => {}; }, enumerable: true });
+  Object.defineProperty(api.transport, 'shellLink', { get: () => { apiCalls++; return {}; }, enumerable: true });
+  Object.defineProperty(api.transport, 'nodeType', { get: () => { apiCalls++; return 1; } });
+  const win = { LarkAPI: api };
+  Object.defineProperty(win, 'ShellAPI', { get: () => { apiCalls++; return {}; } });
+  const out = SHL.probeExternalApis(win);
+  assert.equal(apiCalls, 0);
+  assert.deepEqual(out.LarkAPI.candidates, [
+    { path: 'LarkAPI.openUrl', type: 'accessor' }, { path: 'LarkAPI.transport.shellLink', type: 'accessor' },
+  ]);
+  assert.equal(out.ShellAPI.type, 'accessor');
+});
+
+test('class names drop tokens carrying keys, URLs or long ids in the full diagnostics JSON', () => {
+  const dirty = 'sticker-img-wrapper ' + PROBE_SECRET_KEY + ' ' + PROBE_SECRET_URL + ' bg-[url(https://x.example.test/a.png)] ' +
+    'id-12345678 css-1a2b3c _wrap_x9';
+  const cell = visibleCell(dirty);
+  const { hostRoot, host } = outerDataTree(cell);
+  host.child = null;
+  const wrapDom = hostRoot.child.child.stateNode;
+  wrapDom.className = 'sticker-wrap ' + PROBE_SECRET_URL + ' img_v2_abcdef';
+  cell['__reactFiber$probe'] = host;
+  const probe = SHL.probeNativeStickers(probeDoc([cell]), () => ({}));
+  assert.equal(probe.samples[0].cellCls, 'sticker-img-wrapper css-1a2b3c _wrap_x9');
+  assert.equal(probe.samples[0].chain[0].hostCls, 'sticker-img-wrapper css-1a2b3c _wrap_x9');
+  assert.equal(probe.samples[0].chain[1].hostCls, 'sticker-wrap');
+  const doc = { ...probeDoc([cell]), documentElement: null, body: null };
+  const report = SHL.collectDiagnostics({
+    version: '1.4.2', doc, getStyle: () => ({}), editors: [], editor: null,
+    nativeClick: { matchedSelector: '.sticker-img-wrapper', stopReason: 'outer_host', hasRoot: true, hasPath: true },
+    runtimeProbe: null,
+  });
+  const text = JSON.stringify(report);
+  for (const leak of [PROBE_SECRET_KEY, 'SECRETkey', 'cdn.example.test', 't0ps3cret', 'x.example.test', '12345678', 'img_v2_abcdef', '://']) {
+    assert.ok(!text.includes(leak), leak);
+  }
+});
+
+function consoleHarness(FunctionCtor) {
+  const forwarded = [];
+  let changes = 0;
+  const nativeConsole = {
+    log: (...a) => forwarded.push(['log', ...a]), warn: (...a) => forwarded.push(['warn', ...a]),
+    error: (...a) => forwarded.push(['error', ...a]), info: (...a) => forwarded.push(['info', ...a]),
+  };
+  const runner = SHL.createConsoleRunner({ FunctionCtor, nativeConsole, onChange: () => { changes++; }, maxLines: 6 });
+  return { runner, forwarded, changes: () => changes };
+}
+
+test('debug console shows expression results, statements, local console output and forwards to native console', async () => {
+  const h = consoleHarness();
+  await h.runner.run('1 + 2');
+  await h.runner.run('const a = { n: 1, list: [1, 2], nested: { deep: { deeper: 1 } } };\nreturn a');
+  await h.runner.run('console.log("hi", { k: 1 }); console.warn("w"); console.error(new TypeError("bad"))');
+  // maxLines = 6：只保留最近 6 行，较早的行计数丢弃
+  assert.deepEqual(h.runner.lines().map((l) => [l.level, l.text]), [
+    ['result', '← {n: 1, list: [1, 2], nested: {deep: [Object]}}'],
+    ['input', '› console.log("hi", { k: 1 }); console.warn("w"); console.error(new TypeError("bad"))'],
+    ['log', 'hi {k: 1}'],
+    ['warn', 'w'],
+    ['error', 'TypeError: bad'],
+    ['result', '← undefined'],
+  ]);
+  assert.match(h.runner.text(), /^…已丢弃较早的 3 行\n← \{n: 1/);
+  assert.deepEqual(h.forwarded.map((f) => f.slice(0, 2)), [['log', 'hi'], ['warn', 'w'], ['error', h.forwarded[2][1]]]);
+  assert.ok(h.forwarded[2][1] instanceof TypeError); // 原生 console 收到原始参数
+  assert.ok(h.changes() > 0);
+  h.runner.clear();
+  assert.deepEqual([h.runner.lines(), h.runner.text()], [[], '']);
+});
+
+test('debug console reports errors, Promise results and rejections without throwing', async () => {
+  const h = consoleHarness();
+  const texts = async (code) => { await h.runner.run(code); return h.runner.lines().map((l) => l.text).filter((t) => !t.startsWith('›')); };
+  assert.equal((await texts('throw new RangeError("nope")')).at(-1), '✖ RangeError: nope');
+  assert.deepEqual((await texts('Promise.resolve({ ok: true })')).slice(-2), ['⏳ Promise 等待中…', '← Promise 完成：{ok: true}']);
+  assert.deepEqual((await texts('Promise.reject(new Error("late"))')).slice(-2), ['⏳ Promise 等待中…', '✖ Promise 拒绝：Error: late']);
+  assert.match((await texts('return (')).at(-1), /^语法错误：SyntaxError/);
+  const before = h.runner.lines().length;
+  await h.runner.run('   '); // 空输入不产生输出
+  assert.equal(h.runner.lines().length, before);
+});
+
+test('debug console explains a CSP block on new Function instead of crashing', async () => {
+  const blocked = function () {
+    const e = new Error("Refused to evaluate a string as JavaScript because 'unsafe-eval' is not an allowed source");
+    e.name = 'EvalError';
+    throw e;
+  };
+  const h = consoleHarness(blocked);
+  await h.runner.run('1');
+  assert.equal(h.runner.lines().at(-1).text, SHL.CONSOLE_CSP_HINT);
+  assert.match(SHL.CONSOLE_CSP_HINT, /CSP[\s\S]*new Function/);
+  assert.equal(SHL.compileConsoleCode('1', blocked).cspBlocked, true);
+  assert.equal(SHL.compileConsoleCode('return (', Function).cspBlocked, false);
+});
+
+test('console formatting handles cycles, long output, special values and DOM nodes', () => {
+  const cyc = { a: 1 };
+  cyc.self = cyc;
+  assert.equal(SHL.formatConsoleValue(cyc, 1), '{a: 1, self: [Circular]}');
+  assert.equal(SHL.formatConsoleValue([1, 'x', null, undefined], 1), '[1, "x", null, undefined]');
+  assert.equal(SHL.formatConsoleValue(function named() {}, 1), 'ƒ named()');
+  assert.equal(SHL.formatConsoleValue(10n, 1), '10n');
+  assert.equal(SHL.formatConsoleValue(new Date(0), 1), '1970-01-01T00:00:00.000Z');
+  assert.equal(SHL.formatConsoleValue(Array.from({ length: 60 }, (_, i) => i), 1).endsWith('…10 more]'), true);
+  assert.equal(SHL.formatConsoleValue({ nodeType: 1, nodeName: 'DIV', tagName: 'DIV', className: 'a b' }, 1), '<div.a.b>');
+  class Foo { constructor() { this.x = 1; } }
+  assert.equal(SHL.formatConsoleValue(new Foo(), 1), 'Foo {x: 1}');
+  const bad = {};
+  Object.defineProperty(bad, 'boom', { get() { throw new Error('x'); }, enumerable: true });
+  assert.equal(SHL.formatConsoleValue(bad, 1), '{boom: [Throws]}');
+  const h = consoleHarness();
+  return h.runner.run('"y".repeat(' + (SHL.CONSOLE_LINE_MAX + 50) + ')').then(() => {
+    const line = h.runner.lines().at(-1).text;
+    assert.ok(line.length < SHL.CONSOLE_LINE_MAX + 20 && /…（已截断 \d+ 字符）$/.test(line));
+  });
+});
+
+test('settings render a collapsed debug console with key isolation, run/clear/copy and scrolling output', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const render = /function renderDiagnostics\(box\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(render.includes('renderConsole(box)'));
+  const con = /function renderConsole\(box\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(con.includes("el('details'") && con.includes("text: '调试控制台（高级）'"));
+  assert.ok(con.includes("if (dbg.open) details.open = true;")); // 默认收起，展开状态跨重绘保留
+  assert.ok(con.includes("el('textarea'") && con.includes('e.stopPropagation()'));
+  assert.ok(con.includes("e.key === 'Enter' && (e.metaKey || e.ctrlKey)"));
+  for (const label of ["text: '运行'", "text: '清空'", "text: '复制输出'"]) assert.ok(con.includes(label), label);
+  const runner = /function consoleRunner\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(runner.includes('nativeConsole: win.console') && runner.includes('FunctionCtor: win.Function'));
+  const css = SHL.panelCss();
+  assert.ok(/\.shl-console-out\{[^}]*max-height:220px;overflow:auto/.test(css));
 });
