@@ -128,7 +128,7 @@ npm run typecheck && npm test && npm run build
 curl -fsSL https://sticker.example.com/api/lark-sidebar/install.sh | sh -s -- --server https://sticker.example.com
 ```
 
-安装脚本从后端获取版本信息并下载补丁包，校验 SHA-256 后解压到 `~/.stickerhub-lark/app/`，再执行 `stickerhub_lark.py install --server <后端地址>`；`--server` 之后的参数（如 `--app`、`--no-restart`、`--dry-run`）原样传给注入工具。之后的维护命令都使用 `~/.stickerhub-lark/app/stickerhub_lark.py`。
+安装脚本从后端获取版本信息并下载补丁包，校验 SHA-256 后解压到 `~/.stickerhub-lark/app/`，再执行 `stickerhub_lark.py install --server <后端地址>`；`--server` 之后的参数（如 `--app`、`--no-restart`、`--dry-run`、`--watch`）原样传给注入工具。之后的维护命令都使用 `~/.stickerhub-lark/app/stickerhub_lark.py`。
 
 方式二：手动安装（不通过管道执行脚本）。在控制台下载补丁包，用 `shasum -a 256` 与页面（或 GitHub Release 中同版本的 `.sha256`）比对，解压后在解压目录执行：
 
@@ -166,6 +166,23 @@ sh ~/.stickerhub-lark/backup/<飞书版本目录>/restore.sh
 ```
 
 侧边栏设置、Token 与最近使用记录保存在飞书本地，重注后仍然保留。
+
+**飞书升级提醒（可选）**
+
+飞书更新覆盖补丁后不会有任何提示，可以启用一个只读的 macOS LaunchAgent，在补丁失效时弹出系统通知提醒重注（默认不启用）：
+
+```bash
+python3 ~/.stickerhub-lark/app/stickerhub_lark.py watch install     # 启用；也可在 install / reinject 时加 --watch
+python3 ~/.stickerhub-lark/app/stickerhub_lark.py watch status      # 查看是否启用、最近一次检查时间与结果
+python3 ~/.stickerhub-lark/app/stickerhub_lark.py watch uninstall   # 关闭并删除 LaunchAgent
+```
+
+- 一行安装时可以直接启用：`curl -fsSL https://sticker.example.com/api/lark-sidebar/install.sh | sh -s -- --server https://sticker.example.com --watch`
+- `watch install` 在 `~/Library/LaunchAgents/io.github.akkialab.stickerhub-lark-watch.plist` 写入 LaunchAgent 并加载，不需要管理员权限。它在登录时、飞书 App 的 `Info.plist` 变化时（飞书更新）以及每 6 小时执行一次 `watch check`，检查完即退出，不常驻
+- `watch check` 只读取飞书 App 的 `Info.plist`、可执行文件与 `lark-api.asar`，判断侧边栏标记是否还在；已安装侧边栏但标记消失时发送一次系统通知，同一飞书版本只提醒一次，重注后再遇到飞书更新会重新提醒。执行过 `restore` 或 `restore.sh` 主动还原后不再提醒（`restore.sh` 会留下标记文件 `~/.stickerhub-lark/restored-by-script`，下次 `install` / `reinject` 时清除）。唯一写入的文件是检查记录 `~/.stickerhub-lark/watch.json`；`watch check --dry-run` 只输出判断结果，不发通知也不写文件
+- `watch uninstall` 只有确认 LaunchAgent 已不在加载时才删除 plist；`launchctl` 卸载失败时报错并保留 plist，可直接重试
+- 提醒不会自动重注或修改飞书 App，也不需要「App 管理」权限；收到通知后仍在终端执行 `reinject`
+- LaunchAgent 记录的是启用时所用的 `stickerhub_lark.py` 路径；手动安装的用户删除或移动解压目录后，请在新目录重新执行 `watch install`（`watch status` 的 `toolExists` 为 `false` 表示路径已失效）
 
 `restore` 只有同时满足两个条件时才按字节恢复备份：① 最近一次 `install` / `reinject` 注入前的 `lark-api.asar`（去掉本侧边栏后）与备份内容一致；② 当前 `lark-api.asar` 与那次注入写入的结果完全一致。只要安装后有其他插件或改动写入过该文件（包括改动后又执行过 `reinject`），或找不到对应版本的备份，就只剥离本侧边栏的标记块，其他插件与 asar 内其他文件保持不变；标记块不完整时直接中止，不做任何修改。`restore.sh` 按同样条件校验，不满足时拒绝覆盖并提示改用 `python3 stickerhub_lark.py restore`。`status` 中的 `fullRestoreAvailable` 表示当前能否整包还原。所有命令都支持 `--app <飞书 App 路径>`、`--no-restart`（不自动退出/重启飞书）与 `--dry-run`（只检查不写入）。
 
