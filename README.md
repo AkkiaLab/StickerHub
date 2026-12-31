@@ -179,7 +179,8 @@ python3 ~/.stickerhub-lark/app/stickerhub_lark.py watch uninstall   # 关闭并�
 
 - 一行安装时可以直接启用：`curl -fsSL https://sticker.example.com/api/lark-sidebar/install.sh | sh -s -- --server https://sticker.example.com --watch`
 - `watch install` 在 `~/Library/LaunchAgents/io.github.akkialab.stickerhub-lark-watch.plist` 写入 LaunchAgent 并加载，不需要管理员权限。它在登录时、飞书 App 的 `Info.plist` 变化时（飞书更新）以及每 6 小时执行一次 `watch check`，检查完即退出，不常驻
-- `watch check` 只读取飞书 App 的 `Info.plist`、可执行文件与 `lark-api.asar`，判断侧边栏标记是否还在；已安装侧边栏但标记消失时发送一次系统通知，同一飞书版本只提醒一次，重注后再遇到飞书更新会重新提醒。执行过 `restore` 后不再提醒。唯一写入的文件是检查记录 `~/.stickerhub-lark/watch.json`
+- `watch check` 只读取飞书 App 的 `Info.plist`、可执行文件与 `lark-api.asar`，判断侧边栏标记是否还在；已安装侧边栏但标记消失时发送一次系统通知，同一飞书版本只提醒一次，重注后再遇到飞书更新会重新提醒。执行过 `restore` 或 `restore.sh` 主动还原后不再提醒（`restore.sh` 会留下标记文件 `~/.stickerhub-lark/restored-by-script`，下次 `install` / `reinject` 时清除）。唯一写入的文件是检查记录 `~/.stickerhub-lark/watch.json`；`watch check --dry-run` 只输出判断结果，不发通知也不写文件
+- `watch uninstall` 只有确认 LaunchAgent 已不在加载时才删除 plist；`launchctl` 卸载失败时报错并保留 plist，可直接重试
 - 提醒不会自动重注或修改飞书 App，也不需要「App 管理」权限；收到通知后仍在终端执行 `reinject`
 - LaunchAgent 记录的是启用时所用的 `stickerhub_lark.py` 路径；手动安装的用户删除或移动解压目录后，请在新目录重新执行 `watch install`（`watch status` 的 `toolExists` 为 `false` 表示路径已失效）
 

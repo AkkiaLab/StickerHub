@@ -432,6 +432,7 @@ ASAR=%(asar)s
 BAK=%(bak)s
 SHA=%(sha)s
 INSTALLED=%(installed)s
+RESTORED=%(restored)s
 if [ -z "$INSTALLED" ]; then
   echo "安装侧边栏前 lark-api.asar 已与备份不同（有其他插件或改动），不能整包覆盖，已中止。"
   echo "请改用 python3 stickerhub_lark.py restore，只移除侧边栏。"
@@ -451,7 +452,10 @@ pkill -x Feishu >/dev/null 2>&1 || true; pkill -x Lark >/dev/null 2>&1 || true
 sleep 2
 cp "$BAK" "$ASAR.stickerhub.tmp" && mv -f "$ASAR.stickerhub.tmp" "$ASAR"
 now=$(shasum -a 256 "$ASAR" | cut -d' ' -f1)
-[ "$now" = "$SHA" ] && echo "已还原原版 lark-api.asar：$ASAR" || { echo "还原后校验不一致，请重装飞书"; exit 1; }
+[ "$now" = "$SHA" ] || { echo "还原后校验不一致，请重装飞书"; exit 1; }
+echo "已还原原版 lark-api.asar：$ASAR"
+# 记录主动还原，升级提醒与 status 据此不再提示重注；下次 install / reinject 时清除
+: > "$RESTORED" 2>/dev/null || true
 open -a "$APP"
 """
 
@@ -471,6 +475,21 @@ class Home:
 
     def backup_file(self, key: str) -> str:
         return os.path.join(self.backup_dir(key), "lark-api.asar")
+
+    @property
+    def restored_marker(self) -> str:
+        """restore.sh 成功还原后写入的标记文件（restore.sh 不依赖 Python，无法改 state.json）。"""
+        return os.path.join(self.root, "restored-by-script")
+
+    def is_installed(self, state: dict) -> bool:
+        """有安装记录且没有被 restore / restore.sh 主动还原。"""
+        return bool(state.get("installed")) and not os.path.exists(self.restored_marker)
+
+    def clear_restored(self) -> None:
+        try:
+            os.remove(self.restored_marker)
+        except FileNotFoundError:
+            pass
 
     @property
     def state_file(self) -> str:
@@ -537,6 +556,7 @@ class Home:
                     "bak": shell_quote(self.backup_file(lark.key)),
                     "sha": shell_quote(meta["sha256"]),
                     "installed": shell_quote(meta["installedSha256"]),
+                    "restored": shell_quote(self.restored_marker),
                 }
             )
         os.chmod(script, 0o755)
@@ -656,7 +676,7 @@ def cmd_status(opts: Options) -> dict:
         "backup": (
             home.backup_file(lark.key) if os.path.isfile(home.backup_file(lark.key)) else None
         ),
-        "needsReinject": bool(state.get("installed")) and not patched,
+        "needsReinject": home.is_installed(state) and not patched,
         "fullRestoreAvailable": full_restore_backup(home, lark, data)[0] is not None,
         "codesignValid": codesign_ok(lark.app),
         "quarantine": [p for p in gatekeeper_paths(lark) if has_quarantine(p)],
@@ -727,6 +747,7 @@ def _do_inject(opts: Options, server: str) -> str:
         }
     )
     home.save_state(state)
+    home.clear_restored()
     print(f"已注入侧边栏 → {lark.asar}（lark-api-injected.js {len(combined)} 字节）")
     print(
         f"还原：python3 {shell_quote(os.path.abspath(__file__))} restore"
@@ -908,7 +929,8 @@ def _gui_domain() -> str:
 def watch_check(opts: Options) -> str:
     """只读检查一次：已安装侧边栏但当前 asar 不含标记时提醒重注，同一飞书版本只提醒一次。
 
-    只读取 Info.plist、可执行文件与 lark-api.asar，唯一的写入是 ~/.stickerhub-lark/watch.json。
+    只读取 Info.plist、可执行文件与 lark-api.asar，唯一的写入是 ~/.stickerhub-lark/watch.json；
+    --dry-run 时只输出判断结果，不发通知、不写入任何文件。
     """
     home = Home(opts.home)
     state = home.load_state()
@@ -916,7 +938,7 @@ def watch_check(opts: Options) -> str:
     now = datetime.datetime.now().isoformat(timespec="seconds")
     result = "ok"
     try:
-        if not state.get("installed"):
+        if not home.is_installed(state):
             result = "not-installed"
         else:
             lark = locate(target_app(opts, state))
@@ -926,6 +948,8 @@ def watch_check(opts: Options) -> str:
                 result = "patched"
             elif watch.get("notifiedKey") == lark.key:
                 result = "already-notified"
+            elif opts.dry_run:
+                result = "would-notify"
             else:
                 tool = state.get("toolPath") or os.path.abspath(__file__)
                 sent = notify(
@@ -939,6 +963,9 @@ def watch_check(opts: Options) -> str:
     except (CliError, OSError, ValueError, KeyError, struct.error):
         # 飞书正在更新（文件写到一半）或 App 被移走时静默跳过，下次触发再检查
         result = "unreadable"
+    if opts.dry_run:
+        print(f"dry-run：检查结果 {result}，未发送通知、未写入任何文件")
+        return result
     watch.update({"lastCheckAt": now, "lastResult": result})
     save_watch_state(opts.home, watch)
     return result
@@ -983,7 +1010,16 @@ def watch_uninstall(opts: Options) -> str:
         print(f"dry-run：将卸载 LaunchAgent {WATCH_LABEL}" + (f" 并删除 {path}" if exists else ""))
         return "dry-run"
     if is_macos():
-        launchctl(["bootout", f"{_gui_domain()}/{WATCH_LABEL}"])
+        target = f"{_gui_domain()}/{WATCH_LABEL}"
+        result = launchctl(["bootout", target])
+        # bootout 对未加载的服务同样返回非零，只有确认仍在加载时才算失败
+        if result.returncode != 0 and launchctl(["print", target]).returncode == 0:
+            raise CliError(
+                f"launchctl 卸载失败（退出码 {result.returncode}）："
+                f"{(result.stderr or '').strip()}。LaunchAgent 仍在运行，已保留 {path}；"
+                "请稍后重试 watch uninstall，或执行 "
+                f"launchctl bootout {target} 后再重试"
+            )
     if exists:
         os.remove(path)
         print(f"已关闭飞书升级提醒并删除 {path}")

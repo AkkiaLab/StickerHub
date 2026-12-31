@@ -838,3 +838,77 @@ def test_notify_passes_text_as_arguments(monkeypatch: pytest.MonkeyPatch) -> Non
     assert lark.notify("t", message) is True
     assert seen["cmd"][-2:] == ["t", message]
     assert all(message not in part for part in seen["cmd"][:-2])
+
+
+def test_watch_check_dry_run_has_no_side_effects(watch_env, capsys) -> None:
+    app, home, agents, calls = watch_env
+    empty = agents.parent / "empty-home"
+    assert lark.watch_check(watch_opts(app, empty, agents, "check", dry_run=True)) == (
+        "not-installed"
+    )
+    assert not empty.exists()
+
+    lark.cmd_install(opts(app, home))
+    simulate_lark_update(app)
+    before = (home / "watch.json").read_bytes() if (home / "watch.json").exists() else None
+    dry = watch_opts(app, home, agents, "check", dry_run=True)
+    assert lark.watch_check(dry) == "would-notify"
+    assert not calls["notify"]
+    after = (home / "watch.json").read_bytes() if (home / "watch.json").exists() else None
+    assert after == before
+    assert "dry-run" in capsys.readouterr().out
+    # 试运行没有消耗去重机会，正式检查仍会提醒
+    assert lark.watch_check(watch_opts(app, home, agents, "check")) == "notified"
+
+
+def test_watch_uninstall_keeps_plist_when_still_loaded(
+    watch_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, home, agents, _ = watch_env
+    lark.watch_install(watch_opts(app, home, agents, "install"))
+    plist_file = agents / f"{lark.WATCH_LABEL}.plist"
+    monkeypatch.setattr(
+        lark,
+        "launchctl",
+        lambda args: subprocess.CompletedProcess(
+            args, 5 if args[0] == "bootout" else 0, "", "Boot-out failed: 5"
+        ),
+    )
+    with pytest.raises(lark.CliError, match="仍在运行"):
+        lark.watch_uninstall(watch_opts(app, home, agents, "uninstall"))
+    assert plist_file.is_file()
+
+
+def test_watch_uninstall_when_not_loaded(watch_env, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, home, agents, _ = watch_env
+    lark.watch_install(watch_opts(app, home, agents, "install"))
+    # 服务未加载：bootout 与 print 都返回非零，仍应删除 plist
+    monkeypatch.setattr(
+        lark, "launchctl", lambda args: subprocess.CompletedProcess(args, 113, "", "not found")
+    )
+    assert lark.watch_uninstall(watch_opts(app, home, agents, "uninstall")) == "uninstalled"
+    assert not (agents / f"{lark.WATCH_LABEL}.plist").exists()
+
+
+@pytest.mark.skipif(shutil.which("shasum") is None, reason="需要 shasum")
+def test_watch_check_silent_after_restore_sh(watch_env, tmp_path: Path) -> None:
+    app, home, agents, calls = watch_env
+    original = asar_path(app).read_bytes()
+    lark.cmd_install(opts(app, home))
+    key = lark.locate(str(app)).key
+    script = Path(lark.Home(str(home)).backup_dir(key)) / "restore.sh"
+    run = subprocess.run(
+        ["sh", str(script)], env=_restore_sh_env(tmp_path), capture_output=True, check=False
+    )
+    assert run.returncode == 0, run.stdout.decode() + run.stderr.decode()
+    assert asar_path(app).read_bytes() == original
+    check = watch_opts(app, home, agents, "check")
+    assert lark.watch_check(check) == "not-installed"
+    assert not calls["notify"]
+    status = lark.cmd_status(opts(app, home))
+    assert status["needsReinject"] is False
+    # 重新注入后清除还原标记，之后飞书更新照常提醒
+    lark.cmd_install(opts(app, home))
+    assert not Path(lark.Home(str(home)).restored_marker).exists()
+    simulate_lark_update(app)
+    assert lark.watch_check(check) == "notified"
