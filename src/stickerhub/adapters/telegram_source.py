@@ -31,7 +31,7 @@ from telegram.ext import (
     filters,
 )
 
-from stickerhub.core.errors import format_user_error
+from stickerhub.core.errors import UserFacingError, format_user_error
 from stickerhub.core.models import (
     PackSummary,
     PackSyncProgress,
@@ -257,28 +257,50 @@ def build_telegram_application(
                 asset.media_kind,
                 asset.mime_type,
             )
-            await on_asset(asset)
+            # 飞书单张转发与 Telegram 侧的原图回复、整包入口相互独立：
+            # 转发失败（飞书 403、超时等）只单独提示，不能阻断后续登记入口
+            relay_error: Exception | None = None
+            try:
+                await on_asset(asset)
+            except Exception as exc:  # noqa: BLE001
+                logger.exception(
+                    "转发素材到飞书失败: user=%s kind=%s",
+                    asset.source_user_id,
+                    asset.media_kind,
+                )
+                relay_error = exc
+
+            if not (update.message.sticker and update.effective_user):
+                if relay_error is not None:
+                    await update.message.reply_text(_format_relay_failure(relay_error))
+                return
 
             # 单张贴纸发送后，在 Telegram 回复一份归一化后的原图
-            if update.message.sticker and update.effective_user:
-                effective_normalize = on_normalize or _identity_normalize
-                try:
-                    normalized = await effective_normalize(asset)
-                    await _send_single_sticker_reply(
-                        message=update.message,
-                        normalized=normalized,
-                    )
-                except Exception:  # noqa: BLE001
-                    logger.exception("回复单张贴纸原图失败")
-
-                await _offer_send_pack_button(
+            effective_normalize = on_normalize or _identity_normalize
+            try:
+                normalized = await effective_normalize(asset)
+                await _send_single_sticker_reply(
                     message=update.message,
-                    context=context,
-                    effective_user_id=str(update.effective_user.id),
-                    pending_pack_requests=pending_pack_requests,
-                    feishu_enabled=feishu_enabled,
-                    pack_library=pack_library,
+                    normalized=normalized,
                 )
+            except Exception:  # noqa: BLE001
+                logger.exception("回复单张贴纸原图失败")
+
+            offered = await _offer_send_pack_button(
+                message=update.message,
+                context=context,
+                effective_user_id=str(update.effective_user.id),
+                pending_pack_requests=pending_pack_requests,
+                feishu_enabled=feishu_enabled,
+                pack_library=pack_library,
+                notice=(
+                    _format_relay_failure(relay_error, pack_offer=pack_library is not None)
+                    if relay_error is not None
+                    else None
+                ),
+            )
+            if relay_error is not None and not offered:
+                await update.message.reply_text(_format_relay_failure(relay_error))
         except Exception as exc:  # noqa: BLE001
             logger.exception("处理 Telegram 消息失败")
             await update.message.reply_text(format_user_error("处理失败", exc))
@@ -836,27 +858,29 @@ async def _offer_send_pack_button(
     pending_pack_requests: dict[str, PendingStickerPackRequest],
     feishu_enabled: bool = True,
     pack_library: PackLibrary | None = None,
-) -> None:
+    notice: str | None = None,
+) -> bool:
+    """回复整包获取方式按钮；返回是否已发出该消息（notice 会附在消息开头）。"""
     sticker = message.sticker
     if not sticker:
-        return
+        return False
 
     set_name = sticker.set_name
     if not set_name:
         logger.info("当前贴纸不属于可枚举表情包，跳过整包提示")
-        return
+        return False
 
     try:
         sticker_set = await context.bot.get_sticker_set(set_name)
     except Exception:  # noqa: BLE001
         logger.exception("获取贴纸包失败: set_name=%s", set_name)
-        return
+        return False
 
     total = len(sticker_set.stickers)
     remaining = max(total - 1, 0)
     # 单张贴纸的包没有「剩余」可发，但仍可登记
     if remaining == 0 and pack_library is None:
-        return
+        return False
 
     token = secrets.token_hex(6)
     pending_pack_requests[token] = PendingStickerPackRequest(
@@ -913,10 +937,10 @@ async def _offer_send_pack_button(
             ]
         )
 
-    await message.reply_text(
-        f"表情包《{set_name}》共 {total} 个表情，请选择整包获取方式：",
-        reply_markup=InlineKeyboardMarkup(buttons),
-    )
+    text = f"表情包《{set_name}》共 {total} 个表情，请选择整包获取方式："
+    if notice:
+        text = f"{notice}\n\n{text}"
+    await message.reply_text(text, reply_markup=InlineKeyboardMarkup(buttons))
 
     logger.info(
         "已创建整包发送请求: token=%s user=%s set=%s total=%s",
@@ -925,6 +949,23 @@ async def _offer_send_pack_button(
         set_name,
         total,
     )
+    return True
+
+
+def _format_relay_failure(exc: BaseException, pack_offer: bool = False) -> str:
+    """单张转发飞书失败的独立提示：与 Telegram 侧整包收录区分，不再误报通用错误。"""
+    reason = (
+        str(exc)
+        if isinstance(exc, UserFacingError) and str(exc)
+        else "飞书暂时无法接收，请稍后重新发送该贴纸重试"
+    )
+    text = f"⚠️ 转发到飞书失败：{reason}"
+    if pack_offer:
+        text += (
+            "\n整包登记不受影响：点击下方「登记整个表情包」即可保存到 StickerHub 并在 Web 控制台查看；"
+            "飞书恢复后在 /packs 重新同步即可补传。"
+        )
+    return text
 
 
 async def _send_single_sticker_reply(
@@ -1243,7 +1284,10 @@ def _format_collect_result(result: PackSyncResult) -> str:
         ),
     ]
     if result.upload_failed:
-        lines.append(f"飞书图片缓存失败 {result.upload_failed} 个，可稍后通过 /packs 重新同步补传")
+        lines.append(
+            f"飞书图片缓存失败 {result.upload_failed} 个（素材已保存，可在 Web 控制台查看），"
+            "飞书恢复后可通过 /packs 重新同步补传"
+        )
     return "\n".join(lines)
 
 
