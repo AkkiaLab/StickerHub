@@ -2672,3 +2672,217 @@ test('hot update requests refuse redirects so they never leave the configured se
   assert.match(check, /hotFetch\(SHL\.hotMetaUrl\(server\)\)/);
   assert.match(check, /hotFetch\(SHL\.hotScriptUrl\(server, meta\.version\)\)/);
 });
+
+// ---------------------------------------------------------------- 浏览器一键登录（Device Flow）
+// 以下后端地址、确认码与令牌均为虚构测试数据
+
+const DEVICE_SERVER = 'https://sticker.example.com';
+
+test('deviceUrls only builds endpoints for a valid server', () => {
+  assert.deepEqual(SHL.deviceUrls(DEVICE_SERVER + '/'), {
+    start: DEVICE_SERVER + '/api/auth/device/start',
+    poll: DEVICE_SERVER + '/api/auth/device/poll',
+    me: DEVICE_SERVER + '/api/sync/me',
+    logout: DEVICE_SERVER + '/api/sync/token',
+  });
+  assert.equal(SHL.deviceUrls('javascript:alert(1)'), null);
+  assert.equal(SHL.deviceUrls(''), null);
+});
+
+test('parseDeviceStart validates codes and never puts the device code into the URL', () => {
+  const ok = SHL.parseDeviceStart({
+    device_code: 'dev_fake_code', user_code: 'abcd-efgh', expires_in: 300, interval: 5,
+    verification_uri_complete: 'https://console.example.com/#/device?code=ABCD-EFGH',
+  }, DEVICE_SERVER);
+  assert.deepEqual(ok, {
+    deviceCode: 'dev_fake_code', userCode: 'ABCD-EFGH',
+    verifyUrl: 'https://console.example.com/#/device?code=ABCD-EFGH', interval: 5, expiresIn: 300,
+  });
+  // 后端返回的地址不合法或含设备码时改用本机配置拼出
+  const local = SHL.parseDeviceStart({
+    device_code: 'dev_fake_code', user_code: 'ABCD-EFGH', verification_uri_complete: 'javascript:x',
+  }, DEVICE_SERVER);
+  assert.equal(local.verifyUrl, DEVICE_SERVER + '/#/device?code=ABCD-EFGH');
+  assert.equal(local.interval, 5);
+  const leaky = SHL.parseDeviceStart({
+    device_code: 'dev_fake_code', user_code: 'ABCD-EFGH',
+    verification_uri_complete: DEVICE_SERVER + '/#/device?d=dev_fake_code',
+  }, DEVICE_SERVER);
+  assert.equal(leaky.verifyUrl.indexOf('dev_fake_code'), -1);
+  assert.equal(SHL.parseDeviceStart({ device_code: 'x', user_code: 'ABC' }, DEVICE_SERVER), null);
+  assert.equal(SHL.parseDeviceStart({ user_code: 'ABCD-EFGH' }, DEVICE_SERVER), null);
+  assert.equal(SHL.parseDeviceStart(null, DEVICE_SERVER), null);
+  assert.equal(SHL.parseDeviceStart({ device_code: 'x', user_code: 'ABCD-EFGH', interval: 999 }, DEVICE_SERVER).interval, 60);
+});
+
+test('parseDevicePoll and nextPollInterval', () => {
+  assert.deepEqual(SHL.parseDevicePoll({ status: 'pending' }), { status: 'pending' });
+  assert.deepEqual(SHL.parseDevicePoll({
+    status: 'approved', sync_token: ' shst_fake ', device: { label: '办公室 Mac' },
+  }), { status: 'approved', token: 'shst_fake', label: '办公室 Mac' });
+  assert.deepEqual(SHL.parseDevicePoll({ status: 'approved', sync_token: 'other' }), { status: 'error' });
+  assert.deepEqual(SHL.parseDevicePoll({ status: 'weird' }), { status: 'error' });
+  assert.deepEqual(SHL.parseDevicePoll(null), { status: 'error' });
+  assert.equal(SHL.nextPollInterval(5, 'pending'), 5);
+  assert.equal(SHL.nextPollInterval(5, 'slow_down'), 10);
+  assert.equal(SHL.nextPollInterval(58, 'slow_down'), 60);
+  assert.equal(SHL.nextPollInterval(0, 'pending'), 5);
+});
+
+function deviceHarness(responses) {
+  const calls = [];
+  const timers = [];
+  const states = [];
+  const opened = [];
+  const successes = [];
+  let nowMs = 1_000_000;
+  const queue = responses.slice();
+  const h = {
+    calls, timers, states, opened, successes,
+    advance(ms) { nowMs += ms; },
+    flow: SHL.createDeviceLogin({
+      fetch: (url, init) => {
+        calls.push({ url, init, body: JSON.parse(init.body) });
+        const next = queue.shift();
+        if (next instanceof Error) return Promise.reject(next);
+        return Promise.resolve({ status: next.status || 200, json: () => Promise.resolve(next.json) });
+      },
+      setTimeout: (fn, ms) => { timers.push({ fn, ms }); return timers.length; },
+      clearTimeout: () => {},
+      now: () => nowMs,
+      openUrl: (url) => opened.push(url),
+      onChange: (s) => states.push(s.phase),
+      onSuccess: (r) => successes.push(r),
+    }),
+    async fire() {
+      const t = timers.shift();
+      t.fn();
+      await new Promise((r) => setImmediate(r));
+      return t.ms;
+    },
+  };
+  return h;
+}
+
+const START_OK = {
+  json: {
+    device_code: 'dev_fake_code', user_code: 'ABCD-EFGH', expires_in: 300, interval: 5,
+    verification_uri_complete: DEVICE_SERVER + '/#/device?code=ABCD-EFGH',
+  },
+};
+
+test('device login polls until approved, opens the browser once and hands over the token', async () => {
+  const h = deviceHarness([
+    START_OK,
+    { json: { status: 'pending' } },
+    { json: { status: 'slow_down' } },
+    { status: 429, json: { detail: '请求过于频繁' } },
+    new Error('network'),
+    { json: { status: 'approved', sync_token: 'shst_fake_token', device: { label: '飞书侧边栏 · macOS' } } },
+  ]);
+  await h.flow.start(DEVICE_SERVER + '/');
+  assert.equal(h.flow.state().phase, 'waiting');
+  assert.equal(h.flow.state().userCode, 'ABCD-EFGH');
+  assert.deepEqual(h.opened, [DEVICE_SERVER + '/#/device?code=ABCD-EFGH']);
+  const start = h.calls[0];
+  assert.equal(start.url, DEVICE_SERVER + '/api/auth/device/start');
+  assert.equal(start.init.method, 'POST');
+  assert.equal(start.init.credentials, 'omit');
+  assert.deepEqual(start.body, { client_label: SHL.DEVICE_CLIENT_LABEL });
+
+  assert.equal(await h.fire(), 5000); // pending
+  assert.equal(await h.fire(), 5000); // slow_down → 10s
+  assert.equal(await h.fire(), 10000); // 429 → 15s
+  assert.equal(await h.fire(), 15000); // network error → keep 15s
+  assert.equal(await h.fire(), 15000); // approved
+  assert.deepEqual(h.calls.slice(1).map((c) => c.body), Array(5).fill({ device_code: 'dev_fake_code' }));
+  assert.ok(h.calls.slice(1).every((c) => c.url === DEVICE_SERVER + '/api/auth/device/poll'));
+  assert.deepEqual(h.successes, [{ server: DEVICE_SERVER, token: 'shst_fake_token', label: '飞书侧边栏 · macOS' }]);
+  assert.equal(h.flow.state().phase, 'success');
+  assert.equal(h.timers.length, 0);
+});
+
+test('device login stops on denied, expired, server errors and local expiry', async () => {
+  const denied = deviceHarness([START_OK, { json: { status: 'denied' } }]);
+  await denied.flow.start(DEVICE_SERVER);
+  await denied.fire();
+  assert.equal(denied.flow.state().phase, 'denied');
+  assert.equal(denied.timers.length, 0);
+
+  const expired = deviceHarness([START_OK, { json: { status: 'expired' } }]);
+  await expired.flow.start(DEVICE_SERVER);
+  await expired.fire();
+  assert.equal(expired.flow.state().phase, 'expired');
+
+  const capped = deviceHarness([START_OK, { status: 400, json: { detail: '每个账号最多保留 20 台设备' } }]);
+  await capped.flow.start(DEVICE_SERVER);
+  await capped.fire();
+  assert.equal(capped.flow.state().phase, 'error');
+  assert.match(capped.flow.state().message, /20 台设备/);
+
+  const local = deviceHarness([START_OK]);
+  await local.flow.start(DEVICE_SERVER);
+  local.advance(301 * 1000);
+  await local.fire();
+  assert.equal(local.flow.state().phase, 'expired');
+  assert.equal(local.calls.length, 1); // 过期后不再轮询
+
+  const old = deviceHarness([{ status: 404, json: { detail: 'Not Found' } }]);
+  await old.flow.start(DEVICE_SERVER);
+  assert.equal(old.flow.state().phase, 'error');
+  assert.match(old.flow.state().message, /暂不支持浏览器一键登录/);
+  assert.deepEqual(old.opened, []);
+
+  const bad = deviceHarness([]);
+  await bad.flow.start('not a url');
+  assert.equal(bad.flow.state().phase, 'error');
+  assert.equal(bad.calls.length, 0);
+});
+
+test('cancelled or restarted device login ignores stale responses', async () => {
+  const h = deviceHarness([
+    START_OK,
+    { json: { status: 'approved', sync_token: 'shst_stale', device: {} } },
+  ]);
+  await h.flow.start(DEVICE_SERVER);
+  const pending = h.timers.shift();
+  h.flow.cancel();
+  assert.equal(h.flow.state().phase, 'idle');
+  pending.fn();
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(h.successes, []);
+  assert.equal(h.calls.length, 1); // 取消后不再发起轮询
+});
+
+test('device login survives a browser that refuses to open', async () => {
+  const h = deviceHarness([START_OK]);
+  const flow = SHL.createDeviceLogin({
+    fetch: () => Promise.resolve({ status: 200, json: () => Promise.resolve(START_OK.json) }),
+    setTimeout: () => 1, clearTimeout: () => {}, now: () => 0,
+    openUrl: () => { throw new Error('blocked'); },
+    onChange: () => {}, onSuccess: () => {},
+  });
+  await flow.start(DEVICE_SERVER);
+  assert.equal(flow.state().phase, 'waiting');
+  assert.equal(flow.state().verifyUrl, DEVICE_SERVER + '/#/device?code=ABCD-EFGH');
+  assert.equal(h.calls.length, 0);
+});
+
+test('settings wire browser one-click login with open/copy fallbacks and keep manual token as advanced', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const body = (name) => new RegExp('function ' + name + '\\([^)]*\\) \\{([\\s\\S]*?)\\n {2}\\}').exec(js)[1];
+  const settings = body('renderSettings');
+  assert.ok(settings.includes('paintLogin()') && settings.includes('高级：手动填写 Sync Token'));
+  const paint = body('paintLogin');
+  assert.ok(paint.includes("'浏览器一键登录'"));
+  // 兜底：<a target=_blank> 打开授权页、复制链接、取消
+  assert.ok(/el\('a', \{[^}]*href: st\.verifyUrl, target: '_blank', rel: 'noopener noreferrer'/.test(paint));
+  assert.ok(paint.includes('copyLink(st.verifyUrl') && paint.includes('deviceLogin().cancel()'));
+  assert.ok(body('openExternal').includes("win.open(url, '_blank', 'noopener,noreferrer')"));
+  // 授权成功后保存本设备令牌并立即同步；「重新登录」会尽力吊销本设备旧令牌
+  const flow = body('deviceLogin');
+  assert.ok(flow.includes('applySettings(') && flow.includes('syncPacks(true)') && flow.includes('revokeOwnToken('));
+  assert.ok(body('logout').includes('revokeOwnToken('));
+  assert.ok(body('revokeOwnToken').includes("method: 'DELETE'"));
+});

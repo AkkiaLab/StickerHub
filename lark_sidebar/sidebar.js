@@ -189,6 +189,182 @@ var SHL = (function () {
   }
 
   // 搜索：按 emoji 或包名（不区分大小写）；返回 [{pack, item}]
+  // ---------------------------------------------------------------- 浏览器一键登录（Device Flow）
+
+  // 侧边栏只负责发起与轮询：确认码在系统浏览器里由已登录的 Web 控制台核对并授权，
+  // 授权后第一次轮询拿到本设备专属的 Sync Token 并保存在本机，用户无需接触令牌本身。
+  var DEVICE_CLIENT_LABEL = '飞书侧边栏 · macOS';
+  var DEVICE_USER_CODE_RE = /^[A-Z0-9]{4}-[A-Z0-9]{4}$/;
+  var DEVICE_DEFAULT_INTERVAL_S = 5;
+  var DEVICE_SLOW_DOWN_STEP_S = 5;
+  var DEVICE_MAX_INTERVAL_S = 60;
+  var DEVICE_POLL_STATUSES = ['pending', 'slow_down', 'denied', 'expired', 'approved'];
+
+  function deviceUrls(server) {
+    var s = normalizeServer(server);
+    if (!s) return null;
+    return {
+      start: s + '/api/auth/device/start',
+      poll: s + '/api/auth/device/poll',
+      me: s + '/api/sync/me',
+      logout: s + '/api/sync/token',
+    };
+  }
+
+  // 授权页地址优先用后端返回的（WEB_BASE_URL 可能与侧边栏访问的地址不同），不合法时按本机配置拼出；
+  // 地址里只有确认码，绝不带设备码
+  function parseDeviceStart(json, server) {
+    if (!json || typeof json !== 'object') return null;
+    var deviceCode = typeof json.device_code === 'string' ? json.device_code : '';
+    var userCode = typeof json.user_code === 'string' ? json.user_code.toUpperCase() : '';
+    if (!deviceCode || deviceCode.length > 128 || !DEVICE_USER_CODE_RE.test(userCode)) return null;
+    var srv = normalizeServer(server);
+    var verifyUrl = typeof json.verification_uri_complete === 'string' ? json.verification_uri_complete : '';
+    if (!isHttpUrl(verifyUrl) || verifyUrl.indexOf(deviceCode) !== -1) {
+      if (!srv) return null;
+      verifyUrl = srv + '/#/device?code=' + encodeURIComponent(userCode);
+    }
+    var interval = toInt(json.interval, DEVICE_DEFAULT_INTERVAL_S);
+    var expiresIn = toInt(json.expires_in, 300);
+    return {
+      deviceCode: deviceCode,
+      userCode: userCode,
+      verifyUrl: verifyUrl,
+      interval: Math.min(Math.max(interval, 1), DEVICE_MAX_INTERVAL_S),
+      expiresIn: Math.max(expiresIn, 1),
+    };
+  }
+
+  function parseDevicePoll(json) {
+    var status = json && typeof json.status === 'string' ? json.status : '';
+    if (DEVICE_POLL_STATUSES.indexOf(status) === -1) return { status: 'error' };
+    if (status !== 'approved') return { status: status };
+    var token = typeof json.sync_token === 'string' ? json.sync_token.trim() : '';
+    if (token.indexOf('shst_') !== 0) return { status: 'error' };
+    var device = json.device && typeof json.device === 'object' ? json.device : {};
+    return { status: 'approved', token: token, label: typeof device.label === 'string' ? device.label : '' };
+  }
+
+  function nextPollInterval(current, status) {
+    var base = current > 0 ? current : DEVICE_DEFAULT_INTERVAL_S;
+    if (status === 'slow_down') return Math.min(base + DEVICE_SLOW_DOWN_STEP_S, DEVICE_MAX_INTERVAL_S);
+    return base;
+  }
+
+  function errorDetail(json, fallback) {
+    var d = json && typeof json.detail === 'string' ? json.detail : '';
+    return d ? truncate(d, 200) : fallback;
+  }
+
+  // 一键登录状态机：idle → starting → waiting → success / denied / expired / error。
+  // deps：fetch、setTimeout、clearTimeout、now（毫秒）、onChange(state)、onSuccess({server, token, label})、
+  // openUrl(url)（尝试唤起系统浏览器，失败也不影响流程，界面上始终保留打开与复制链接的按钮）。
+  function createDeviceLogin(deps) {
+    var gen = 0;
+    var timer = null;
+    var st = { phase: 'idle', userCode: '', verifyUrl: '', expiresAt: 0, message: '' };
+    var flow = null; // { gen, server, urls, deviceCode, interval }
+
+    function snapshot() {
+      return { phase: st.phase, userCode: st.userCode, verifyUrl: st.verifyUrl, expiresAt: st.expiresAt, message: st.message };
+    }
+    function set(patch) {
+      Object.keys(patch).forEach(function (k) { st[k] = patch[k]; });
+      if (typeof deps.onChange === 'function') deps.onChange(snapshot());
+    }
+    function stopTimer() {
+      if (timer !== null) { deps.clearTimeout(timer); timer = null; }
+    }
+    function finish(phase, message) {
+      stopTimer();
+      flow = null;
+      set({ phase: phase, message: message || '' });
+    }
+    function post(url, body) {
+      return deps.fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+        credentials: 'omit',
+        cache: 'no-store',
+        referrerPolicy: 'no-referrer',
+      }).then(function (resp) {
+        return resp.json().then(function (json) { return { status: resp.status, json: json }; }, function () {
+          return { status: resp.status, json: null };
+        });
+      });
+    }
+    function schedule(f) {
+      stopTimer();
+      timer = deps.setTimeout(function () { timer = null; poll(f); }, f.interval * 1000);
+    }
+    function poll(f) {
+      if (f.gen !== gen) return;
+      if (deps.now() >= st.expiresAt) { finish('expired', '确认码已过期，请重新发起登录'); return; }
+      post(f.urls.poll, { device_code: f.deviceCode }).then(function (res) {
+        if (f.gen !== gen) return;
+        if (res.status === 429) { f.interval = nextPollInterval(f.interval, 'slow_down'); schedule(f); return; }
+        if (res.status === 400) { finish('error', errorDetail(res.json, '登录失败，请稍后重试')); return; }
+        if (res.status < 200 || res.status >= 300) { schedule(f); return; }
+        var r = parseDevicePoll(res.json);
+        if (r.status === 'approved') {
+          var server = f.server;
+          finish('success', '');
+          deps.onSuccess({ server: server, token: r.token, label: r.label });
+        } else if (r.status === 'denied') {
+          finish('denied', '已在浏览器中拒绝这次登录');
+        } else if (r.status === 'expired') {
+          finish('expired', '确认码已过期或已使用，请重新发起登录');
+        } else if (r.status === 'error') {
+          finish('error', '后端返回了无法识别的结果，请确认后端已升级到支持一键登录的版本');
+        } else {
+          f.interval = nextPollInterval(f.interval, r.status);
+          schedule(f);
+        }
+      }, function () {
+        // 网络抖动时按原间隔继续，直到过期
+        if (f.gen !== gen) return;
+        schedule(f);
+      });
+    }
+
+    return {
+      state: snapshot,
+      start: function (server) {
+        var urls = deviceUrls(server);
+        if (!urls) { finish('error', '后端地址无效：只填 http(s)://主机[:端口]'); return Promise.resolve(); }
+        var myGen = ++gen;
+        stopTimer();
+        flow = null;
+        set({ phase: 'starting', userCode: '', verifyUrl: '', expiresAt: 0, message: '' });
+        return post(urls.start, { client_label: DEVICE_CLIENT_LABEL }).then(function (res) {
+          if (myGen !== gen) return;
+          if (res.status === 404) { finish('error', '后端暂不支持浏览器一键登录，请先升级后端，或在下方手动填写 Sync Token'); return; }
+          if (res.status === 429) { finish('error', '发起登录过于频繁，请稍后再试'); return; }
+          if (res.status < 200 || res.status >= 300) { finish('error', errorDetail(res.json, '发起登录失败（HTTP ' + res.status + '）')); return; }
+          var started = parseDeviceStart(res.json, server);
+          if (!started) { finish('error', '后端返回的登录信息无效'); return; }
+          flow = { gen: myGen, server: normalizeServer(server), urls: urls, deviceCode: started.deviceCode, interval: started.interval };
+          set({
+            phase: 'waiting', userCode: started.userCode, verifyUrl: started.verifyUrl,
+            expiresAt: deps.now() + started.expiresIn * 1000, message: '',
+          });
+          try { deps.openUrl(started.verifyUrl); } catch (e) { /* 界面上保留手动打开与复制链接 */ }
+          schedule(flow);
+        }, function () {
+          if (myGen !== gen) return;
+          finish('error', '网络请求失败：请检查后端地址是否正确、能否从本机访问');
+        });
+      },
+      cancel: function () {
+        gen++;
+        stopTimer();
+        flow = null;
+        set({ phase: 'idle', userCode: '', verifyUrl: '', expiresAt: 0, message: '' });
+      },
+    };
+  }
+
   function searchItems(packs, query) {
     var q = String(query || '').trim().toLowerCase();
     var out = [];
@@ -2296,6 +2472,9 @@ var SHL = (function () {
       'border-top:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
       '.shl-overlay .shl-hint{color:var(--text-caption,#646a73)}',
       '.shl-overlay .shl-row{display:flex;gap:6px;flex-wrap:wrap}',
+      '.shl-overlay .shl-login{display:flex;flex-direction:column;gap:6px}',
+      '.shl-overlay .shl-user-code{font:600 20px/1.3 ui-monospace,Menlo,monospace;letter-spacing:.12em;user-select:all}',
+      '.shl-overlay .shl-error{color:var(--function-danger-500,#f54a45)}',
       '.shl-overlay .shl-console summary{cursor:pointer;color:var(--text-caption,#646a73)}',
       '.shl-overlay .shl-console[open]{display:flex;flex-direction:column;gap:6px}',
       '.shl-overlay .shl-console-in,.shl-overlay .shl-console-out{width:100%;box-sizing:border-box;padding:6px;',
@@ -2633,6 +2812,12 @@ var SHL = (function () {
     currentRootOf: currentRootOf,
     findSendStickerMessage: findSendStickerMessage,
     cachedSender: cachedSender,
+    DEVICE_CLIENT_LABEL: DEVICE_CLIENT_LABEL,
+    deviceUrls: deviceUrls,
+    parseDeviceStart: parseDeviceStart,
+    parseDevicePoll: parseDevicePoll,
+    nextPollInterval: nextPollInterval,
+    createDeviceLogin: createDeviceLogin,
   };
 })();
 
@@ -3088,7 +3273,7 @@ function stickerhubLarkBoot(win, doc, config) {
   function syncPacks(force) {
     var fp = currentFp();
     if (!fp) {
-      state.error = '请先点右下角 ⚙ 填写后端地址与 Sync Token';
+      state.error = '请先点右下角 ⚙ 填写后端地址并点「浏览器一键登录」';
       render();
       return Promise.resolve();
     }
@@ -3109,7 +3294,7 @@ function stickerhubLarkBoot(win, doc, config) {
       referrerPolicy: 'no-referrer',
     }).then(function (resp) {
       if (resp.status === 401) {
-        var err = new Error('Sync Token 无效或已吊销，请在 Web 控制台重新签发');
+        var err = new Error('登录已失效或本设备已在 Web 控制台吊销，请点右下角 ⚙ 重新「浏览器一键登录」');
         err.unauthorized = true;
         throw err;
       }
@@ -3696,10 +3881,160 @@ function stickerhubLarkBoot(win, doc, config) {
     content.appendChild(grid);
   }
 
+  // 设置变化统一走这里：地址或凭据变化时丢弃旧账号的缓存、最近记录与进行中的请求结果
+  // 写入失败（飞书本地存储空间不足）时不改内存中的设置，避免界面与重开飞书后的实际设置不一致；
+  // 空间不足时 persistSettings 会先清除已下载的热更新版本再重试。返回 { ok, clearedHot }。
+  function applySettings(next) {
+    var stored = SHL.persistSettings(win.localStorage, next);
+    if (!stored.ok) {
+      toast('设置保存失败：飞书本地存储空间不足，设置未生效（可先点「清除已下载版本」再保存）', 5000);
+      return stored;
+    }
+    if (stored.clearedHot) {
+      hot.status = '';
+      toast('本地存储空间不足，已清除下载的热更新版本后保存设置', 4000);
+    }
+    var prevFp = currentFp();
+    state.settings = next;
+    if (currentFp() !== prevFp) {
+      dropCache();
+      state.recentStore = null;
+      try { win.localStorage.removeItem(LS_RECENT); } catch (e) { /* ignore */ }
+      state.syncSeq++;
+      state.loading = false;
+      state.loadingFp = '';
+      state.tab = TAB_RECENT;
+    }
+    return stored;
+  }
+
+  // ---------------------------------------------------------------- 浏览器一键登录
+
+  var login = { flow: null, logoutArmed: false };
+
+  function deviceLogin() {
+    if (!login.flow) {
+      login.flow = SHL.createDeviceLogin({
+        fetch: function (url, init) { return win.fetch(url, init); },
+        setTimeout: function (fn, ms) { return win.setTimeout(fn, ms); },
+        clearTimeout: function (id) { win.clearTimeout(id); },
+        now: function () { return Date.now(); },
+        openUrl: openExternal,
+        onChange: paintLogin,
+        onSuccess: function (r) {
+          // 「重新登录」拿到新令牌后，尽力吊销本设备之前的令牌，避免在控制台留下失效设备
+          var prevToken = String(state.settings.token || '').trim();
+          if (prevToken && prevToken !== r.token && state.settings.server === r.server) revokeOwnToken(r.server, prevToken);
+          applySettings({
+            server: r.server, token: r.token, deviceLabel: r.label,
+            closeAfterSend: SHL.closeAfterSendEnabled(state.settings),
+          });
+          toast('登录成功，正在同步贴纸', 2600);
+          state.view = 'grid';
+          render();
+          syncPacks(true);
+        },
+      });
+    }
+    return login.flow;
+  }
+
+  // 实机（飞书 8.13+）window.open 与 <a target=_blank> 都会交给系统默认浏览器打开
+  function openExternal(url) {
+    win.open(url, '_blank', 'noopener,noreferrer');
+  }
+
+  function copyLink(text, okText) {
+    var pending;
+    try { pending = win.navigator.clipboard.writeText(text); } catch (e) { pending = Promise.reject(e); }
+    Promise.resolve(pending).then(function () { toast(okText, 2200); }, function () {
+      toast('无法写入剪贴板，请手动选中链接复制', 3500);
+    });
+  }
+
+  function startLogin(serverInput) {
+    var s = SHL.normalizeServer(serverInput.value);
+    if (!s) { toast('后端地址无效：只填 http(s)://主机[:端口]'); return; }
+    // 先记住地址（不改凭据），授权成功前不影响当前登录状态
+    if (s !== state.settings.server) {
+      applySettings(Object.assign({}, state.settings, { server: s, token: '', deviceLabel: '' }));
+    }
+    deviceLogin().start(s);
+  }
+
+  function logout() {
+    if (!login.logoutArmed) {
+      login.logoutArmed = true;
+      paintLogin();
+      return;
+    }
+    login.logoutArmed = false;
+    revokeOwnToken(state.settings.server, String(state.settings.token || '').trim());
+    applySettings(Object.assign({}, state.settings, { token: '', deviceLabel: '' }));
+    toast('已退出登录', 2000);
+    render();
+  }
+
+  // 尽力吊销本设备令牌；网络失败时本机仍然退出，令牌可在 Web 控制台「飞书设备」页吊销
+  function revokeOwnToken(server, token) {
+    var urls = SHL.deviceUrls(server);
+    if (!urls || !token) return;
+    try {
+      win.fetch(urls.logout, {
+        method: 'DELETE', headers: { Authorization: 'Bearer ' + token },
+        credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
+      }).catch(function () { /* ignore */ });
+    } catch (e) { /* ignore */ }
+  }
+
+  function loggedIn() { return Boolean(String(state.settings.token || '').trim()); }
+
+  // 只更新登录区块，不整页重绘，避免冲掉设置页里尚未保存的输入
+  function paintLogin() {
+    var box = root.loginBox;
+    if (!box) return;
+    clear(box);
+    var st = login.flow ? login.flow.state() : { phase: 'idle' };
+    if (loggedIn()) {
+      box.appendChild(el('div', {
+        text: '已登录' + (state.settings.deviceLabel ? '（本设备：' + state.settings.deviceLabel + '）' : ''),
+      }));
+    } else {
+      box.appendChild(el('div', { class: 'shl-hint', text: '未登录：点「浏览器一键登录」，在弹出的浏览器页面确认授权后自动完成登录。' }));
+    }
+    var busy = st.phase === 'starting' || st.phase === 'waiting';
+    var row = [el('button', {
+      class: 'shl-primary', text: st.phase === 'starting' ? '正在发起…' : (loggedIn() ? '重新登录' : '浏览器一键登录'),
+      onclick: function () { if (root.serverInput) startLogin(root.serverInput); },
+    })];
+    if (busy) row[0].disabled = true;
+    if (loggedIn() && !busy) {
+      row.push(el('button', { text: login.logoutArmed ? '确认退出登录？' : '退出登录', onclick: logout }));
+    }
+    box.appendChild(el('div', { class: 'shl-row' }, row));
+
+    if (st.phase === 'waiting') {
+      box.appendChild(el('div', { text: '确认码' }));
+      box.appendChild(el('div', { class: 'shl-user-code', text: st.userCode }));
+      box.appendChild(el('div', {
+        class: 'shl-hint',
+        text: '已尝试在系统浏览器打开授权页：登录 StickerHub 后核对确认码与上面一致，点「授权」即可，5 分钟内有效。' +
+          '浏览器没有自动打开时，点下面的按钮或复制链接到浏览器。',
+      }));
+      box.appendChild(el('div', { class: 'shl-row' }, [
+        el('a', { class: 'shl-link-btn', href: st.verifyUrl, target: '_blank', rel: 'noopener noreferrer', text: '在浏览器中打开授权页' }),
+        el('button', { text: '复制链接', onclick: function () { copyLink(st.verifyUrl, '链接已复制，请粘贴到浏览器打开'); } }),
+        el('button', { text: '取消', onclick: function () { deviceLogin().cancel(); } }),
+      ]));
+    } else if (st.message) {
+      box.appendChild(el('div', { class: 'shl-error', text: st.message }));
+    }
+  }
+
   function renderSettings() {
     var box = el('div', { class: 'shl-settings' });
     var server = el('input', { type: 'url', placeholder: 'https://sticker.example.com', value: state.settings.server || '' });
-    var token = el('input', { type: 'password', placeholder: '在 Web 控制台签发的 Sync Token', value: state.settings.token || '' });
+    var token = el('input', { type: 'password', placeholder: '在 Web 控制台手动签发的 Sync Token', value: state.settings.token || '' });
     var close = el('input', { type: 'checkbox' });
     close.checked = SHL.closeAfterSendEnabled(state.settings);
     var hotBox = el('input', { type: 'checkbox' });
@@ -3709,8 +4044,26 @@ function stickerhubLarkBoot(win, doc, config) {
     if (banner) box.appendChild(banner);
     box.appendChild(el('label', { text: '后端地址（只填协议与主机）' }));
     box.appendChild(server);
-    box.appendChild(el('label', { text: 'Sync Token' }));
-    box.appendChild(token);
+    root.serverInput = server;
+
+    box.appendChild(el('div', { class: 'shl-section', text: '登录' }));
+    var loginBox = el('div', { class: 'shl-login' });
+    box.appendChild(loginBox);
+    root.loginBox = loginBox;
+    login.logoutArmed = false;
+    paintLogin();
+
+    var manual = el('details', { class: 'shl-console' });
+    if (loggedIn() && !state.settings.deviceLabel) manual.open = true;
+    manual.appendChild(el('summary', { text: '高级：手动填写 Sync Token' }));
+    manual.appendChild(el('div', {
+      class: 'shl-hint',
+      text: '无法使用浏览器一键登录时，在 Web 控制台「飞书设备」页手动签发 Sync Token 并填在这里，再点「保存并同步」。',
+    }));
+    manual.appendChild(token);
+    box.appendChild(manual);
+
+    box.appendChild(el('div', { class: 'shl-section', text: '使用' }));
     box.appendChild(el('label', {}, [close, doc.createTextNode(' 发送后自动关闭表情面板')]));
     renderHotSettings(box, hotBox);
     box.appendChild(el('button', {
@@ -3718,33 +4071,19 @@ function stickerhubLarkBoot(win, doc, config) {
       onclick: function () {
         var s = SHL.normalizeServer(server.value);
         if (!s) { toast('后端地址无效：只填 http(s)://主机[:端口]'); return; }
-        var prevFp = currentFp();
         var prevHot = SHL.hotUpdateEnabled(state.settings, CONFIG);
-        var nextSettings = { server: s, token: String(token.value || '').trim(), closeAfterSend: close.checked };
+        var nextToken = String(token.value || '').trim();
+        var sameToken = nextToken === String(state.settings.token || '').trim() && s === state.settings.server;
+        var nextSettings = {
+          server: s, token: nextToken, closeAfterSend: close.checked,
+          deviceLabel: sameToken ? (state.settings.deviceLabel || '') : '',
+        };
         // 注入时锁定关闭的情况下保留用户原有选择，不写入被禁用复选框的状态
         nextSettings.hotUpdate = CONFIG.hotUpdate === false ? state.settings.hotUpdate !== false : hotBox.checked;
-        var stored = SHL.persistSettings(win.localStorage, nextSettings);
-        if (!stored.ok) {
-          // 未写入成功就不改内存中的设置，避免界面显示已关闭、重开飞书却按旧设置加载热更新版本
-          toast('设置保存失败：飞书本地存储空间不足，设置未生效（可先点「清除已下载版本」再保存）', 5000);
-          return;
-        }
-        state.settings = nextSettings;
-        if (stored.clearedHot) {
-          hot.status = '';
-          toast('本地存储空间不足，已清除下载的热更新版本后保存设置', 4000);
-        } else if (SHL.hotUpdateEnabled(state.settings, CONFIG) !== prevHot) {
+        var stored = applySettings(nextSettings);
+        if (!stored.ok) return;
+        if (!stored.clearedHot && SHL.hotUpdateEnabled(state.settings, CONFIG) !== prevHot) {
           toast(prevHot ? '已关闭热更新：重新打开飞书后只运行内置版本' : '已开启热更新：新版本下载后重新打开飞书生效', 3500);
-        }
-        if (currentFp() !== prevFp) {
-          // 地址或凭据变化：丢弃旧账号的缓存、最近记录与进行中的请求结果
-          dropCache();
-          state.recentStore = null;
-          try { win.localStorage.removeItem(LS_RECENT); } catch (e) { /* ignore */ }
-          state.syncSeq++;
-          state.loading = false;
-          state.loadingFp = '';
-          state.tab = TAB_RECENT;
         }
         state.view = 'grid';
         render();
@@ -3753,7 +4092,7 @@ function stickerhubLarkBoot(win, doc, config) {
     }));
     box.appendChild(el('div', {
       class: 'shl-hint',
-      text: '侧边栏只凭 Sync Token 访问后端，后端无需配置跨域白名单（WEB_CORS_ALLOWED_ORIGINS）。',
+      text: '侧边栏只凭本设备的登录凭据访问后端，后端无需配置跨域白名单（WEB_CORS_ALLOWED_ORIGINS）。',
     }));
     box.appendChild(el('div', {
       text: '使用说明：点输入框工具栏的表情按钮（七彩图标表示 StickerHub 已注入），在表情面板底部的 StickerHub 栏' +
