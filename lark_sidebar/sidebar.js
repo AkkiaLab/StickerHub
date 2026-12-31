@@ -304,8 +304,8 @@ var SHL = (function () {
    *   找 stateNode 正好是该格子的宿主 Fiber，避免 DOM 已显示 B、旧 Fiber 仍是 A 时把 A 记成 B；
    * - 只看该宿主 Fiber 自身及其正上方直接包裹它的组件 Fiber，遇到第一个外层宿主 DOM 节点
    *   （无论其中有 1 格还是多格）立即停止，至多 NATIVE_FIBER_DEPTH 层，绝不读到列表 / 面板组件的数据；
-   * - 取最近一层形如贴纸的 props 值（含 image.origin.key / image.key，或自身即图片对象 origin.key），
-   *   同一层出现多个不同 key 时视为无法确认。
+   * - 取最近一层形如贴纸的 props 值（结构见 stickerImageOf：image.origin.key / image.key / image.source.key、
+   *   imageSource.source.key、自身即图片对象 origin.key、resourceKey），同一层出现多个不同 key 时视为无法确认。
    * 小黄脸 Emoji 没有图片 key，不会被识别。
    */
   var NATIVE_FIBER_DEPTH = 15;
@@ -359,6 +359,27 @@ var SHL = (function () {
     return v && typeof v === 'object' ? v : null;
   }
 
+  // 依次读取 objs 中第一个有效（正整数）的尺寸字段，读不到时返回 0
+  function sizeOf(objs, field, read) {
+    for (var i = 0; i < objs.length; i++) {
+      if (!objs[i]) continue;
+      var v = read(objs[i], field);
+      // 只接受数字 / 字符串，避免对对象做隐式转换（触发 toString / valueOf）
+      var n = typeof v === 'number' || typeof v === 'string' ? toInt(v, 0) : 0;
+      if (n) return n;
+    }
+    return 0;
+  }
+
+  /*
+   * 识别一个 props 值是否形如原生贴纸，返回 { key, width, height, urls }（urls 为候选预览地址数组，按优先级排列）。
+   * 支持的结构（同一对象内按此优先级取 key，不会因为多种字段并存而判为歧义）：
+   * - image.origin.key / image.key / image.source.key，或 sticker.image.*（旧结构与 P0 实测结构）；
+   * - imageSource.source.key（v1.4.2 实机诊断：飞书原生 ❤️ 收藏 / 贴纸包的格子组件）；
+   * - 自身即图片对象：origin.key；
+   * - resourceKey（仅限 img_v<n>_ 前缀的字符串）。
+   * 尺寸依次尝试 origin / source / image / imageSource / 自身 / sizeOptions / imageParams 上的 width、height。
+   */
   function stickerImageOf(value, readProp) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     var read = readProp || plainProp;
@@ -366,14 +387,41 @@ var SHL = (function () {
     var sticker = image ? null : objProp(value, 'sticker', read);
     if (sticker) image = objProp(sticker, 'image', read);
     if (!image && objProp(value, 'origin', read)) image = value;
-    if (!image) return null;
-    var origin = objProp(image, 'origin', read) || {};
-    var rawKey = read(origin, 'key') || read(image, 'key');
+    var imageSource = objProp(value, 'imageSource', read);
+    var origin = image ? objProp(image, 'origin', read) : null;
+    var source = image ? objProp(image, 'source', read) : null;
+    var srcOfSource = imageSource ? objProp(imageSource, 'source', read) : null;
+    var rawKey;
+    if (image) rawKey = (origin && read(origin, 'key')) || read(image, 'key') || (source && read(source, 'key'));
+    if (!rawKey && srcOfSource) rawKey = read(srcOfSource, 'key');
+    // resourceKey 名字较泛（表情等资源也可能使用），只接受飞书图片 key 形态（img_v<n>_ 前缀）
+    if (!rawKey) {
+      var rk = read(value, 'resourceKey');
+      if (typeof rk === 'string' && DIAG_KEY_VALUE_RE.test(rk.trim())) rawKey = rk;
+    }
+    if (!rawKey) return null;
     // 只读诊断（dataProp）下只接受字符串 key：对象 / 其他非原始值不做隐式字符串转换，避免触发 toString 等
     if (read === dataProp && typeof rawKey !== 'string') return null;
+    if (typeof rawKey !== 'string' && typeof rawKey !== 'number') return null;
     var key = normalizeKey(rawKey);
     if (!isValidKey(key)) return null;
-    return { image: image, origin: origin, key: key };
+    var thumb = image ? objProp(image, 'thumbnail', read) : null;
+    var sizeHolders = [origin, source, srcOfSource, image, imageSource, value,
+      objProp(value, 'sizeOptions', read), objProp(value, 'imageParams', read)];
+    var urlHolders = [thumb, origin, source, srcOfSource, image, imageSource, value];
+    var urls = [];
+    // 只读诊断（dataProp）只需判断是否找到 key，不遍历 urls 数组元素（避免触发下标 getter）
+    if (read !== dataProp) urlHolders.forEach(function (h) {
+      if (!h) return;
+      var u = read(h, 'urls');
+      if (Array.isArray(u)) urls.push(firstHttpUrl(u));
+    });
+    return {
+      key: key,
+      width: sizeOf(sizeHolders, 'width', read),
+      height: sizeOf(sizeHolders, 'height', read),
+      urls: urls.filter(Boolean),
+    };
   }
 
   function firstHttpUrl(urls) {
@@ -436,12 +484,13 @@ var SHL = (function () {
     }
     var found = r.found;
     if (!found) return null;
-    var thumb = found.image.thumbnail && typeof found.image.thumbnail === 'object' ? found.image.thumbnail : {};
+    // 尺寸读不到时用格子内 <img> 的 naturalWidth / naturalHeight 兜底（发送时仍缺失则按 240 处理）
+    var dom = options && options.domSize && typeof options.domSize === 'object' ? options.domSize : {};
     return nativeRecent({
       key: found.key,
-      width: found.origin.width || found.image.width,
-      height: found.origin.height || found.image.height,
-      preview: firstHttpUrl(thumb.urls) || firstHttpUrl(found.origin.urls) || safePreview(domPreview),
+      width: found.width || toInt(dom.width, 0),
+      height: found.height || toInt(dom.height, 0),
+      preview: found.urls[0] || safePreview(domPreview),
     });
   }
 
@@ -1116,7 +1165,7 @@ var SHL = (function () {
   var DIAG_SKIP_PROPS = ['children', '_owner', '_store', 'return', 'stateNode', 'alternate', 'ref'];
   var NATIVE_STOP_REASONS = [
     'no_config', 'selector_mismatch', 'not_attached', 'outside_popup', 'no_root', 'no_path', 'host_root',
-    'outer_host', 'ambiguous', 'depth_limit', 'path_end', 'found', 'error',
+    'outer_host', 'ambiguous', 'depth_limit', 'path_end', 'found', 'pending', 'error',
   ];
 
   // 键名只保留代码标识符形态；疑似数据（img_ 前缀、长数字串）一律写成 *
@@ -1290,6 +1339,58 @@ var SHL = (function () {
       if (cell) return { selector: DIAG_NATIVE_CELL_SELECTORS[i], cell: cell };
     }
     return null;
+  }
+
+  /*
+   * 点击目标所属的原生贴纸格（.sticker-img-wrapper）：点在格子内部时直接取祖先；点在格子外沿
+   * （同一单格容器 .customized-sticker-item / .sticker-preview-img 的留白）时，只有容器里恰好一个格子才采用。
+   */
+  var NATIVE_CELL_HOSTS = ['.customized-sticker-item', '.sticker-preview-img'];
+
+  function nativeCellOf(target) {
+    if (!target || typeof target.closest !== 'function') return null;
+    var cell = null;
+    try { cell = target.closest(NATIVE_STICKER_SEL); } catch (e) { cell = null; }
+    if (cell) return cell;
+    for (var i = 0; i < NATIVE_CELL_HOSTS.length; i++) {
+      var host = null;
+      try { host = target.closest(NATIVE_CELL_HOSTS[i]); } catch (e) { host = null; }
+      if (!host || typeof host.querySelectorAll !== 'function') continue;
+      var inner = [];
+      try { inner = host.querySelectorAll(NATIVE_STICKER_SEL); } catch (e) { inner = []; }
+      return inner.length === 1 ? inner[0] : null;
+    }
+    return null;
+  }
+
+  /*
+   * click 时决定记录哪条原生贴纸（纯函数，便于测试）：
+   * - click 自身查找成功：用 click 的结果；
+   * - 否则只在「按下时读到的格子已从页面移除」（飞书按下即发送并卸载了面板）且在 NATIVE_PENDING_MS 内时
+   *   采用预读结果；click 落在另一个仍在页面上的格子、或同一格子仍在页面上（节点可能已被复用显示别的贴纸）时，
+   *   一律保留 click 的拒绝结果（ambiguous 等），不记录。
+   * 返回 { entry, fp, source: 'click' | 'pending' | 'none', summary }；summary 为 null 时不更新诊断摘要。
+   */
+  var NATIVE_PENDING_MS = 1500;
+
+  function resolveNativeRecord(click, pending, now) {
+    var clickSummary = click ? {
+      matchedSelector: click.match && click.match.selector,
+      hasRoot: click.lookup && click.lookup.hasRoot, hasPath: click.lookup && click.lookup.hasPath,
+      stopReason: click.lookup && click.lookup.reason, foundKey: Boolean(click.entry),
+    } : null;
+    if (click && click.entry) return { entry: click.entry, fp: click.fp, source: 'click', summary: clickSummary };
+    var usable = Boolean(pending && pending.entry && pending.cell && pending.cell.isConnected === false &&
+      typeof now === 'number' && typeof pending.time === 'number' &&
+      now >= pending.time && now - pending.time <= NATIVE_PENDING_MS);
+    // click 命中了某个格子：只有它就是那个已移除的原格子才采用预读
+    if (usable && click && click.cell !== pending.cell) usable = false;
+    if (!usable) return { entry: null, fp: '', source: 'none', summary: clickSummary };
+    return {
+      entry: pending.entry, fp: pending.fp, source: 'pending',
+      summary: { matchedSelector: pending.selector, hasRoot: pending.hasRoot, hasPath: pending.hasPath,
+        stopReason: 'pending', foundKey: true },
+    };
   }
 
   // 最近一次原生贴纸点击的脱敏摘要：只有选择器常量、两个布尔值、原因码与是否找到 key 这五项
@@ -2278,6 +2379,9 @@ var SHL = (function () {
     CONSOLE_MAX_LINES: CONSOLE_MAX_LINES,
     CONSOLE_LINE_MAX: CONSOLE_LINE_MAX,
     nativeStickerLookup: nativeStickerLookup,
+    nativeCellOf: nativeCellOf,
+    resolveNativeRecord: resolveNativeRecord,
+    NATIVE_PENDING_MS: NATIVE_PENDING_MS,
     probeNativeStickers: probeNativeStickers,
     summarizeFiber: summarizeFiber,
     imageKeyLocations: imageKeyLocations,
@@ -2376,6 +2480,7 @@ function stickerhubLarkBoot(win, doc) {
     settings: load(LS_SETTINGS, {}) || {},
     lastEditor: null,
     nativeClick: null, // 最近一次原生贴纸点击的查找结果（只含原因码与布尔值，供诊断）
+    nativePending: null, // 按下时读到的原生贴纸记录（只在内存，click 时使用一次即清除）
     updateDismissed: load(LS_UPDATE_DISMISSED, ''), // 已点「稍后」的版本号
     sendCache: null, // { fn, editor, editorId }
     emojiSignature: load(LS_EMOJI_ICON, '') || '', // 运行时确认过的原生表情按钮图标指纹
@@ -2609,14 +2714,16 @@ function stickerhubLarkBoot(win, doc) {
    * 在已注入的聊天表情面板里点了飞书原生贴纸（❤️ 收藏 / 原生贴纸包）：只读取该格子的 Fiber props 记入「最近使用」。
    * 不拦截、不改写原生点击，发送仍由飞书完成；Reaction 浮层不会被注入，因此不会记录。
    * 点到任何形如原生贴纸格的节点时，在内存里留一份不含 key / URL 的未命中原因（state.nativeClick），供诊断采集。
+   * 按下（pointerdown，捕获阶段）时先读一次并暂存，click 时由 SHL.resolveNativeRecord 决定是否采用。
    */
-  function recordNativeSticker(target, inPopup) {
+
+  function lookupNativeSticker(target, inPopup) {
     var match = SHL.matchNativeCell(target);
-    if (!match) return;
-    var lookup = {}; // 查找过程的临时结果，只在本函数内使用
+    if (!match) return null;
+    var lookup = {}; // 查找过程的临时结果，只在调用方内使用
     var entry = null;
     var fp = '';
-    var cell = target.closest(SHL.NATIVE_STICKER_SEL);
+    var cell = SHL.nativeCellOf(target);
     if (!cell) lookup.reason = 'selector_mismatch';
     else if (!root.att) lookup.reason = 'not_attached';
     else if (!inPopup || !SHL.isOwnTarget(cell, [root.att.popup])) lookup.reason = 'outside_popup';
@@ -2625,14 +2732,37 @@ function stickerhubLarkBoot(win, doc) {
       try {
         var image = cell.querySelector && cell.querySelector('img');
         var treeRoot = SHL.currentRootOf(SHL.nearestFiber(cell));
-        entry = SHL.nativeStickerFromTree(treeRoot, cell, image ? image.currentSrc || image.src : '', { trace: lookup });
+        entry = SHL.nativeStickerFromTree(treeRoot, cell, image ? image.currentSrc || image.src : '', {
+          trace: lookup,
+          domSize: image ? { width: image.naturalWidth, height: image.naturalHeight } : null,
+        });
       } catch (e) { entry = null; lookup.reason = 'error'; }
     }
-    state.nativeClick = SHL.summarizeNativeClick({
-      matchedSelector: match.selector, hasRoot: lookup.hasRoot, hasPath: lookup.hasPath,
-      stopReason: lookup.reason, foundKey: Boolean(entry),
-    });
-    if (!entry) return;
+    return { match: match, lookup: lookup, entry: entry, fp: fp, cell: cell };
+  }
+
+  function onDocPointerDown(e) {
+    var t = e.target;
+    state.nativePending = null;
+    if (!t || t.nodeType !== 1 || !root.att) return;
+    if (!SHL.isOwnTarget(t, [root.att.popup])) return;
+    var r = lookupNativeSticker(t, true);
+    if (r && r.entry) {
+      state.nativePending = {
+        cell: r.cell, entry: r.entry, fp: r.fp, time: Date.now(),
+        selector: r.match.selector, hasRoot: r.lookup.hasRoot, hasPath: r.lookup.hasPath,
+      };
+    }
+  }
+
+  function recordNativeSticker(target, inPopup) {
+    var r = lookupNativeSticker(target, inPopup);
+    var decision = SHL.resolveNativeRecord(r, state.nativePending, Date.now());
+    state.nativePending = null; // 预读结果只属于这一次按下，无论是否采用都只用一次
+    if (decision.summary) state.nativeClick = SHL.summarizeNativeClick(decision.summary);
+    var entry = decision.entry;
+    var fp = decision.fp;
+    if (!entry || !fp || fp !== currentFp()) return;
     state.recentStore = { fp: fp, list: SHL.pushRecentEntry(recentList(), entry) };
     save(LS_RECENT, state.recentStore);
   }
@@ -3457,6 +3587,7 @@ function stickerhubLarkBoot(win, doc) {
       var ed = e.target && e.target.closest && e.target.closest(EDITOR_SEL);
       if (ed) state.lastEditor = ed;
     }, true);
+    doc.addEventListener('pointerdown', onDocPointerDown, true);
     doc.addEventListener('click', onDocClick, true);
     var pending = false;
     var schedule = function () {
