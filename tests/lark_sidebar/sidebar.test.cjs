@@ -449,3 +449,327 @@ test('concurrent clicks share one upload; forced upload ignores the cached key',
   assert.equal(await forced, 'sent');
   assert.equal(item.key, 'img_v3_fake_d');
 });
+
+// ---- diagnostics（假 DOM，值均为虚构） ----
+
+function fakeEl(tag, attrs, children, extra) {
+  const node = {
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    attrs: attrs || {},
+    children: [],
+    parentElement: null,
+    rect: (extra && extra.rect) || { left: 1.4, top: 2.6, width: 10.2, height: 20.5 },
+    style: (extra && extra.style) || {},
+    // 以下内容绝不能出现在诊断输出中
+    textContent: (extra && extra.text) || '',
+    value: (extra && extra.value) || '',
+  };
+  node.className = node.attrs.class || '';
+  if (extra && extra.svgClass) node.className = { baseVal: node.attrs.class || '' };
+  node.getAttribute = (name) => (name in node.attrs ? node.attrs[name] : null);
+  node.getBoundingClientRect = () => node.rect;
+  Object.defineProperty(node, 'childElementCount', { get: () => node.children.length });
+  node.descendants = () => node.children.flatMap((c) => [c, ...c.descendants()]);
+  node.contains = (o) => node.descendants().includes(o);
+  node.matches = (sel) => matches(node, sel);
+  node.querySelectorAll = (sel) => node.descendants().filter((n) => matches(n, sel));
+  node.querySelector = (sel) => node.querySelectorAll(sel)[0] || null;
+  node.closest = (sel) => {
+    for (let cur = node; cur; cur = cur.parentElement) if (matches(cur, sel)) return cur;
+    return null;
+  };
+  (children || []).forEach((c) => { c.parentElement = node; node.children.push(c); });
+  return node;
+}
+
+// 只支持测试用到的选择器：tag、.cls、[attr="v"]、[class*="x"]、*，逗号分隔
+function matches(node, sel) {
+  return sel.split(',').map((s) => s.trim()).some((s) => {
+    if (s === '*') return true;
+    let m;
+    if ((m = /^\.([\w-]+)$/.exec(s))) return String(node.attrs.class || '').split(/\s+/).includes(m[1]);
+    if ((m = /^\[class\*="([^"]+)"\]$/.exec(s))) return String(node.attrs.class || '').includes(m[1]);
+    if ((m = /^\[([\w-]+)="([^"]*)"\]$/.exec(s))) return node.attrs[m[1]] === m[2];
+    if (/^[a-z]+$/.test(s)) return node.tagName.toLowerCase() === s;
+    return false;
+  });
+}
+
+function fakeDoc(body) {
+  const html = fakeEl('html', {}, [body]);
+  return {
+    documentElement: html,
+    body,
+    querySelectorAll: (sel) => (matches(body, sel) ? [body] : []).concat(body.querySelectorAll(sel)),
+  };
+}
+
+const getStyle = (node) => ({
+  ...node.style,
+  getPropertyValue: (name) => (node.style.vars && node.style.vars[name]) || '',
+});
+
+const SECRET_TEXT = 'SECRET_CHAT_TEXT_0001';
+const SECRET_NAME = 'Fake User Name Xyz';
+const SECRET_URL = 'https://sticker.example.test/api/media/1?sig=fake';
+
+function chatPage(withPanel) {
+  const svg = fakeEl('svg', { viewBox: '0 0 24 24', class: 'icon-svg' }, [
+    fakeEl('path', { d: 'M0 0', fill: 'currentColor' }),
+    fakeEl('path', { d: 'M1 1', fill: 'none', stroke: '#333' }),
+    fakeEl('circle', { r: '2', fill: 'currentColor' }),
+  ], { svgClass: true });
+  const emojiBtn = fakeEl('button', { class: 'toolbar-btn emoji', 'aria-label': '表情', title: '表情' }, [
+    fakeEl('span', { class: 'ud-icon' }, [svg]),
+  ]);
+  const nameBtn = fakeEl('button', { class: 'toolbar-btn', 'aria-label': SECRET_NAME + ' and more long text', title: 'user@example.test' });
+  const draftIcon = fakeEl('span', { class: 'mention-icon' }, [], { text: SECRET_TEXT });
+  const editor = fakeEl('div', { class: 'editor-kit-container', contenteditable: 'true' }, [draftIcon], {
+    text: SECRET_TEXT, rect: { left: 100, top: 600, width: 400, height: 40 },
+  });
+  const area = fakeEl('div', { class: 'lark__editor--chat' }, [
+    fakeEl('div', { class: 'toolbar' }, [emojiBtn, nameBtn]),
+    editor,
+  ]);
+  const message = fakeEl('div', { class: 'message-text' }, [], { text: SECRET_TEXT });
+  const children = [message, area];
+  let wrapper = null;
+  if (withPanel) {
+    wrapper = fakeEl('div', { class: 'sticker-img-wrapper' }, [
+      fakeEl('img', { src: SECRET_URL, alt: SECRET_NAME }),
+    ]);
+    const popover = fakeEl('div', { class: 'emoji-popover', role: 'dialog', 'data-testid': 'emoji-panel' }, [
+      fakeEl('div', { class: 'tabs' }), fakeEl('div', { class: 'content' }, [wrapper]),
+    ], {
+      style: { position: 'absolute', bottom: '48px', zIndex: '1000', backgroundColor: 'rgb(255, 255, 255)', vars: {} },
+      rect: { left: 80.4, top: 200.5, width: 360, height: 400 },
+    });
+    children.push(popover);
+  }
+  const body = fakeEl('body', { class: 'theme-light' }, children, {
+    style: { vars: { '--bg-body': ' #ffffff ', '--text-title': '#1f2329', '--fill-hover': '' } },
+  });
+  return { doc: fakeDoc(body), editor, emojiBtn, wrapper };
+}
+
+function diagnose(page) {
+  return SHL.collectDiagnostics({
+    version: '9.9.9',
+    viewport: { width: 1280, height: 800, dpr: 2 },
+    doc: page.doc,
+    getStyle,
+    editors: [page.editor],
+    editor: page.editor,
+    senderStatus: 'none',
+  });
+}
+
+test('diagnostics without a native panel reports null and still covers other sections', () => {
+  const report = diagnose(chatPage(false));
+  assert.equal(report.version, '9.9.9');
+  assert.deepEqual(report.viewport, { width: 1280, height: 800, dpr: 2 });
+  assert.deepEqual(report.editors, { count: 1, rects: [{ x: 100, y: 600, w: 400, h: 40 }], senderStatus: 'none' });
+  assert.equal(report.nativePanel, null);
+  assert.equal(report.toolbarScope.cls, 'lark__editor--chat');
+  assert.ok(Array.isArray(report.toolbarButtons) && report.toolbarButtons.length > 0);
+});
+
+test('diagnostics walks up from the native sticker grid with node summaries', () => {
+  const report = diagnose(chatPage(true));
+  assert.equal(report.nativePanel.anchor, '.sticker-img-wrapper');
+  const chain = report.nativePanel.ancestors;
+  assert.deepEqual(chain.map((n) => n.tag), ['div', 'div', 'div', 'body']); // 不含 <html>
+  assert.deepEqual(chain[0].childrenCls, ['img']);
+  const popover = chain[2];
+  assert.equal(popover.cls, 'emoji-popover');
+  assert.equal(popover.role, 'dialog');
+  assert.equal(popover.dataTestId, 'emoji-panel');
+  assert.equal(popover.childCount, 2);
+  assert.deepEqual(popover.childrenCls, ['div.tabs', 'div.content']);
+  assert.deepEqual(popover.rect, { x: 80, y: 201, w: 360, h: 400 });
+  assert.equal(popover.style.position, 'absolute');
+  assert.equal(popover.style.bottom, '48px');
+  assert.equal(popover.style.zIndex, '1000');
+  assert.equal(popover.style.transform, '');
+  assert.deepEqual(Object.keys(popover.style).length, 13);
+});
+
+test('ancestor chain is capped and class names are truncated', () => {
+  let node = fakeEl('div', { class: 'leaf ' + 'x'.repeat(300) });
+  for (let i = 0; i < 20; i++) node = fakeEl('div', { class: 'lvl' + i }, [node]);
+  let leaf = node;
+  while (leaf.children.length) leaf = leaf.children[0];
+  const chain = SHL.ancestorChain(leaf, getStyle);
+  assert.equal(chain.length, 12);
+  assert.equal(chain[0].cls.length, 160);
+  const wide = fakeEl('div', {}, Array.from({ length: 15 }, (_, i) => fakeEl('i', { class: 'c' + i })));
+  assert.equal(SHL.summarizeNode(wide, getStyle).childrenCls.length, 10);
+});
+
+test('native panel falls back to common emoji panel class names', () => {
+  const panel = fakeEl('div', { class: 'larkc-emojiPanel-root' });
+  const found = SHL.findNativePanel(fakeDoc(fakeEl('body', {}, [panel])));
+  assert.equal(found.selector, '[class*="emojiPanel"]');
+  assert.equal(found.node, panel);
+});
+
+test('toolbar summary covers buttons with SVG structure and skips the draft editor', () => {
+  const page = chatPage(false);
+  const buttons = diagnose(page).toolbarButtons;
+  assert.equal(buttons.length, 2); // emoji 按钮内的图标 span 归并到按钮；输入框内的 mention-icon 被跳过
+  const emoji = buttons[0];
+  assert.equal(emoji.tag, 'button');
+  assert.equal(emoji.cls, 'toolbar-btn emoji');
+  assert.equal(emoji.ariaLabel, '表情');
+  assert.equal(emoji.title, '表情');
+  assert.equal(emoji.hasSvg, true);
+  assert.deepEqual(emoji.svgSummary, {
+    viewBox: '0 0 24 24',
+    counts: { path: 2, circle: 1 },
+    usesFill: true,
+    usesStroke: true,
+  });
+  assert.equal(buttons[1].hasSvg, false);
+  assert.equal(buttons[1].svgSummary, null);
+  const many = fakeEl('div', {}, Array.from({ length: 40 }, () => fakeEl('button', {})));
+  assert.equal(SHL.summarizeToolbar(many, null).length, 30);
+});
+
+test('toolbar scope falls back to the 4th ancestor of the editor', () => {
+  const editor = fakeEl('div', { class: 'editor-kit-container' });
+  let node = editor;
+  const levels = [];
+  for (let i = 0; i < 6; i++) { node = fakeEl('div', { class: 'p' + i }, [node]); levels.push(node); }
+  assert.equal(SHL.toolbarScopeOf(editor), levels[3]);
+  assert.equal(SHL.toolbarScopeOf(null), null);
+});
+
+test('diagnostics never leak text, names, URLs or private labels', () => {
+  const json = JSON.stringify(diagnose(chatPage(true)));
+  for (const secret of [SECRET_TEXT, SECRET_NAME, SECRET_URL, 'user@example.test', 'sticker.example.test', 'sig=']) {
+    assert.ok(!json.includes(secret), secret);
+  }
+  assert.equal(SHL.safeLabel('表情'), '表情');
+  assert.equal(SHL.safeLabel(' Emoji '), 'Emoji');
+  assert.equal(SHL.safeLabel('Alice'), '');
+  assert.equal(SHL.safeLabel('项目群'), '');
+  assert.equal(SHL.safeLabel('someone@example.test'), '');
+  assert.equal(SHL.safeLabel('https://x'), '');
+  assert.equal(SHL.safeLabel('群 12345'), '');
+  assert.equal(SHL.safeLabel(null), '');
+});
+
+test('theme variables are read from html and body and empty values are dropped', () => {
+  const report = diagnose(chatPage(false));
+  assert.deepEqual(report.themeVars.body, { '--bg-body': '#ffffff', '--text-title': '#1f2329' });
+  assert.deepEqual(report.themeVars.root, {});
+  assert.ok(SHL.DIAG_THEME_VARS.includes('--udtoken-component-outlined-bg'));
+  const vars = SHL.collectThemeVars({ root: null, body: { } }, () => { throw new Error('boom'); }, ['--bg-body']);
+  assert.deepEqual(vars, { root: {}, body: {} });
+});
+
+test('a failing section is reported as an error without breaking the report', () => {
+  const page = chatPage(false);
+  page.doc.querySelectorAll = () => { throw new Error('boom'); };
+  const report = diagnose(page);
+  assert.equal(report.nativePanel, null); // 单个选择器失败按未找到处理
+  const broken = SHL.collectDiagnostics({ version: '1.0.0', doc: null, getStyle, editors: [], editor: null });
+  assert.deepEqual(broken.themeVars, { error: 'section_failed' });
+  assert.deepEqual(broken.toolbarButtons, []);
+  assert.deepEqual(broken.viewport, { width: 0, height: 0, dpr: 0 });
+});
+
+test('unknown short labels, SVG paint values and URL-like theme values never reach the report', () => {
+  const page = chatPage(true);
+  const toolbar = page.emojiBtn.parentElement;
+  const grad = fakeEl('svg', { viewBox: '0 0 16 16' }, [
+    fakeEl('path', { fill: 'url(#Fake_Grad_Secret)', stroke: 'url(https://assets.example.test/fake.svg#g)' }),
+  ]);
+  for (const btn of [
+    fakeEl('button', { 'aria-label': 'Alice', title: '项目群' }, [grad]),
+    fakeEl('div', { role: 'button', 'aria-label': '张三', title: 'Bob' }),
+  ]) { btn.parentElement = toolbar; toolbar.children.push(btn); }
+  page.doc.body.style.vars['--bg-float'] = 'url(https://assets.example.test/fake-bg.png)';
+  page.doc.body.style.vars['--line-border-card'] = 'url("data:image/png;base64,AAAA")';
+  page.doc.body.style.backgroundColor = 'rgb(1, 2, 3)';
+  const report = diagnose(page);
+  const json = JSON.stringify(report);
+  for (const secret of ['Alice', '项目群', '张三', 'Bob', 'Fake_Grad_Secret', 'assets.example.test', 'base64', 'url(']) {
+    assert.ok(!json.includes(secret), secret);
+  }
+  const labels = report.toolbarButtons.map((b) => [b.ariaLabel, b.title]);
+  assert.deepEqual(labels, [['表情', '表情'], ['', ''], ['', ''], ['', '']]);
+  assert.deepEqual(report.toolbarButtons[2].svgSummary, {
+    viewBox: '0 0 16 16', counts: { path: 1 }, usesFill: true, usesStroke: true,
+  });
+  assert.equal(report.themeVars.body['--bg-float'], undefined);
+  assert.equal(report.themeVars.body['--bg-body'], '#ffffff');
+  assert.equal(SHL.safeValue('URL(x)'), '');
+  assert.equal(SHL.safeValue(' 0 2px 4px rgba(0,0,0,.1) '), '0 2px 4px rgba(0,0,0,.1)');
+});
+
+test('section errors use a fixed code instead of the exception text', () => {
+  const page = chatPage(false);
+  Object.defineProperty(page.doc, 'documentElement', { get: () => { throw new Error('SECRET_ERROR_TEXT'); } });
+  const report = diagnose(page);
+  assert.deepEqual(report.themeVars, { error: 'section_failed' });
+  assert.ok(!JSON.stringify(report).includes('SECRET_ERROR_TEXT'));
+});
+
+test('hidden native panel nodes are ignored and visible candidates win in priority order', () => {
+  const hidden = () => fakeEl('div', { class: 'sticker-img-wrapper' }, [], {
+    rect: { left: 0, top: 0, width: 0, height: 0 }, style: { display: 'none' },
+  });
+  const onlyHidden = fakeDoc(fakeEl('body', {}, [hidden()]));
+  assert.equal(SHL.findNativePanel(onlyHidden, getStyle), null);
+  const invisible = fakeEl('div', { class: 'sticker-img-wrapper' }, [], { style: { visibility: 'hidden' } });
+  assert.equal(SHL.findNativePanel(fakeDoc(fakeEl('body', {}, [invisible])), getStyle), null);
+
+  const visible = fakeEl('div', { class: 'sticker-img-wrapper' });
+  const found = SHL.findNativePanel(fakeDoc(fakeEl('body', {}, [hidden(), visible])), getStyle);
+  assert.equal(found.node, visible);
+  assert.equal(found.selector, '.sticker-img-wrapper');
+
+  // 贴纸格只有隐藏节点时，回退到可见的表情面板类名特征
+  const panel = fakeEl('div', { class: 'larkc-emojiPanel-root' });
+  const fallback = SHL.findNativePanel(fakeDoc(fakeEl('body', {}, [hidden(), panel])), getStyle);
+  assert.equal(fallback.node, panel);
+
+  const page = chatPage(false);
+  const stale = hidden();
+  stale.parentElement = page.doc.body;
+  page.doc.body.children.push(stale);
+  assert.equal(diagnose(page).nativePanel, null);
+});
+
+function deepFreeze(o) {
+  Object.values(o).forEach((v) => { if (v && typeof v === 'object' && !Object.isFrozen(v)) deepFreeze(v); });
+  return Object.freeze(o);
+}
+
+test('peekSenderStatus matches resolveSender outcomes without touching the send cache', () => {
+  const editor = {};
+  const fn = () => 1;
+  const cache = deepFreeze({ fn, editor, editorId: 'e1' });
+  const before = { ...cache };
+  assert.equal(SHL.peekSenderStatus({ status: 'ok', fn: () => 2 }, cache, editor, 'e1', true), 'ok');
+  assert.equal(SHL.peekSenderStatus({ status: 'none', fn: null }, cache, editor, 'e1', true), 'cached');
+  assert.equal(SHL.peekSenderStatus({ status: 'none', fn: null }, cache, editor, 'e2', true), 'none');
+  for (const status of ['ambiguous', 'unlocated', 'incomplete']) {
+    assert.equal(SHL.peekSenderStatus({ status, fn: null }, cache, editor, 'e1', true), status);
+  }
+  assert.equal(SHL.peekSenderStatus(null, null, editor, '', true), 'unlocated');
+  assert.deepEqual({ ...cache }, before);
+  assert.equal(cache.fn, fn);
+});
+
+test('diagnostics UI uses the read-only sender check, never resolveSender', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const body = /function diagnosticsText\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(body.includes('peekSender('));
+  assert.ok(!body.includes('resolveSender('));
+  const peek = /function peekSender\(editor\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(!/sendCache\s*=/.test(peek));
+});
