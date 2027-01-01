@@ -27,8 +27,12 @@
  *   脚本内不写死任何域名。
  * - 热更新（渲染层，免终端、免改 App 包）：注入到 lark-api.asar 的本脚本同时是 Loader 与内置兜底版。
  *   运行中的侧边栏在后台向本机配置的后端固定路径（/api/lark-sidebar/hot 与 /api/lark-sidebar/sidebar.js）
- *   检查并下载更高版本的 sidebar.js，缓存到 localStorage，下次打开飞书时由内置 Loader 执行；
+ *   检查并下载更高版本的 sidebar.js，缓存到 localStorage；在安全时机（表情面板关闭、没有进行中的发送 / 上传）
+ *   先调用本版本的 dispose() 撤销全部副作用，再当场执行并启动新版本，不用重开飞书（新版本启动失败时
+ *   记为失败并重新启动切换前的版本）。打开飞书时由内置 Loader 执行缓存版本；
  *   未开启热更新、缓存缺失、协议不符或执行出错时运行内置版本（出错的版本记为失败，不再重试）。
+ * - 卸载约定：UI 的全部副作用经 createEffects 登记器创建，dispose() 后页面恢复到未注入的状态；
+ *   tests/lark_sidebar/effects_lint.test.cjs 静态检查登记器以外的直接调用（规则见 lark_sidebar/README.md）。
  *   传输安全由用户选择的 HTTP/HTTPS 承担，与同步接口一致；响应中的任何 URL 一律不使用。
  * - 注入工具本身（Loader）需要更新时，提示用户复制本地拼出的更新命令到终端执行
  *   （改写 App 包需要终端的「App 管理」权限，渲染层无法完成）。
@@ -2185,7 +2189,7 @@ var SHL = (function () {
       delete win[PROBE_FLAG];
       script = doc.createElement('script');
       script.textContent = 'window["' + PROBE_FLAG + '"]="inline";';
-      scriptParent(doc).appendChild(script);
+      scriptParent(doc).appendChild(script); // fx-allow: 诊断探测的临时脚本，finally 中立即移除
       var ok = win[PROBE_FLAG] === 'inline';
       return { allowed: ok, errorName: ok ? '' : 'blocked' };
     } catch (e) {
@@ -2225,9 +2229,9 @@ var SHL = (function () {
           finish({ allowed: ok, errorName: ok ? '' : 'blocked' });
         };
         script.onerror = function () { finish({ allowed: false, errorName: 'load_error' }); };
-        timer = win.setTimeout(function () { finish({ allowed: false, errorName: 'timeout' }); }, timeoutMs || PROBE_BLOB_TIMEOUT_MS);
+        timer = win.setTimeout(function () { finish({ allowed: false, errorName: 'timeout' }); }, timeoutMs || PROBE_BLOB_TIMEOUT_MS); // fx-allow: 诊断探测超时，finish 中清除
         script.src = url;
-        scriptParent(doc).appendChild(script);
+        scriptParent(doc).appendChild(script); // fx-allow: 诊断探测的临时脚本，finish 中移除
       } catch (e) {
         finish({ allowed: false, errorName: errorName(e) });
       }
@@ -2241,7 +2245,7 @@ var SHL = (function () {
       var d = String((e && (e.effectiveDirective || e.violatedDirective)) || '').split(' ')[0];
       if (PROBE_DIRECTIVE_RE.test(d) && directives.indexOf(d) === -1) directives.push(d);
     };
-    try { doc.addEventListener('securitypolicyviolation', handler); } catch (e) { /* ignore */ }
+    try { doc.addEventListener('securitypolicyviolation', handler); } catch (e) { /* ignore */ } // fx-allow: 诊断探测期间临时监听，stop() 中移除
     return function stop() {
       try { doc.removeEventListener('securitypolicyviolation', handler); } catch (e) { /* ignore */ }
       return directives;
@@ -3010,25 +3014,25 @@ var SHL = (function () {
     var el = opts.el;
     var runner = opts.runner;
     var st = opts.state;
-    var details = el('details', { class: 'shl-console' });
+    var details = el('details', { class: 'shl-console', ontoggle: function () { st.open = details.open; } });
     if (st.open) details.open = true;
-    details.addEventListener('toggle', function () { st.open = details.open; });
+    // 按键不冒泡到飞书（避免触发快捷键或关闭表情面板）；⌘/Ctrl+Enter 运行
+    var stopKey = function (e) { e.stopPropagation(); };
     var input = el('textarea', {
       class: 'shl-console-in', spellcheck: 'false', rows: '5',
       placeholder: '输入 JS，⌘+Enter 运行。例如：navigator.userAgent',
-    });
-    input.value = st.code;
-    input.addEventListener('input', function () { st.code = input.value; });
-    // 按键不冒泡到飞书（避免触发快捷键或关闭表情面板）；⌘/Ctrl+Enter 运行
-    ['keydown', 'keyup', 'keypress'].forEach(function (type) {
-      input.addEventListener(type, function (e) {
+      oninput: function () { st.code = input.value; },
+      onkeydown: function (e) {
         e.stopPropagation();
-        if (type === 'keydown' && e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+        if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
           e.preventDefault();
           opts.onRun();
         }
-      });
+      },
+      onkeyup: stopKey,
+      onkeypress: stopKey,
     });
+    input.value = st.code;
     var out = el('pre', { class: 'shl-console-out' });
     out.textContent = runner.text();
     details.appendChild(el('summary', { text: '调试控制台（高级）' }));
@@ -3363,7 +3367,7 @@ var SHL = (function () {
     att.listener = function (e) {
       if (!isOwnTarget(e && e.target, [own.bar, own.overlay]) && onNativeClick) onNativeClick(e);
     };
-    root.addEventListener('click', att.listener, true);
+    root.addEventListener('click', att.listener, true); // fx-allow: 飞书面板根容器上的监听，detachFromPanel 移除（卸载时经 fx.onDispose 执行）
     settlePanel(att, parts.scroller);
     return att;
   }
@@ -3538,6 +3542,227 @@ var SHL = (function () {
 
 
 
+  // ---------------------------------------------------------------- effects（副作用登记器与卸载约定）
+  /*
+   * 卸载约定：UI 的全部副作用（页面级事件监听、observer、定时器、动画帧、插入 document 的节点与样式、
+   * 网络请求）只经 createEffects 创建并登记，dispose() 按登记表全部撤销，页面恢复到未注入的状态。
+   * tests/lark_sidebar/effects_lint.test.cjs 静态扫描本文件：登记器实现（fx-registry:begin / end 之间）
+   * 以外直接出现这些调用即判失败；确有必要的例外在同一行写 `fx-allow: 原因` 放行，检查会报出例外数量。
+   * dispose() 之后：所有登记入口变为空操作；进行中的请求被中止，且经登记器返回的 Promise 不再结算，
+   * 旧版本的异步回调不会在卸载后改写页面。
+   */
+  // fx-registry:begin
+  function createEffects(win) {
+    var disposed = false;
+    var timers = []; // { kind: 'timeout' | 'interval' | 'frame', id }
+    var listeners = []; // { target, type, fn, capture }
+    var observers = [];
+    var nodes = [];
+    var requests = []; // AbortController（不支持中止时为占位对象）
+    var cleanups = [];
+    var holds = 0;
+
+    function drop(list, item) {
+      var i = list.indexOf(item);
+      if (i !== -1) list.splice(i, 1);
+    }
+
+    function cancelTimer(rec) {
+      try {
+        if (rec.kind === 'interval') win.clearInterval(rec.id);
+        else if (rec.kind === 'frame') win.cancelAnimationFrame(rec.id);
+        else win.clearTimeout(rec.id);
+      } catch (e) { /* ignore */ }
+    }
+
+    // 卸载后 Promise 不再结算：旧版本的 then / catch 不会在新版本运行时执行
+    function guard(promise) {
+      return new Promise(function (resolve, reject) {
+        Promise.resolve(promise).then(function (v) { if (!disposed) resolve(v); }, function (e) { if (!disposed) reject(e); });
+      });
+    }
+
+    /*
+     * 响应头到达后请求仍保持登记（可中止）：正文读取结束才移除。调用方在同一轮事件循环内没有读取正文
+     * （如只看状态码）时，下一轮移除。正文读取方法同样经 guard，卸载后不再结算。
+     */
+    function wrapResponse(resp, done) {
+      var reading = false;
+      var out = {
+        ok: resp.ok, status: resp.status, statusText: resp.statusText, headers: resp.headers,
+        url: resp.url, redirected: resp.redirected, type: resp.type,
+      };
+      ['json', 'text', 'blob', 'arrayBuffer'].forEach(function (m) {
+        out[m] = function () {
+          reading = true;
+          var r;
+          try { r = Promise.resolve(resp[m]()); } catch (e) { r = Promise.reject(e); }
+          r.then(done, done);
+          return guard(r);
+        };
+      });
+      var rec = { kind: 'timeout', id: null };
+      rec.id = win.setTimeout(function () {
+        drop(timers, rec);
+        if (!reading) done();
+      }, 0);
+      timers.push(rec);
+      return out;
+    }
+
+    function captureOf(opts) {
+      return Boolean(opts === true || (opts && typeof opts === 'object' && opts.capture));
+    }
+
+    return {
+      isDisposed: function () { return disposed; },
+
+      timeout: function (fn, ms) {
+        if (disposed) return null;
+        var rec = { kind: 'timeout', id: null };
+        rec.id = win.setTimeout(function () {
+          drop(timers, rec);
+          if (!disposed) fn();
+        }, ms);
+        timers.push(rec);
+        return rec;
+      },
+
+      interval: function (fn, ms) {
+        if (disposed) return null;
+        var rec = { kind: 'interval', id: null };
+        rec.id = win.setInterval(function () { if (!disposed) fn(); }, ms);
+        timers.push(rec);
+        return rec;
+      },
+
+      frame: function (fn) {
+        if (disposed) return null;
+        var rec = { kind: 'frame', id: null };
+        rec.id = win.requestAnimationFrame(function (t) {
+          drop(timers, rec);
+          if (!disposed) fn(t);
+        });
+        timers.push(rec);
+        return rec;
+      },
+
+      // 取消 timeout / interval / frame 返回的句柄；句柄为空或已结束时忽略
+      clear: function (rec) {
+        if (!rec || timers.indexOf(rec) === -1) return;
+        drop(timers, rec);
+        cancelTimer(rec);
+      },
+
+      // 页面级（document / window / 飞书原生节点）事件监听；返回单独移除的函数
+      listen: function (target, type, fn, opts) {
+        if (disposed || !target) return function () {};
+        var rec = { target: target, type: type, fn: fn, capture: captureOf(opts) };
+        target.addEventListener(type, fn, opts);
+        listeners.push(rec);
+        return function () {
+          if (listeners.indexOf(rec) === -1) return;
+          drop(listeners, rec);
+          try { target.removeEventListener(type, fn, rec.capture); } catch (e) { /* ignore */ }
+        };
+      },
+
+      observe: function (Ctor, callback, target, options) {
+        if (disposed) return null;
+        var obs = new Ctor(callback);
+        observers.push(obs);
+        obs.observe(target, options);
+        return obs;
+      },
+
+      // 把节点插入页面容器（document.head / body 等），卸载时移除
+      mount: function (parent, node) {
+        if (disposed) return node;
+        nodes.push(node);
+        parent.appendChild(node);
+        return node;
+      },
+
+      // 可中止的请求：卸载时中止（含正文读取阶段）并丢弃结果
+      fetch: function (url, init) {
+        if (disposed) return new Promise(function () {});
+        var ctrl = typeof win.AbortController === 'function' ? new win.AbortController() : { abort: function () {} };
+        var opts = {};
+        Object.keys(init || {}).forEach(function (k) { opts[k] = init[k]; });
+        if (ctrl.signal) opts.signal = ctrl.signal;
+        requests.push(ctrl);
+        var done = function () { drop(requests, ctrl); };
+        var p;
+        try { p = Promise.resolve(win.fetch(url, opts)); } catch (e) { p = Promise.reject(e); }
+        return guard(p.then(function (resp) {
+          if (disposed) return resp;
+          return wrapResponse(resp, done);
+        }, function (e) {
+          done();
+          throw e;
+        }));
+      },
+
+      // 登记进行中的操作（发送、上传、复制图片）：busy() 为 true 时不切换版本
+      hold: function (promise) {
+        holds++;
+        var release = function () { holds--; };
+        Promise.resolve(promise).then(release, release);
+        return guard(promise);
+      },
+
+      busy: function () { return holds > 0; },
+
+      // 卸载时执行的还原步骤（如还原改写过的飞书原生节点），按登记的逆序最先执行
+      onDispose: function (fn) {
+        if (!disposed) cleanups.push(fn);
+      },
+
+      counts: function () {
+        return {
+          timers: timers.length, listeners: listeners.length, observers: observers.length,
+          nodes: nodes.length, requests: requests.length, cleanups: cleanups.length,
+        };
+      },
+
+      dispose: function () {
+        if (disposed) return;
+        disposed = true;
+        cleanups.splice(0).reverse().forEach(function (fn) { try { fn(); } catch (e) { /* ignore */ } });
+        timers.splice(0).forEach(cancelTimer);
+        listeners.splice(0).forEach(function (l) {
+          try { l.target.removeEventListener(l.type, l.fn, l.capture); } catch (e) { /* ignore */ }
+        });
+        observers.splice(0).forEach(function (o) { try { o.disconnect(); } catch (e) { /* ignore */ } });
+        requests.splice(0).forEach(function (c) { try { c.abort(); } catch (e) { /* ignore */ } });
+        nodes.splice(0).forEach(function (n) {
+          var parent = n && (n.parentNode || n.parentElement);
+          try { if (parent) parent.removeChild(n); } catch (e) { /* ignore */ }
+        });
+      },
+    };
+  }
+  // fx-registry:end
+
+  // 运行中切换版本的时机：返回空串表示可以切换，否则返回阻塞原因
+  function hotSwapBlocker(s) {
+    if (!s || s.disposed) return 'disposed';
+    if (s.panelOpen) return 'panel_open';
+    if (s.sending) return 'sending';
+    if (s.hotBusy) return 'hot_busy';
+    if (s.diagBusy) return 'diag_busy';
+    if (s.loginBusy) return 'login_busy';
+    if (s.recentBusy) return 'recent_busy';
+    return '';
+  }
+
+  // 运行中应切换到的缓存版本：与内置 Loader 启动时的选择一致（hotCandidate），且不是当前运行的版本
+  function hotSwapTarget(store, opts) {
+    var pick = hotCandidate(store, opts);
+    if (!pick.entry || pick.entry.version === opts.running) return null;
+    return pick.entry;
+  }
+
   // ---------------------------------------------------------------- hot update（热更新）
 
   var STORAGE_KEYS = { settings: 'stickerhub_lark_settings', hot: 'stickerhub_lark_hot' };
@@ -3699,9 +3924,13 @@ var SHL = (function () {
   // 设置页与诊断用的热更新状态文案
   function hotStatusText(loader) {
     var info = loader || {};
-    if (info.source === 'remote') return '当前运行热更新版本 v' + info.running + '（内置 v' + info.bundled + '）';
-    if (info.source === 'fallback') return '热更新版本执行失败，已回退内置版本 v' + info.bundled;
-    return '当前运行内置版本 v' + (info.bundled || '');
+    var text;
+    if (info.source === 'remote') text = '当前运行热更新版本 v' + info.running + '（内置 v' + info.bundled + '）';
+    else if (info.source === 'fallback') text = '热更新版本执行失败，已回退内置版本 v' + info.bundled;
+    else text = '当前运行内置版本 v' + (info.bundled || '');
+    // 运行中切换失败：失败的版本已标记，不再重试，继续运行切换前的版本
+    if (info.swapFailed) text += '；v' + info.swapFailed + ' 切换失败，继续运行当前版本';
+    return text;
   }
 
   return {
@@ -3840,6 +4069,9 @@ var SHL = (function () {
     hotCandidate: hotCandidate,
     evaluateHotScript: evaluateHotScript,
     hotStatusText: hotStatusText,
+    createEffects: createEffects,
+    hotSwapBlocker: hotSwapBlocker,
+    hotSwapTarget: hotSwapTarget,
     persistSettings: persistSettings,
     hotRefreshMode: hotRefreshMode,
     nativeStickerFromTree: nativeStickerFromTree,
@@ -3868,14 +4100,21 @@ var SHL = (function () {
 function stickerhubLarkBoot(win, doc, config) {
   'use strict';
   if (win.__STICKERHUB_LARK__) return;
-  win.__STICKERHUB_LARK__ = { version: STICKERHUB_LARK_VERSION };
+  // 全部副作用经 fx 登记；instance.dispose() 撤销后页面恢复到未注入的状态，可以当场启动另一个版本
+  var fx = SHL.createEffects(win);
+  var instance = { version: STICKERHUB_LARK_VERSION, dispose: dispose };
+  win.__STICKERHUB_LARK__ = instance;
 
   var CONFIG = config || STICKERHUB_LARK_CONFIG || {};
-  // 内置 Loader 记录的运行来源；缺失时（如旧 Loader）视为内置版本
-  var LOADER = win.__STICKERHUB_LARK_LOADER__ || {
-    bundled: STICKERHUB_LARK_VERSION, protocol: STICKERHUB_LARK_HOT_PROTOCOL,
-    source: 'bundled', running: STICKERHUB_LARK_VERSION, reason: '',
-  };
+  // 内置 Loader 记录的运行来源；缺失时（如旧 Loader）视为内置版本。运行中切换版本时由前后两个版本共享
+  var LOADER = win.__STICKERHUB_LARK_LOADER__;
+  if (!LOADER || typeof LOADER !== 'object') {
+    LOADER = {
+      bundled: STICKERHUB_LARK_VERSION, protocol: STICKERHUB_LARK_HOT_PROTOCOL,
+      source: 'bundled', running: STICKERHUB_LARK_VERSION, reason: '',
+    };
+    win.__STICKERHUB_LARK_LOADER__ = LOADER;
+  }
   var LS_SETTINGS = SHL.STORAGE_KEYS.settings;
   var LS_HOT = SHL.STORAGE_KEYS.hot;
   var HOT_FIRST_CHECK_MS = 15 * 1000;
@@ -3919,7 +4158,9 @@ function stickerhubLarkBoot(win, doc, config) {
     } catch (e) { return fallback; }
   }
 
+  // 卸载后不再写本机缓存：切换版本后旧实例迟到的结果不能覆盖新版本的数据
   function save(key, value) {
+    if (fx.isDisposed()) return;
     try { win.localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* ignore */ }
   }
 
@@ -3928,7 +4169,7 @@ function stickerhubLarkBoot(win, doc, config) {
     Object.keys(attrs || {}).forEach(function (k) {
       if (k === 'text') node.textContent = attrs[k];
       else if (k === 'class') node.className = attrs[k];
-      else if (k.indexOf('on') === 0) node.addEventListener(k.slice(2), attrs[k]);
+      else if (k.indexOf('on') === 0) node.addEventListener(k.slice(2), attrs[k]); // fx-allow: 自有节点上的监听，随节点移除
       else node.setAttribute(k, attrs[k]);
     });
     (children || []).forEach(function (c) { if (c) node.appendChild(c); });
@@ -3950,7 +4191,7 @@ function stickerhubLarkBoot(win, doc, config) {
   // 与原生表情面板的行为一致
   function isolate(node) {
     ['mousedown', 'click', 'keydown', 'keyup', 'keypress', 'input'].forEach(function (type) {
-      node.addEventListener(type, function (e) {
+      node.addEventListener(type, function (e) { // fx-allow: 自有节点（二层 Tab 栏 / 覆盖层）上的监听，随节点移除
         e.stopPropagation();
         if (type === 'mousedown' && !isTextField(e.target)) e.preventDefault();
       });
@@ -3959,18 +4200,19 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function mount() {
     if (root.bar) return;
-    doc.head.appendChild(el('style', { text: SHL.panelCss() }));
-    doc.body.appendChild(rainbowDefs());
-    root.toast = el('div', { id: 'shl-toast' });
-    doc.body.appendChild(root.toast);
+    fx.mount(doc.head, el('style', { text: SHL.panelCss() }));
+    fx.mount(doc.body, rainbowDefs());
+    root.toast = fx.mount(doc.body, el('div', { id: 'shl-toast' }));
     root.tabs = el('div', { class: 'shl-tabs' });
     root.tools = el('div', { class: 'shl-tools' });
     root.bar = el('div', { class: 'shl-bar', 'data-stickerhub': 'bar' }, [root.tabs, root.tools]);
-    root.searchInput = el('input', { type: 'search', placeholder: '搜索 emoji 或包名' });
-    root.searchInput.addEventListener('input', function () {
-      state.query = root.searchInput.value;
-      renderContent();
-      renderBar();
+    root.searchInput = el('input', {
+      type: 'search', placeholder: '搜索 emoji 或包名',
+      oninput: function () {
+        state.query = root.searchInput.value;
+        renderContent();
+        renderBar();
+      },
     });
     root.search = el('div', { class: 'shl-search' }, [root.searchInput]);
     root.banner = el('div', {});
@@ -4007,11 +4249,11 @@ function stickerhubLarkBoot(win, doc, config) {
 
   var toastTimer = null;
   function toast(text, ms) {
-    if (!root.toast) return;
+    if (!root.toast || fx.isDisposed()) return;
     root.toast.textContent = text;
     root.toast.style.display = 'block';
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { root.toast.style.display = 'none'; }, ms || 2600);
+    fx.clear(toastTimer);
+    toastTimer = fx.timeout(function () { root.toast.style.display = 'none'; }, ms || 2600);
   }
 
   // ---------------------------------------------------------------- editor tracking
@@ -4095,6 +4337,7 @@ function stickerhubLarkBoot(win, doc, config) {
 
   // 给每个聊天输入区识别出的原生表情按钮加七彩样式，失效的旧按钮去掉样式
   function markEmojiButtons() {
+    if (fx.isDisposed()) return;
     var hasUpdate = Boolean(pendingUpdate());
     var next = [];
     chatAreas().forEach(function (area) {
@@ -4249,8 +4492,8 @@ function stickerhubLarkBoot(win, doc, config) {
     learnEmojiButton();
     render();
     // 飞书定位库可能在弹窗长高后重新定位，稍后再校正几次
-    settleTimers.forEach(clearTimeout);
-    settleTimers = [50, 200, 600].map(function (ms) { return setTimeout(settle, ms); });
+    settleTimers.forEach(function (t) { fx.clear(t); });
+    settleTimers = [50, 200, 600].map(function (ms) { return fx.timeout(settle, ms); });
     syncPacks(false);
     maybeSyncRecent();
   }
@@ -4268,10 +4511,13 @@ function stickerhubLarkBoot(win, doc, config) {
   }
 
   function tick() {
+    if (fx.isDisposed()) return;
     markEmojiButtons();
     var found = locateChatPanel();
     if (!found) {
       if (root.att) dropAttachment();
+      // 面板已关闭：已下载的新版本在这里当场切换（会卸载本版本，必须是本轮最后一步）
+      maybeSwap();
       return;
     }
     if (!root.att || root.att.root !== found.root || !SHL.isAttached(root.att)) {
@@ -4328,7 +4574,7 @@ function stickerhubLarkBoot(win, doc, config) {
     state.error = '';
     render();
     var url = SHL.normalizeServer(state.settings.server) + '/api/sync/packs';
-    return win.fetch(url, {
+    return fx.fetch(url, {
       method: 'GET',
       headers: { Authorization: 'Bearer ' + String(state.settings.token).trim() },
       credentials: 'omit',
@@ -4411,7 +4657,7 @@ function stickerhubLarkBoot(win, doc, config) {
     return el('div', { class: 'shl-update' }, [
       el('span', {
         text: ready
-          ? '新版本 v' + latest + ' 已通过热更新下载，重新打开飞书后生效'
+          ? '新版本 v' + latest + ' 已通过热更新下载，关闭表情面板后自动切换'
           : '新版本 v' + latest + '（当前 v' + STICKERHUB_LARK_VERSION + '）',
       }),
       ready ? null : el('button', { class: 'shl-primary', text: '复制更新命令', onclick: copyUpdateCommand }),
@@ -4456,8 +4702,8 @@ function stickerhubLarkBoot(win, doc, config) {
     not_newer: '已是最新',
     current: '已是最新（正在运行热更新版本）',
     failed_before: '后端当前版本执行失败过，等待后端提供新版本',
-    cached: '新版本已下载，重新打开飞书后生效',
-    downloaded: '新版本已下载，重新打开飞书后生效',
+    cached: '新版本已下载，关闭表情面板后自动切换',
+    downloaded: '新版本已下载，关闭表情面板后自动切换',
     unavailable: '后端未提供热更新',
     rate_limited: '检查过于频繁，稍后再试',
     network: '网络请求失败',
@@ -4473,7 +4719,7 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function hotFetch(url) {
     // redirect: 'error'：两个固定路径一旦返回重定向即按失败处理，请求不会离开配置的后端
-    return win.fetch(url, {
+    return fx.fetch(url, {
       method: 'GET', credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer', redirect: 'error',
     })
       .then(function (resp) {
@@ -4484,7 +4730,7 @@ function stickerhubLarkBoot(win, doc, config) {
       }, function () { throw hotError('network'); });
   }
 
-  // 后台检查并下载新版本到 localStorage；不执行下载的脚本（下次启动由内置 Loader 执行）
+  // 后台检查并下载新版本到 localStorage；下载完成后在面板关闭时当场切换（见 maybeSwap）
   function checkHotUpdate(manual) {
     if (hot.busy) return Promise.resolve();
     hot.latest = '';
@@ -4517,12 +4763,11 @@ function stickerhubLarkBoot(win, doc, config) {
       }).then(function (source) {
         var bad = SHL.validateHotScript(source, meta, LOADER.protocol);
         if (bad) throw hotError(bad);
-        if (SHL.normalizeServer(state.settings.server) !== server) return;
+        if (SHL.normalizeServer(state.settings.server) !== server || fx.isDisposed()) return;
         try {
           win.localStorage.setItem(LS_HOT, JSON.stringify(SHL.hotStoreEntry(server, meta, source, LOADER.protocol, Date.now())));
         } catch (e) { throw hotError('storage_full'); }
         hot.status = 'downloaded';
-        toast('StickerHub v' + meta.version + ' 已下载，重新打开飞书后生效', 4000);
         markEmojiButtons();
         // 设置页里可能有未保存的输入：只刷新热更新状态行，不重建表单
         if (SHL.hotRefreshMode(state.view) === 'render') render();
@@ -4533,8 +4778,122 @@ function stickerhubLarkBoot(win, doc, config) {
       hot.busy = false;
       hot.checkedAt = Date.now();
       paintHot();
+      if (hot.status === 'downloaded' || hot.status === 'cached') {
+        // 面板关着就当场切换；开着则提示，等面板关闭后由 tick 切换
+        if (requestSwap()) return;
+        if (hot.status === 'downloaded' || manual) {
+          toast('StickerHub v' + meta.version + ' 已下载，关闭表情面板后自动切换', 4000);
+          return;
+        }
+      }
       if (manual && hot.status !== 'downloaded') toast(hotStatusLine(), 3000);
     });
+  }
+
+  // ---------------------------------------------------------------- 运行中切换版本（热更新当场生效）
+
+  var swap = { wanted: false };
+
+  function swapBlocker() {
+    var phase = login.flow ? login.flow.flow.state().phase : 'idle';
+    return SHL.hotSwapBlocker({
+      disposed: fx.isDisposed(),
+      panelOpen: Boolean(root.att) || state.overlayOpen,
+      sending: fx.busy(),
+      hotBusy: hot.busy,
+      diagBusy: diag.busy || diag.countdown > 0,
+      loginBusy: phase === 'starting' || phase === 'waiting',
+      // 最近使用有待上传或正在同步的操作：等上传完成再切换
+      recentBusy: recentTimer !== null || recentSync.state().inflight || Object.keys(recentFlushes).length > 0,
+    });
+  }
+
+  function swapTarget() {
+    return SHL.hotSwapTarget(hotStore(), {
+      enabled: SHL.hotUpdateEnabled(state.settings, CONFIG),
+      server: state.settings.server || CONFIG.defaultServer || '',
+      bundledVersion: LOADER.bundled,
+      protocol: LOADER.protocol,
+      running: LOADER.running || STICKERHUB_LARK_VERSION,
+    });
+  }
+
+  // 登记「有新版本待切换」并立即尝试一次；已切换返回 true
+  function requestSwap() {
+    if (!swapTarget()) return false;
+    swap.wanted = true;
+    return maybeSwap();
+  }
+
+  // 安全时机（面板关闭、没有进行中的发送 / 上传 / 热更新检查 / 诊断 / 登录）才切换
+  function maybeSwap() {
+    if (!swap.wanted || swapBlocker()) return false;
+    swap.wanted = false;
+    var entry = swapTarget();
+    if (!entry) return false;
+    switchTo(entry);
+    return true;
+  }
+
+  /*
+   * 卸载本版本后执行并启动新版本。新版本启动失败时：先调用它自己的 dispose()（若已登记），
+   * 把该版本记为失败（与内置 Loader 的回退规则一致，不再执行），再重新启动本版本（切换前正在运行、
+   * 已验证可用的版本）。下次打开飞书由内置 Loader 按原规则选择版本。
+   */
+  function switchTo(entry) {
+    var before = { source: LOADER.source, running: LOADER.running, reason: LOADER.reason, error: LOADER.error };
+    dispose();
+    try {
+      var exp = SHL.evaluateHotScript(entry.source, win, doc);
+      if (exp.version !== entry.version || exp.protocol !== LOADER.protocol) {
+        throw new Error('热更新脚本版本或协议与缓存记录不符');
+      }
+      LOADER.source = 'remote';
+      LOADER.running = exp.version;
+      LOADER.reason = '';
+      LOADER.error = '';
+      LOADER.swapFailed = '';
+      LOADER.notice = { kind: 'switched', version: exp.version };
+      exp.boot(win, doc, CONFIG);
+      if (!win.__STICKERHUB_LARK__) throw new Error('热更新脚本没有启动');
+    } catch (e) {
+      var broken = win.__STICKERHUB_LARK__;
+      if (broken && broken !== instance && typeof broken.dispose === 'function') {
+        try { broken.dispose(); } catch (_) { /* ignore */ }
+      }
+      clearInstanceSlot();
+      var name = String((e && e.name) || 'Error');
+      Object.keys(before).forEach(function (k) { LOADER[k] = before[k]; });
+      LOADER.swapFailed = entry.version;
+      LOADER.swapError = name;
+      LOADER.notice = { kind: 'failed', version: entry.version };
+      try { win.localStorage.setItem(LS_HOT, JSON.stringify(SHL.markHotFailed(entry, name, Date.now()))); } catch (_) { /* ignore */ }
+      try { console.error('[StickerHub] 切换到热更新版本失败，继续运行 v' + STICKERHUB_LARK_VERSION, e); } catch (_) { /* ignore */ }
+      stickerhubLarkBoot(win, doc, CONFIG);
+    }
+  }
+
+  // 启动后提示上一次运行中切换的结果（由切换前的版本写入共享的 LOADER.notice）
+  function showSwapNotice() {
+    var n = LOADER.notice;
+    if (!n || typeof n !== 'object') return;
+    LOADER.notice = null;
+    if (n.kind === 'switched' && n.version === STICKERHUB_LARK_VERSION) {
+      toast('StickerHub 已更新到 v' + STICKERHUB_LARK_VERSION, 3000);
+    } else if (n.kind === 'failed') {
+      toast('StickerHub v' + n.version + ' 启动失败，已继续使用 v' + STICKERHUB_LARK_VERSION, 4500);
+    }
+  }
+
+  function clearInstanceSlot() {
+    try { delete win.__STICKERHUB_LARK__; } catch (e) { win.__STICKERHUB_LARK__ = undefined; }
+  }
+
+  // 卸载约定：撤销本版本登记的全部副作用，页面恢复到未注入的状态；重复调用无副作用
+  function dispose() {
+    if (fx.isDisposed()) return;
+    fx.dispose();
+    if (win.__STICKERHUB_LARK__ === instance) clearInstanceSlot();
   }
 
   function clearHotCache() {
@@ -4558,6 +4917,8 @@ function stickerhubLarkBoot(win, doc, config) {
       error: String(LOADER.error || ''),
       cachedVersion: store && typeof store.source === 'string' ? String(store.version || '') : '',
       failedVersion: store && store.failed ? String(store.failed.version || '') : '',
+      swapFailed: String(LOADER.swapFailed || ''),
+      swapError: String(LOADER.swapError || ''),
       lastStatus: hot.status,
     };
   }
@@ -4577,7 +4938,8 @@ function stickerhubLarkBoot(win, doc, config) {
     box.appendChild(el('div', {
       class: 'shl-hint',
       text: (locked ? '注入时已用 --no-hot-update 关闭热更新；之后的更新与重注会沿用该选择，需在更新命令末尾加 --hot-update 才能重新开启。' :
-        '新版本在后台下载，下次打开飞书生效；关闭即安全模式，只运行注入时的内置版本。热更新版本出错时自动回退内置版本。') +
+        '新版本在后台下载，关闭表情面板后自动切换，不用重开飞书；关闭即安全模式，只运行注入时的内置版本。' +
+        '热更新版本出错时自动回退，出错的版本不再使用。') +
         ' ' + SHL.hotStatusText(LOADER) + '。',
     }));
     root.hotLine = el('div', { class: 'shl-hint' });
@@ -4601,7 +4963,7 @@ function stickerhubLarkBoot(win, doc, config) {
   var recentTimer = null;
 
   var recentSync = SHL.createRecentSync({
-    fetch: function (url, init) { return win.fetch(url, init); },
+    fetch: function (url, init) { return fx.fetch(url, init); },
     now: function () { return Date.now(); },
     context: function () {
       return {
@@ -4624,8 +4986,8 @@ function stickerhubLarkBoot(win, doc, config) {
   function recordRecent(op) {
     state.recentStore = SHL.recordRecentOp(state.recentStore, op, currentFp(), Date.now());
     save(LS_RECENT, state.recentStore);
-    if (recentTimer !== null) clearTimeout(recentTimer);
-    recentTimer = setTimeout(function () { recentTimer = null; recentSync.sync(); }, RECENT_PUSH_DELAY_MS);
+    fx.clear(recentTimer);
+    recentTimer = fx.timeout(function () { recentTimer = null; recentSync.sync(); }, RECENT_PUSH_DELAY_MS);
   }
 
   // 打开表情面板、同步贴纸包后：节流拉取其他设备的更新
@@ -4693,8 +5055,9 @@ function stickerhubLarkBoot(win, doc, config) {
         : '无法确认要发送到哪个会话：请先点一下目标会话的输入框，再点贴纸', 4000);
       return;
     }
-    if (native) sendFlow.sendNative(resolved.fn, pack, item);
-    else sendFlow.send(resolved.fn, pack, item, forceUpload);
+    // 发送与上传期间登记为进行中：切换版本要等它们结束
+    if (native) fx.hold(sendFlow.sendNative(resolved.fn, pack, item));
+    else fx.hold(sendFlow.send(resolved.fn, pack, item, forceUpload));
   }
 
   function afterSend(ctx, pack, item) {
@@ -4713,7 +5076,7 @@ function stickerhubLarkBoot(win, doc, config) {
   function uploadItem(item) {
     var call = sdkUploader();
     if (!call) return Promise.reject(new Error('当前飞书版本不支持客户端上传'));
-    return win.fetch(item.url, { credentials: 'omit', cache: 'force-cache', referrerPolicy: 'no-referrer' })
+    return fx.fetch(item.url, { credentials: 'omit', cache: 'force-cache', referrerPolicy: 'no-referrer' })
       .then(function (r) {
         if (!r.ok) throw new Error('读取原图失败 HTTP ' + r.status);
         return r.blob();
@@ -4758,7 +5121,7 @@ function stickerhubLarkBoot(win, doc, config) {
     var token = ctx.token;
     if (ctx.fp !== currentFp() || !url || !token || !SHL.isValidKey(key)) return;
     try {
-      win.fetch(url, {
+      fx.fetch(url, {
         method: 'PUT',
         headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
         body: JSON.stringify({ image_key: key }),
@@ -4775,7 +5138,11 @@ function stickerhubLarkBoot(win, doc, config) {
 
   // 降级：把素材转成 PNG 写入剪贴板，由用户 ⌘V 粘贴发送（GIF 会变为静态首帧）
   function copyAsImage(item, prefix) {
-    win.fetch(item.url, { credentials: 'omit', cache: 'force-cache', referrerPolicy: 'no-referrer' })
+    fx.hold(copyImage(item, prefix));
+  }
+
+  function copyImage(item, prefix) {
+    return fx.fetch(item.url, { credentials: 'omit', cache: 'force-cache', referrerPolicy: 'no-referrer' })
       .then(function (r) {
         if (!r.ok) throw new Error('HTTP ' + r.status);
         return r.blob();
@@ -4810,10 +5177,12 @@ function stickerhubLarkBoot(win, doc, config) {
   // ---------------------------------------------------------------- render
 
   function img(src, alt) {
-    var node = el('img', { alt: alt || '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });
-    node.addEventListener('error', function () {
-      // 签名 URL 过期时自动刷新一次
-      if (packs().length && !state.loading && Date.now() - state.cache.fetchedAt > 60 * 1000) syncPacks(true);
+    // 签名 URL 过期时自动刷新一次
+    var node = el('img', {
+      alt: alt || '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer',
+      onerror: function () {
+        if (packs().length && !state.loading && Date.now() - state.cache.fetchedAt > 60 * 1000) syncPacks(true);
+      },
     });
     node.src = src;
     return node;
@@ -4831,9 +5200,9 @@ function stickerhubLarkBoot(win, doc, config) {
       ]);
     };
     if (!src) return ph();
-    var node = el('img', { alt: '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer' });
-    node.addEventListener('error', function () {
-      if (node.parentNode) node.parentNode.replaceChild(ph(), node);
+    var node = el('img', {
+      alt: '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer',
+      onerror: function () { if (node.parentNode) node.parentNode.replaceChild(ph(), node); },
     });
     node.src = thumbSrc(src);
     return node;
@@ -4877,7 +5246,7 @@ function stickerhubLarkBoot(win, doc, config) {
   function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
 
   function render() {
-    if (!root.bar) return;
+    if (!root.bar || fx.isDisposed()) return;
     renderBar();
     root.overlay.className = 'shl-overlay' + (state.overlayOpen ? ' open' : '');
     if (!state.overlayOpen) return;
@@ -5036,13 +5405,14 @@ function stickerhubLarkBoot(win, doc, config) {
   function waitRecentFlush(token) {
     var pending = recentFlushes[token];
     if (!pending) return Promise.resolve();
-    return Promise.race([pending, new Promise(function (resolve) { setTimeout(resolve, RECENT_FLUSH_WAIT_MS); })]);
+    return Promise.race([pending, new Promise(function (resolve) { fx.timeout(resolve, RECENT_FLUSH_WAIT_MS); })]);
   }
 
   // 放弃等待进行中的最近使用同步（其结果仍按所用凭据记录），下次触发立即重新同步
   function resetRecentSync() {
     recentSync.reset();
-    if (recentTimer !== null) { clearTimeout(recentTimer); recentTimer = null; }
+    fx.clear(recentTimer);
+    recentTimer = null;
   }
 
   // ---------------------------------------------------------------- 浏览器一键登录
@@ -5053,9 +5423,9 @@ function stickerhubLarkBoot(win, doc, config) {
     if (!login.flow) {
       login.flow = SHL.createLoginController({
         flow: {
-          fetch: function (url, init) { return win.fetch(url, init); },
-          setTimeout: function (fn, ms) { return win.setTimeout(fn, ms); },
-          clearTimeout: function (id) { win.clearTimeout(id); },
+          fetch: function (url, init) { return fx.fetch(url, init); },
+          setTimeout: function (fn, ms) { return fx.timeout(fn, ms); },
+          clearTimeout: function (id) { fx.clear(id); },
           now: function () { return Date.now(); },
           openUrl: openExternal,
           onChange: paintLogin,
@@ -5119,7 +5489,7 @@ function stickerhubLarkBoot(win, doc, config) {
     if (!urls || !token) return;
     waitRecentFlush(token).then(function () {
       try {
-        return win.fetch(urls.logout, {
+        return fx.fetch(urls.logout, {
           method: 'DELETE', headers: { Authorization: 'Bearer ' + token },
           credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
         });
@@ -5487,7 +5857,7 @@ function stickerhubLarkBoot(win, doc, config) {
     box.appendChild(view.details);
     root.dbg = view;
     // 设置页在 renderSettings() 返回后才挂载：输出文本已在创建时写入，这里挂载后再滚到底部
-    win.requestAnimationFrame(paintConsole);
+    fx.frame(paintConsole);
   }
 
   function runConsole() {
@@ -5533,9 +5903,10 @@ function stickerhubLarkBoot(win, doc, config) {
     d.nowBtn.disabled = busy;
     while (d.out.firstChild) d.out.removeChild(d.out.firstChild);
     if (!diag.output) return;
-    var area = el('textarea', { class: 'shl-diag-out', readonly: 'readonly', spellcheck: 'false' });
+    var area = el('textarea', {
+      class: 'shl-diag-out', readonly: 'readonly', spellcheck: 'false', onfocus: function () { area.select(); },
+    });
     area.value = diag.output;
-    area.addEventListener('focus', function () { area.select(); });
     d.out.appendChild(el('div', { class: 'shl-hint', text: '无法写入剪贴板，请全选下面的内容复制：' }));
     d.out.appendChild(area);
   }
@@ -5546,10 +5917,10 @@ function stickerhubLarkBoot(win, doc, config) {
     diag.countdown = delaySec;
     toast('请立即切到飞书原生贴纸 Tab', delaySec * 1000);
     paintDiagnostics();
-    diag.timer = setInterval(function () {
+    diag.timer = fx.interval(function () {
       diag.countdown--;
       if (diag.countdown > 0) { paintDiagnostics(); return; }
-      clearInterval(diag.timer);
+      fx.clear(diag.timer);
       diag.timer = null;
       diag.countdown = 0;
       finishDiagnostics();
@@ -5636,33 +6007,55 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function start() {
     if (!doc.body || !doc.head) return false;
+    // 卸载时最先还原改写过的飞书原生节点：摘下二层 Tab 栏与覆盖层、去掉表情按钮的七彩样式、释放缩略图地址
+    fx.onDispose(function () {
+      if (root.att) dropAttachment();
+      root.emojiButtons.forEach(function (b) { SHL.setRainbow(b.node, false, false); });
+      root.emojiButtons = [];
+      var U = win.URL;
+      Object.keys(thumbUrls).forEach(function (k) {
+        try { U.revokeObjectURL(thumbUrls[k]); } catch (e) { /* ignore */ }
+      });
+      thumbUrls = {};
+      thumbOrder = [];
+    });
     mount();
-    doc.addEventListener('focusin', function (e) {
+    fx.listen(doc, 'focusin', function (e) {
       var ed = e.target && e.target.closest && e.target.closest(EDITOR_SEL);
       if (ed) state.lastEditor = ed;
     }, true);
-    doc.addEventListener('pointerdown', onDocPointerDown, true);
-    doc.addEventListener('click', onDocClick, true);
+    fx.listen(doc, 'pointerdown', onDocPointerDown, true);
+    fx.listen(doc, 'click', onDocClick, true);
     var pending = false;
     var schedule = function () {
       if (pending) return;
       pending = true;
-      win.requestAnimationFrame(function () {
+      fx.frame(function () {
         pending = false;
         tick();
       });
     };
     // 面板挂载/卸载靠 DOM 变更触发；弹出动画结束、按钮类名被 React 重写等不产生节点变更的情况靠低频轮询兜底
-    new win.MutationObserver(schedule).observe(doc.body, { childList: true, subtree: true });
-    win.setInterval(schedule, POLL_MS);
-    win.addEventListener('resize', schedule);
+    fx.observe(win.MutationObserver, schedule, doc.body, { childList: true, subtree: true });
+    fx.interval(schedule, POLL_MS);
+    fx.listen(win, 'resize', schedule);
     schedule();
-    win.setTimeout(function () { checkHotUpdate(false); }, HOT_FIRST_CHECK_MS);
-    win.setInterval(function () { checkHotUpdate(false); }, HOT_CHECK_INTERVAL_MS);
+    fx.timeout(function () { checkHotUpdate(false); }, HOT_FIRST_CHECK_MS);
+    fx.interval(function () { checkHotUpdate(false); }, HOT_CHECK_INTERVAL_MS);
+    showSwapNotice();
     return true;
   }
 
-  if (!start()) doc.addEventListener('DOMContentLoaded', start, { once: true });
+  // 启动中途出错时先撤销已登记的副作用再抛出，内置 Loader 回退时页面上不会残留半套界面
+  function safeStart() {
+    try { return start(); } catch (e) {
+      dispose();
+      throw e;
+    }
+  }
+
+  if (!safeStart()) fx.listen(doc, 'DOMContentLoaded', safeStart, { once: true });
+  return instance;
 }
 
 // ==================================================================== Loader（仅飞书渲染层）
@@ -5677,7 +6070,7 @@ function stickerhubLarkLoad(win, doc, bundledBoot) {
   if (win.__STICKERHUB_LARK__) return;
   // 等 DOM 就绪后再选择版本并启动：缓存版本的首次挂载与选择在同一个 try 内，挂载出错也能回退内置版本
   if (!doc.body || !doc.head) {
-    doc.addEventListener('DOMContentLoaded', function () { stickerhubLarkLoad(win, doc, bundledBoot); }, { once: true });
+    doc.addEventListener('DOMContentLoaded', function () { stickerhubLarkLoad(win, doc, bundledBoot); }, { once: true }); // fx-allow: 内置 Loader 在任何版本启动前登记一次（once）
     return;
   }
   var bootBundled = bundledBoot || stickerhubLarkBoot;

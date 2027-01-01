@@ -1552,7 +1552,7 @@ test('settings change flushes with the old credential before revoking it and nev
   assert.ok(!apply.includes('removeItem(LS_RECENT)') && !apply.includes('migrateRecentStore(null)'));
   const revoke = /function revokeOwnToken\(server, token\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(revoke.indexOf('waitRecentFlush(token)') !== -1);
-  assert.ok(revoke.indexOf('waitRecentFlush(token)') < revoke.indexOf('win.fetch(urls.logout'));
+  assert.ok(revoke.indexOf('waitRecentFlush(token)') < revoke.indexOf('fx.fetch(urls.logout'));
   // 打开面板与同步贴纸包后节流拉取，本机操作后稍后上传
   assert.ok(/syncPacks\(false\);\n {4}maybeSyncRecent\(\);/.test(js));
   const record = /function recordRecent\(op\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
@@ -2177,7 +2177,7 @@ test('native capture stores a thumbnail and the recent cell renders it through a
   const lookup = /function lookupNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(lookup.includes('thumbnail: image ? SHL.nativeThumbnail(image, doc)'));
   const placeholder = /function nativeImg\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(placeholder.includes('node.src = thumbSrc(src)') && placeholder.includes("addEventListener('error'"));
+  assert.ok(placeholder.includes('node.src = thumbSrc(src)') && placeholder.includes('onerror:'));
   const thumb = /function thumbSrc\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(thumb.includes('SHL.safeThumb(src)') && thumb.includes('createObjectURL') && thumb.includes('revokeObjectURL'));
 });
@@ -2231,7 +2231,7 @@ test('recent tab UI wires native capture, remove button and native resend', () =
   assert.ok(lookup.includes('domSize:') && lookup.includes('naturalWidth'));
   assert.ok(!lookup.includes('preventDefault') && !lookup.includes('stopPropagation'));
   // 按下时（捕获阶段）先读并暂存，click 时只在同一格子或格子已卸载时使用一次
-  assert.ok(js.includes("doc.addEventListener('pointerdown', onDocPointerDown, true);"));
+  assert.ok(js.includes("fx.listen(doc, 'pointerdown', onDocPointerDown, true);"));
   const down = /function onDocPointerDown\(e\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(down.includes('lookupNativeSticker(t, true)') && down.includes('root.att.popup'));
   assert.ok(!down.includes('preventDefault') && !down.includes('stopPropagation') && !down.includes('save('));
@@ -2740,7 +2740,7 @@ test('settings render a collapsed debug console with key isolation, run/clear/co
   const render = /function renderDiagnostics\(box\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(render.includes('renderConsole(box)'));
   const con = /function renderConsole\(box\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(con.includes('SHL.buildConsoleView(') && con.includes('requestAnimationFrame(paintConsole)'));
+  assert.ok(con.includes('SHL.buildConsoleView(') && con.includes('fx.frame(paintConsole)'));
   const runner = /function consoleRunner\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(runner.includes('nativeConsole: win.console') && runner.includes('FunctionCtor: win.Function'));
   const paint = /function paintConsole\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
