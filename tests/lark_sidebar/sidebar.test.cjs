@@ -3146,7 +3146,9 @@ test('debug console keeps visible output, code and open state when settings are 
   const first = SHL.buildConsoleView({ el, runner, state: st, onRun, onCopy: () => {} });
   assert.equal(first.details.open, false); // 默认收起
   assert.equal(findAll(first.details, (n) => n.tag === 'summary')[0].textContent, '调试控制台（高级）');
-  assert.deepEqual(findAll(first.details, (n) => n.tag === 'button').map((b) => b.textContent), ['运行', '清空', '复制输出']);
+  assert.deepEqual(findAll(first.details, (n) => n.tag === 'button').map((b) => b.textContent), ['运行', '清空', '复制全部输出']);
+  // 输出区可拖选：带可选中标记（isolate 不阻止其中的 mousedown 默认行为）
+  assert.ok(first.out.attrs.class.split(' ').includes(SHL.SELECTABLE_CLASS));
   first.input.value = '6 * 7';
   first.input.fire('input');
   first.details.open = true;
@@ -4987,4 +4989,200 @@ test('per-cell image results are summarized without keys or addresses', () => {
   assert.deepEqual(full.cells.rows, [{ section: 'recent', index: 2, source: 'cache', result: 'ok' }]);
   assert.equal(full.tabs.favorites, 2);
   assert.equal(full.harvest.cells, 3);
+});
+
+// ---------------------------------------------------------------- AKKIA-864：飞书收藏即时刷新与删除（虚构数据）
+
+function fakeStore() {
+  const seen = [];
+  return { seen, getState() { return {}; }, subscribe() { return () => {}; }, dispatch(a) { seen.push(a); return 'ret:' + (a && a.type); } };
+}
+
+test('favoritesFromAction only accepts CUSTOMIZED_STICKERS_CHANGE with an object array payload', () => {
+  const list = [fakeNativeSticker('img_v3_a')];
+  assert.equal(SHL.favoritesFromAction({ type: 'CUSTOMIZED_STICKERS_CHANGE', payload: list }), list);
+  assert.deepEqual(SHL.favoritesFromAction({ type: 'CUSTOMIZED_STICKERS_CHANGE', payload: [] }), []);
+  assert.equal(SHL.favoritesFromAction({ type: 'OTHER', payload: list }), null);
+  assert.equal(SHL.favoritesFromAction({ type: 'CUSTOMIZED_STICKERS_CHANGE', payload: {} }), null);
+  assert.equal(SHL.favoritesFromAction({ type: 'CUSTOMIZED_STICKERS_CHANGE', payload: [null] }), null);
+  assert.equal(SHL.favoritesFromAction(() => {}), null);
+});
+
+test('hookStoreDispatch passes every action through, reports favorites changes and restores cleanly', () => {
+  const store = fakeStore();
+  const origDispatch = store.dispatch;
+  const pushed = [];
+  const restore = SHL.hookStoreDispatch(store, (l) => pushed.push(l));
+  const list = [fakeNativeSticker('img_v3_a')];
+  assert.equal(store.dispatch({ type: 'X' }), 'ret:X');
+  assert.equal(store.dispatch({ type: 'CUSTOMIZED_STICKERS_CHANGE', payload: list }), 'ret:CUSTOMIZED_STICKERS_CHANGE');
+  assert.deepEqual(store.seen.map((a) => a.type), ['X', 'CUSTOMIZED_STICKERS_CHANGE']);
+  assert.deepEqual(pushed, [list]);
+  // 回调出错不影响飞书的派发
+  const bad = fakeStore();
+  SHL.hookStoreDispatch(bad, () => { throw new Error('boom'); });
+  assert.equal(bad.dispatch({ type: 'CUSTOMIZED_STICKERS_CHANGE', payload: [] }), 'ret:CUSTOMIZED_STICKERS_CHANGE');
+  restore();
+  assert.equal(store.dispatch, origDispatch);
+  // 被别人再包一层后还原：不拆别人的包装，只停止回调
+  const s2 = fakeStore();
+  const got = [];
+  const r2 = SHL.hookStoreDispatch(s2, (l) => got.push(l));
+  const ours = s2.dispatch;
+  s2.dispatch = function (a) { return ours.call(this, a); };
+  const theirs = s2.dispatch;
+  r2();
+  assert.equal(s2.dispatch, theirs);
+  s2.dispatch({ type: 'CUSTOMIZED_STICKERS_CHANGE', payload: [] });
+  assert.deepEqual(got, []);
+});
+
+// 虚构的 Fiber 树：Provider(store) > Connect(ex) > ex 实例（deleteSticker + props.customizedStickers）
+function fakeFavoritesTree(list, opts) {
+  const o = opts || {};
+  const store = fakeStore();
+  const inst = { props: { customizedStickers: list }, deleteSticker: o.deleteSticker || (async () => {}) };
+  const exFiber = { tag: 1, stateNode: inst, memoizedProps: inst.props, child: null, sibling: null };
+  const other = { tag: 0, memoizedProps: { context: { todoStore: fakeStore(), name: 'x' } }, child: null, sibling: null };
+  const provider = { tag: 10, memoizedProps: { store }, child: exFiber, sibling: other };
+  const root = { tag: 3, memoizedProps: null, child: provider, sibling: null };
+  if (o.twoOwners) {
+    const inst2 = { props: { customizedStickers: list }, deleteSticker: async () => {} };
+    other.child = { tag: 1, stateNode: inst2, memoizedProps: inst2.props, child: null, sibling: null };
+  }
+  return { root, store, inst };
+}
+
+test('findStores finds props.store and stores inside props.context; findFavoritesOwner needs a unique list owner', () => {
+  const list = [fakeNativeSticker('img_v3_a')];
+  const t = fakeFavoritesTree(list);
+  const stores = SHL.findStores(t.root);
+  assert.equal(stores.length, 2);
+  assert.ok(stores.includes(t.store));
+  const owner = SHL.findFavoritesOwner(t.root);
+  assert.equal(owner.inst, t.inst);
+  assert.equal(owner.list, list);
+  assert.equal(SHL.findFavoritesOwner(fakeFavoritesTree(list, { twoOwners: true }).root), null);
+  assert.equal(SHL.findFavoritesOwner(null), null);
+});
+
+test('pickFavoriteTarget requires both image key and stickerId to match exactly one favorite', () => {
+  const a = fakeNativeSticker('img_v3_a');
+  const b = fakeNativeSticker('img_v3_b');
+  const list = [a, b];
+  assert.equal(SHL.pickFavoriteTarget(list, 'img_v3_b', 's-img_v3_b'), b);
+  assert.equal(SHL.pickFavoriteTarget(list, 'img_v3_b', 's-img_v3_a'), null); // key 与编号不对应
+  assert.equal(SHL.pickFavoriteTarget(list, 'img_v3_c', 's-img_v3_c'), null);
+  assert.equal(SHL.pickFavoriteTarget([a, { ...a }], 'img_v3_a', 's-img_v3_a'), null); // 不唯一时不猜
+  assert.equal(SHL.pickFavoriteTarget(list, '', 's-img_v3_a'), null);
+});
+
+// state：{ seq, pushed, ownerList, waits }；owner 为原生列表组件的替身
+function favDeps(state, owner) {
+  return {
+    findOwner: () => owner,
+    pushSeq: () => state.seq || 0,
+    latestPush: () => state.pushed || null,
+    ownerList: () => (state.ownerList === undefined ? (owner && owner.list) : state.ownerList),
+    wait: () => { state.waits = (state.waits || 0) + 1; return Promise.resolve(); },
+    stepMs: 100,
+    timeoutMs: 500,
+  };
+}
+
+const TARGET_B = { key: 'img_v3_b', stickerId: 's-img_v3_b' };
+
+test('deleteNativeFavorite passes the original favorite object and a lock stub, then confirms by a list pushed after the call', async () => {
+  const a = fakeNativeSticker('img_v3_a');
+  const b = fakeNativeSticker('img_v3_b');
+  const state = {};
+  const calls = [];
+  const owner = {
+    list: [a, b],
+    inst: {
+      deleteSticker(sticker, lock) {
+        calls.push(sticker);
+        assert.equal(typeof lock.lock, 'function');
+        assert.equal(typeof lock.unlock, 'function');
+        lock.unlock();
+        // 飞书在调用内同步派发 CUSTOMIZED_STICKERS_CHANGE：新列表去掉这一张
+        state.seq = 1;
+        state.pushed = owner.list.filter((s) => s !== sticker);
+        return Promise.resolve();
+      },
+    },
+  };
+  const res = await SHL.deleteNativeFavorite(favDeps(state, owner), TARGET_B);
+  assert.deepEqual(res, { ok: true, reason: '', list: [a] });
+  assert.equal(res.list, state.pushed); // 返回确认用的那份新列表
+  assert.deepEqual(calls, [b]);
+  assert.deepEqual(state.pushed, [a]); // 只删了目标，列表即时更新
+});
+
+test('deleteNativeFavorite also accepts the native list component switching to a new array without the target', async () => {
+  const a = fakeNativeSticker('img_v3_a');
+  const b = fakeNativeSticker('img_v3_b');
+  const state = {};
+  const owner = { list: [a, b], inst: { deleteSticker() { state.ownerList = [a]; return new Promise(() => {}); } } };
+  const res = await SHL.deleteNativeFavorite(favDeps(state, owner), TARGET_B);
+  assert.equal(res.ok, true);
+  assert.equal(res.list, state.ownerList);
+});
+
+test('deleteNativeFavorite times out from the call even if the native promise never settles, and swallows late rejections', async () => {
+  const b = fakeNativeSticker('img_v3_b');
+  const state = {};
+  let reject;
+  const owner = { list: [b], inst: { deleteSticker() { return new Promise((_, rj) => { reject = rj; }); } } };
+  const res = await SHL.deleteNativeFavorite(favDeps(state, owner), TARGET_B);
+  assert.deepEqual(res, { ok: false, reason: 'not_confirmed' });
+  assert.equal(state.waits, 5); // 500 ms / 100 ms，从调用起计时
+  reject(new Error('late'));
+  await new Promise((r) => setImmediate(r)); // 迟到的拒绝不会成为未处理的 rejection
+});
+
+test('deleteNativeFavorite never trusts lists from before the call', async () => {
+  const b = fakeNativeSticker('img_v3_b');
+  const noopOwner = () => ({ list: [b], inst: { deleteSticker() { return Promise.resolve(); } } });
+  // 调用前已有一份不含目标的旧推送 / 缓存，调用后没有新推送：不算成功
+  const stalePush = { seq: 3, pushed: [] };
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps(stalePush, noopOwner()), TARGET_B), { ok: false, reason: 'not_confirmed' });
+  // 原生列表组件的数组没换（旧缓存不变）：不算成功
+  const sameList = {};
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps(sameList, noopOwner()), TARGET_B), { ok: false, reason: 'not_confirmed' });
+  // 调用后来了新推送但仍含目标（别的变化）：继续等，最终未确认
+  const owner = noopOwner();
+  const unrelated = {};
+  owner.inst.deleteSticker = () => { unrelated.seq = 1; unrelated.pushed = [b]; return Promise.resolve(); };
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps(unrelated, owner), TARGET_B), { ok: false, reason: 'not_confirmed' });
+});
+
+test('deleteNativeFavorite never calls delete without an exact target and reports failures for the fallback', async () => {
+  const a = fakeNativeSticker('img_v3_a');
+  let called = 0;
+  const owner = { list: [a], inst: { deleteSticker() { called++; return Promise.resolve(); } } };
+  // 找不到原生列表组件
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps({}, null), { key: 'img_v3_a', stickerId: 's-img_v3_a' }),
+    { ok: false, reason: 'no_owner' });
+  // 列表里没有对应的这一张：不调用删除
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps({}, owner), { key: 'img_v3_x', stickerId: 's-img_v3_x' }),
+    { ok: false, reason: 'not_found' });
+  assert.equal(called, 0);
+  // 调用同步抛错
+  const throwing = { list: [a], inst: { deleteSticker() { throw new Error('x'); } } };
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps({}, throwing), { key: 'img_v3_a', stickerId: 's-img_v3_a' }),
+    { ok: false, reason: 'call_failed' });
+  Object.keys(SHL.FAVORITE_DELETE_REASONS).forEach((k) => assert.ok(SHL.FAVORITE_DELETE_REASONS[k]));
+});
+
+test('favorites shown after a native change follow the pushed list, not the stale cached one', () => {
+  // 实机探测：增删后原生面板外层缓存的列表落后一拍，派发的新列表才是最新的
+  const stale = [fakeNativeSticker('img_v3_new'), fakeNativeSticker('img_v3_a')];
+  const pushed = [fakeNativeSticker('img_v3_a')];
+  const store = fakeStore();
+  let latest = null;
+  SHL.hookStoreDispatch(store, (l) => { latest = l; });
+  store.dispatch({ type: SHL.FAVORITES_CHANGE_ACTION, payload: pushed });
+  const shown = SHL.favoriteEntries(latest || stale).map((e) => e.item.key);
+  assert.deepEqual(shown, ['img_v3_a']);
 });

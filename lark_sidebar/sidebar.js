@@ -40,7 +40,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.7';
+var STICKERHUB_LARK_VERSION = '1.8.8';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -659,7 +659,8 @@ var SHL = (function () {
    * 借用原生格子图片地址的协议放行规则。飞书渲染层用自己的图片协议显示贴纸（1.8.6 实机诊断：协议归类为 other，
    * 借用一次都没成功），协议名随客户端版本可能变化，因此不写死：只在飞书自己的贴纸 <img> 已用某个协议加载成功时，
    * 才在本次会话内放行这个协议（learnImageScheme）。放行结果只存在内存：借来的地址只给我们的 <img> 显示、
-   * 经登记器读取字节写入本机原图缓存，不写进最近使用记录、不同步到后端、不进诊断（诊断只报协议名）。
+   * 经登记器读取字节写入本机原图缓存，不写进最近使用记录、不随最近使用同步到后端。诊断另行原样记录格子与聊天贴纸
+   * 的图片地址（含未放行的协议，见 gifProbe / seenSrc），只上传到自己的后端。
    * 脚本类、本地文件、浏览器内部页与非图片协议一律不放行，即使飞书页面里出现。
    */
   var IMAGE_SCHEME_RE = /^([a-z][a-z0-9+.-]{0,31}):/i;
@@ -1355,6 +1356,178 @@ var SHL = (function () {
     return out;
   }
 
+  /*
+   * ❤️ 收藏的增删与即时刷新（AKKIA-864，依据 1.8.7 实机探测）：
+   * - 飞书每次收藏变化（无论在哪添加 / 删除）都向 Redux store 派发 CUSTOMIZED_STICKERS_CHANGE，payload 是完整的新收藏列表；
+   *   原生面板外层组件 hooks 里缓存的 customizedStickers 会落后一拍（删除后仍是删除前的列表），所以刷新以这个 action 为准。
+   * - 删除入口是原生 ❤️ 页列表组件实例上的 deleteSticker(sticker, lock)：sticker 为收藏列表里的原对象，lock 为
+   *   { lock, unlock }（原生右键菜单用来锁定列表），函数内部捕获错误并自行提示，返回的 Promise 总是成功，
+   *   因此删除结果以收藏列表里这张贴纸是否消失为准。它不带二次确认（原生右键菜单点「删除」即删），确认由我们的面板负责。
+   */
+  var FAVORITES_CHANGE_ACTION = 'CUSTOMIZED_STICKERS_CHANGE';
+  var FAVORITE_OWNER_SCAN = 20000;
+  var STORE_SCAN = 20000;
+  var STORES_MAX = 5;
+
+  // CUSTOMIZED_STICKERS_CHANGE 的新收藏列表；不是这个 action 或 payload 不是对象数组时返回 null
+  function favoritesFromAction(action) {
+    if (!action || typeof action !== 'object' || action.type !== FAVORITES_CHANGE_ACTION) return null;
+    var list = action.payload;
+    if (!Array.isArray(list)) return null;
+    for (var i = 0; i < list.length; i++) if (!list[i] || typeof list[i] !== 'object') return null;
+    return list;
+  }
+
+  function isStoreLike(v) {
+    return Boolean(v) && typeof v === 'object' && typeof v.dispatch === 'function' &&
+      typeof v.getState === 'function' && typeof v.subscribe === 'function';
+  }
+
+  // 当前提交树里组件 props（含 props.context）上的 Redux store（去重，最多 STORES_MAX 个）
+  function findStores(treeRoot, limit) {
+    var out = [];
+    var stack = treeRoot ? [treeRoot] : [];
+    var add = function (v) { if (isStoreLike(v) && out.indexOf(v) === -1 && out.length < STORES_MAX) out.push(v); };
+    for (var n = 0; stack.length && n < (limit || STORE_SCAN) && out.length < STORES_MAX; n++) {
+      var f = stack.pop();
+      var mp = f.memoizedProps;
+      if (f.tag !== 5 && f.tag !== 6 && mp && typeof mp === 'object') {
+        try {
+          add(mp.store);
+          if (mp.context && typeof mp.context === 'object') Object.keys(mp.context).slice(0, 80).forEach(function (k) { add(mp.context[k]); });
+        } catch (e) { /* ignore */ }
+      }
+      if (f.sibling) stack.push(f.sibling);
+      if (f.child) stack.push(f.child);
+    }
+    return out;
+  }
+
+  /*
+   * 包一层 store.dispatch：原样派发后，遇到收藏变化 action 调用 onFavorites(新列表)（回调出错不影响飞书）。
+   * 返回还原函数：dispatch 仍是我们的包装时换回原函数；已被别人再包过一层时只停用回调，保持透传。
+   */
+  function hookStoreDispatch(store, onFavorites) {
+    var orig = store.dispatch;
+    var active = true;
+    var wrapper = function (action) {
+      var ret = orig.apply(this, arguments);
+      if (active) {
+        var list = null;
+        try { list = favoritesFromAction(action); } catch (e) { list = null; }
+        if (list) { try { onFavorites(list); } catch (e) { /* ignore */ } }
+      }
+      return ret;
+    };
+    store.dispatch = wrapper;
+    return function restore() {
+      active = false;
+      try { if (store.dispatch === wrapper) store.dispatch = orig; } catch (e) { /* ignore */ }
+    };
+  }
+
+  /*
+   * 原生 ❤️ 页的收藏列表组件：类组件实例自带 deleteSticker 函数，props.customizedStickers 为数组。
+   * 只在原生 ❤️ 页已渲染时存在；返回 { inst, list }，没有或不唯一时返回 null。
+   */
+  function findFavoritesOwner(treeRoot, limit) {
+    var hit = null;
+    var stack = treeRoot ? [treeRoot] : [];
+    for (var n = 0; stack.length && n < (limit || FAVORITE_OWNER_SCAN); n++) {
+      var f = stack.pop();
+      if (f.tag === 1) {
+        var inst = f.stateNode;
+        var props = inst && inst.props;
+        if (inst && typeof inst === 'object' && Object.prototype.hasOwnProperty.call(inst, 'deleteSticker') &&
+          typeof inst.deleteSticker === 'function' && props && Array.isArray(props.customizedStickers)) {
+          if (hit && hit.inst !== inst) return null;
+          hit = { inst: inst, list: props.customizedStickers };
+        }
+      }
+      if (f.sibling) stack.push(f.sibling);
+      if (f.child) stack.push(f.child);
+    }
+    return hit;
+  }
+
+  function favoriteIdOf(raw) {
+    if (!raw || typeof raw !== 'object') return '';
+    var id = raw.stickerId;
+    return typeof id === 'string' || typeof id === 'number' ? String(id) : '';
+  }
+
+  // 收藏列表里与我们面板上这张（图片 key + stickerId）完全对应的原对象；找不到或不唯一时返回 null，绝不猜
+  function pickFavoriteTarget(list, key, stickerId) {
+    if (!Array.isArray(list) || !key || !stickerId) return null;
+    var hits = list.filter(function (s) {
+      var found = s && typeof s === 'object' ? stickerImageOf(s) : null;
+      return found && found.key === key && favoriteIdOf(s) === String(stickerId);
+    });
+    return hits.length === 1 ? hits[0] : null;
+  }
+
+  function favoriteListHas(list, stickerId) {
+    return Array.isArray(list) && list.some(function (s) { return favoriteIdOf(s) === String(stickerId); });
+  }
+
+  /*
+   * 删除一条飞书收藏。deps：
+   *   findOwner() → { inst, list } | null（原生 ❤️ 页的列表组件，调用方负责必要时先切到原生 ❤️ 页）
+   *   pushSeq() → 已收到的收藏变化 action 计数；latestPush() → 最近一次收到的完整收藏列表
+   *   ownerList() → 此刻原生列表组件的 customizedStickers（重新从当前提交树读取，没有时返回 null）
+   *   wait(ms) → Promise；stepMs 轮询间隔；timeoutMs 从调用删除起等待确认的总时长（默认 8 秒）
+   * 删除成功只认本次调用之后的更新证据：调用后收到的完整列表里没有这张，或原生列表组件的数组换了新对象且没有这张。
+   * 调用前就存在的缓存（无论是否含这张）都不算；飞书的 Promise 一直不结束也照样计时，迟到的拒绝被吞掉。
+   * target：{ key, stickerId }。返回 Promise<{ ok, reason, list }>：成功时 list 为确认删除的那份新列表
+   * （调用方用它立即刷新面板，不要再读可能落后的缓存），reason：
+   *   no_owner 找不到原生列表组件 / not_found 列表里没有唯一对应的这一张（不调用删除）/
+   *   call_failed 调用同步抛错 / not_confirmed 超时没有看到删除后的新列表（调用方不应重试）。
+   */
+  function deleteNativeFavorite(deps, target) {
+    var t = target || {};
+    var owner = null;
+    try { owner = deps.findOwner(); } catch (e) { owner = null; }
+    if (!owner) return Promise.resolve({ ok: false, reason: 'no_owner' });
+    var before = owner.list;
+    var raw = pickFavoriteTarget(before, t.key, t.stickerId);
+    if (!raw) return Promise.resolve({ ok: false, reason: 'not_found' });
+    var seq0 = Number(deps.pushSeq()) || 0;
+    var noop = function () { /* 我们的面板不锁原生列表 */ };
+    var called;
+    try { called = owner.inst.deleteSticker(raw, { lock: noop, unlock: noop }); } catch (e) {
+      return Promise.resolve({ ok: false, reason: 'call_failed' });
+    }
+    // 结果只看列表；飞书 Promise 的结算（含迟到的拒绝）一律忽略
+    if (called && typeof called.then === 'function') { try { called.then(noop, noop); } catch (e) { /* ignore */ } }
+    var step = deps.stepMs || 200;
+    var total = deps.timeoutMs || 8000;
+    // 返回确认删除的新列表；还没有证据时返回 null
+    var confirmed = function () {
+      try {
+        if ((Number(deps.pushSeq()) || 0) > seq0) {
+          var pushed = deps.latestPush();
+          if (Array.isArray(pushed) && !favoriteListHas(pushed, t.stickerId)) return pushed;
+        }
+        var now = deps.ownerList();
+        return Array.isArray(now) && now !== before && !favoriteListHas(now, t.stickerId) ? now : null;
+      } catch (e) { return null; }
+    };
+    var poll = function (left) {
+      var list = confirmed();
+      if (list) return { ok: true, reason: '', list: list };
+      if (left <= 0) return { ok: false, reason: 'not_confirmed' };
+      return deps.wait(step).then(function () { return poll(left - step); });
+    };
+    return Promise.resolve().then(function () { return poll(total); });
+  }
+
+  var FAVORITE_DELETE_REASONS = {
+    no_owner: '没有找到飞书原生收藏列表',
+    not_found: '飞书收藏里没有找到与这张完全对应的贴纸，未删除',
+    call_failed: '调用飞书删除接口出错',
+    not_confirmed: '飞书没有确认删除（可能网络异常）',
+  };
+
   // 原生包封面：icon / cover / preview 可能是地址字符串或图片对象（底栏 24px 小图，缩略图也可用）；都没有时用第一张贴纸
   function coverUrlOf(value) {
     if (typeof value === 'string') return isHttpUrl(value) ? value : '';
@@ -1798,7 +1971,7 @@ var SHL = (function () {
   /*
    * 右键菜单项（整个面板的删除操作统一走右键）：所有贴纸都有「发送」与「复制为图片」
    * （飞书原生贴纸没有可读取的图片地址时不可复制）；最近使用外加「从最近使用移除」；
-   * 飞书收藏外加「从飞书收藏删除…」（切到飞书原生收藏，由飞书完成删除与确认）。
+   * 飞书收藏外加「从飞书收藏删除…」（在我们的面板里二次确认后直接调用飞书的删除，见 SHL.deleteNativeFavorite）。
    */
   function contextMenuItems(kind, entry) {
     var canCopy = Boolean(entry && (!entry.native || (entry.item && isHttpUrl(entry.item.url))));
@@ -1809,8 +1982,8 @@ var SHL = (function () {
   }
 
   /*
-   * 诊断：统一面板读到的原生数据概况（只有数量与图片来源分布，不含 key、地址与包名），
-   * 用于确认 ❤️ 收藏 / 原生包是否读到、显示图来自原图还是退回了缩略图或 smallUrl。
+   * 诊断：统一面板读到的原生数据概况（数量与图片来源分布），用于确认 ❤️ 收藏 / 原生包是否读到、
+   * 显示图来自原图还是退回了缩略图或 smallUrl。extra.gif 一节原样带图片地址与 key（见 gifDataProbe）。
    */
   function summarizePanelData(favRaw, setsRaw, nativeTabs, panelTab, extra) {
     // original：有原图地址；small：只有低清 smallUrl（不使用，显示兜底或占位）；none：都没有
@@ -1847,9 +2020,6 @@ var SHL = (function () {
     return out;
   }
 
-  /*
-   * 诊断：找动图来源用的数据形态（不含 key、地址与令牌）：前几个 ❤️ 收藏的 smallUrl 形态与图片字段名。
-   */
   // 诊断：前几个收藏的原始数据（smallUrl 全文、image / origin / thumbnail 的全部字段值，含 key、crypto、type）
   function gifDataProbe(favRaw) {
     var list = Array.isArray(favRaw) ? favRaw.slice(0, 3) : [];
@@ -3919,6 +4089,9 @@ var SHL = (function () {
    * state：{ code, open } 跨重绘保留；输出区在创建时就写入 runner 缓冲的全部文本，
    * 因此设置页切走再返回、节点尚未挂载时也能看到已有输出。
    */
+  // 可拖选复制的自有区域（isolate 不对其中的 mousedown 调 preventDefault）
+  var SELECTABLE_CLASS = 'shl-selectable';
+
   function buildConsoleView(opts) {
     var el = opts.el;
     var runner = opts.runner;
@@ -3942,7 +4115,7 @@ var SHL = (function () {
       onkeypress: stopKey,
     });
     input.value = st.code;
-    var out = el('pre', { class: 'shl-console-out' });
+    var out = el('pre', { class: 'shl-console-out ' + SELECTABLE_CLASS });
     out.textContent = runner.text();
     details.appendChild(el('summary', { text: '调试控制台（高级）' }));
     details.appendChild(el('div', {
@@ -3954,7 +4127,7 @@ var SHL = (function () {
     details.appendChild(el('div', { class: 'shl-row' }, [
       el('button', { class: 'shl-primary', text: '运行', onclick: opts.onRun }),
       el('button', { text: '清空', onclick: function () { runner.clear(); } }),
-      el('button', { text: '复制输出', onclick: opts.onCopy }),
+      el('button', { text: '复制全部输出', onclick: opts.onCopy }),
     ]));
     details.appendChild(out);
     return { details: details, input: input, out: out };
@@ -4581,6 +4754,13 @@ var SHL = (function () {
       'border:1px solid var(--line-border-card,rgba(31,35,41,.15))}',
       '.shl-overlay .shl-menu button{display:block;width:100%;text-align:left;padding:5px 10px}',
       '.shl-overlay .shl-menu .danger{color:var(--function-danger-500,#f54a45)}',
+      '.shl-overlay .shl-confirm{position:absolute;inset:0;z-index:40;display:flex;align-items:center;justify-content:center;',
+      'background:rgba(0,0,0,.28)}',
+      '.shl-overlay .shl-confirm-body{display:flex;flex-direction:column;align-items:center;gap:10px;max-width:260px;padding:14px;',
+      'border-radius:10px;background:var(--bg-float,#fff);box-shadow:0 6px 24px rgba(0,0,0,.18)}',
+      '.shl-overlay .shl-confirm-img{width:72px;height:72px;object-fit:contain}',
+      '.shl-overlay .shl-confirm-text{font-size:13px;line-height:1.5;text-align:center}',
+      '.shl-overlay .shl-danger{background:var(--function-danger-500,#f54a45)!important;color:#fff!important}',
       '.shl-overlay .shl-back{align-self:flex-start;padding:2px 8px!important}',
       '.shl-overlay .shl-msg{padding:8px 12px;grid-column:1/-1;white-space:pre-wrap;color:var(--text-caption,#646a73)}',
       '.shl-overlay .shl-update{display:flex;gap:6px;align-items:center;flex:0 0 auto;padding:4px 8px;',
@@ -5196,6 +5376,16 @@ var SHL = (function () {
     nativeImageInput: nativeImageInput,
     nativeStickerEntry: nativeStickerEntry,
     favoriteEntries: favoriteEntries,
+    FAVORITES_CHANGE_ACTION: FAVORITES_CHANGE_ACTION,
+    SELECTABLE_CLASS: SELECTABLE_CLASS,
+    favoritesFromAction: favoritesFromAction,
+    findStores: findStores,
+    hookStoreDispatch: hookStoreDispatch,
+    findFavoritesOwner: findFavoritesOwner,
+    pickFavoriteTarget: pickFavoriteTarget,
+    favoriteListHas: favoriteListHas,
+    deleteNativeFavorite: deleteNativeFavorite,
+    FAVORITE_DELETE_REASONS: FAVORITE_DELETE_REASONS,
     nativeStickerSets: nativeStickerSets,
     findNativeStickerData: findNativeStickerData,
     nativeDataFromTree: nativeDataFromTree,
@@ -5298,6 +5488,10 @@ function stickerhubLarkBoot(win, doc, config) {
     section: 'recent', // 滚动流当前所在分区（底栏高亮）
     // 原生面板上读到的 ❤️ 收藏与原生贴纸包（raw 为原始数组，用于判断是否变化）
     native: { favRaw: null, setsRaw: null, favorites: null, sets: [] },
+    // 最近一次 CUSTOMIZED_STICKERS_CHANGE 带来的完整收藏列表（比原生面板组件里缓存的列表新），null 表示还没收到
+    favPush: null,
+    favPushSeq: 0,
+    favDeleting: false,
     usageSnapshot: null, // 本次打开面板时的包排序依据：面板打开期间发送不立即重排，下次打开生效
     sentThisOpen: false,
     loading: false,
@@ -5353,13 +5547,18 @@ function stickerhubLarkBoot(win, doc, config) {
     return tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'label';
   }
 
+  // 允许选中文字的自有区域（如调试控制台输出区）：mousedown 不阻止默认行为，否则无法拖选
+  function isSelectable(node) {
+    try { return Boolean(node && node.closest && node.closest('.' + SHL.SELECTABLE_CLASS)); } catch (e) { return false; }
+  }
+
   // StickerHub 节点上的事件不冒泡到飞书（React 根容器与全局快捷键）；按钮上的 mousedown 不抢走输入框焦点，
   // 与原生表情面板的行为一致
   function isolate(node) {
     ['mousedown', 'click', 'keydown', 'keyup', 'keypress', 'input', 'contextmenu'].forEach(function (type) {
       node.addEventListener(type, function (e) { // fx-allow: 自有节点（顶栏 / 覆盖层）上的监听，随节点移除
         e.stopPropagation();
-        if (type === 'mousedown' && !isTextField(e.target)) e.preventDefault();
+        if (type === 'mousedown' && !isTextField(e.target) && !isSelectable(e.target)) e.preventDefault();
       });
     });
   }
@@ -5666,6 +5865,7 @@ function stickerhubLarkBoot(win, doc, config) {
     state.query = '';
     state.usageSnapshot = packUsage();
     state.sentThisOpen = false;
+    installFavoriteHooks();
     refreshNativeData();
     harvest.sig = '';
     harvest.host = null;
@@ -5689,6 +5889,7 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function dropAttachment() {
     closeMenu();
+    closeConfirm();
     SHL.detachFromPanel(root.att);
     root.att = null;
     root.scroller = null;
@@ -5939,6 +6140,8 @@ function stickerhubLarkBoot(win, doc, config) {
       }
     } catch (e) { raw = { favorites: null, sets: null }; }
     }
+    // 收藏以飞书最近一次派发的收藏变化为准：原生面板外层缓存的列表在增删后会落后一拍
+    if (state.favPush) raw.favorites = state.favPush;
     var nat = state.native;
     if (raw.favorites === nat.favRaw && raw.sets === nat.setsRaw) return false;
     var next = {
@@ -5951,9 +6154,56 @@ function stickerhubLarkBoot(win, doc, config) {
     return changed;
   }
 
+  // ---------------------------------------------------------------- ❤️ 收藏的即时刷新与删除（见 SHL.deleteNativeFavorite）
+
+  var hookedStores = [];
+  // 在飞书 Redux store 上监听收藏变化（每个 store 只包一次，卸载时还原）
+  function installFavoriteHooks() {
+    if (!root.att || fx.isDisposed()) return;
+    var stores = [];
+    try { stores = SHL.findStores(SHL.currentRootOf(SHL.nearestFiber(root.att.root))); } catch (e) { stores = []; }
+    stores.forEach(function (store) {
+      if (hookedStores.indexOf(store) !== -1) return;
+      hookedStores.push(store);
+      var restore = SHL.hookStoreDispatch(store, onFavoritesPushed);
+      fx.onDispose(restore);
+    });
+  }
+
+  // 飞书派发了新的收藏列表：在派发之外的下一轮刷新，避免在飞书的 reducer 调用栈里重画
+  function onFavoritesPushed(list) {
+    state.favPush = list;
+    state.favPushSeq++;
+    fx.timeout(function () {
+      if (root.att && refreshNativeData() && state.overlayOpen && state.view === 'grid') renderContent();
+    }, 0);
+  }
+
+  function favoriteOwner() {
+    if (!root.att) return null;
+    try { return SHL.findFavoritesOwner(SHL.currentRootOf(SHL.nearestFiber(root.att.root))); } catch (e) { return null; }
+  }
+
+  function wait(ms) {
+    return new Promise(function (resolve) { fx.timeout(resolve, ms); });
+  }
+
+  // 原生 ❤️ 页的列表组件只在该页渲染时存在：没有时在我们的面板下面切到原生 ❤️ 页，最多等 1.5 秒
+  function ensureFavoriteOwner() {
+    var owner = favoriteOwner();
+    if (owner) return Promise.resolve(owner);
+    if (!clickNativeTab(SHL.NATIVE_TAB_FAVORITES)) return Promise.resolve(null);
+    var poll = function (left) {
+      var o = favoriteOwner();
+      if (o || left <= 0 || fx.isDisposed()) return o;
+      return wait(100).then(function () { return poll(left - 100); });
+    };
+    return wait(100).then(function () { return poll(1400); });
+  }
+
   /*
-   * ＋ 添加收藏与删除收藏：探测只找到了飞书的入口函数（createFavorites / addEmoji / deleteSticker），
-   * 参数与副作用无法在实机以外确认，不直接调用；改为切回飞书原生 ❤️ 收藏，由飞书完成添加 / 删除（含它自己的确认）。
+   * ＋ 添加收藏：飞书的添加入口还没确认用法（AKKIA-864 探测未覆盖），暂时仍切回飞书原生 ❤️ 收藏，
+   * 由飞书完成添加；添加后飞书派发收藏变化，回到「表情」页时立即显示新收藏。
    */
   function addFavorite() {
     setOverlay(false);
@@ -5962,12 +6212,73 @@ function stickerhubLarkBoot(win, doc, config) {
       '请在飞书原生面板底栏点 ❤️ 收藏，再点 ＋ 添加表情；完成后点顶栏「表情」回来', 5000);
   }
 
-  function deleteFavorite(entry) {
+  // 删除失败时的退路：切回飞书原生 ❤️ 收藏，把这张贴纸滚动到可见处，由用户右键删除
+  function deleteFavoriteInNative(entry, why) {
     setOverlay(false);
     var ok = clickNativeTab(SHL.NATIVE_TAB_FAVORITES);
-    toast((ok ? '已切换到飞书原生收藏：' : '请在飞书原生面板底栏点 ❤️ 收藏，') +
-      '右键这张贴纸选择删除，由飞书确认后完成；完成后点顶栏「表情」回来', 6000);
+    toast((why ? why + '。' : '') + (ok ? '已切换到飞书原生收藏：' : '请在飞书原生面板底栏点 ❤️ 收藏，') +
+      '右键这张贴纸选择删除；完成后点顶栏「表情」回来', 6000);
     if (ok) fx.timeout(function () { revealNativeSticker(entry.item.key); }, 250);
+  }
+
+  // 右键「从飞书收藏删除…」：先在我们的面板里二次确认
+  function deleteFavorite(entry) {
+    if (state.favDeleting || !entry || !entry.item || !root.overlay) return;
+    closeConfirm();
+    var img = el('img', { class: 'shl-confirm-img', alt: '' });
+    if (entry.item.thumbUrl) img.src = entry.item.thumbUrl;
+    var box = el('div', { class: 'shl-confirm', 'data-stickerhub': 'confirm' }, [
+      el('div', { class: 'shl-confirm-body' }, [
+        img,
+        el('div', { class: 'shl-confirm-text', text: '从飞书收藏删除这张贴纸？删除后所有设备的飞书收藏里都不再有它。' }),
+        el('div', { class: 'shl-row' }, [
+          el('button', { class: 'shl-danger', text: '删除', onclick: function () { closeConfirm(); runDeleteFavorite(entry); } }),
+          el('button', { text: '取消', onclick: closeConfirm }),
+        ]),
+      ]),
+    ]);
+    root.overlay.appendChild(box);
+    root.confirm = box;
+  }
+
+  function closeConfirm() {
+    if (root.confirm && root.confirm.parentNode) root.confirm.parentNode.removeChild(root.confirm);
+    root.confirm = null;
+  }
+
+  function runDeleteFavorite(entry) {
+    var raw = entry.item.raw;
+    var stickerId = raw && raw.stickerId != null ? String(raw.stickerId) : '';
+    if (!stickerId) { deleteFavoriteInNative(entry, '这张收藏缺少飞书贴纸编号'); return; }
+    state.favDeleting = true;
+    toast('正在从飞书收藏删除…', 8000);
+    var job = ensureFavoriteOwner().then(function (owner) {
+      return SHL.deleteNativeFavorite({
+        findOwner: function () { return owner && favoriteOwner(); },
+        pushSeq: function () { return state.favPushSeq; },
+        latestPush: function () { return state.favPush; },
+        ownerList: function () { var o = favoriteOwner(); return o ? o.list : null; },
+        wait: wait,
+      }, { key: entry.item.key, stickerId: stickerId });
+    }).then(function (res) {
+      state.favDeleting = false;
+      if (fx.isDisposed()) return;
+      if (res.ok) {
+        // 用确认删除的新列表刷新，直到飞书派发更新的收藏变化（外层缓存落后，不能再读它）
+        if (Array.isArray(res.list)) state.favPush = res.list;
+        toast('已从飞书收藏删除', 2500);
+        if (refreshNativeData() && state.overlayOpen && state.view === 'grid') renderContent();
+        return;
+      }
+      var why = SHL.FAVORITE_DELETE_REASONS[res.reason] || '删除失败';
+      // 没调用过删除（找不到列表或这一张）时切回原生页由用户删除；已调用但没确认时只提示，避免重复删除
+      if (res.reason === 'not_confirmed') toast(why + '：请稍后重开表情面板确认，仍在时到飞书原生 ❤️ 收藏里右键删除', 6000);
+      else deleteFavoriteInNative(entry, why);
+    }, function () {
+      state.favDeleting = false;
+      if (!fx.isDisposed()) deleteFavoriteInNative(entry, '删除失败');
+    });
+    fx.hold(job);
   }
 
   // 把原生收藏里对应 key 的格子滚动到可见处，方便右键删除
@@ -7275,6 +7586,7 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function onOverlayKey(e) {
     if (e.key === 'Escape' && root.menu) closeMenu();
+    if (e.key === 'Escape' && root.confirm) closeConfirm();
   }
 
   function openMenu(ev, section, e) {
@@ -7627,9 +7939,9 @@ function stickerhubLarkBoot(win, doc, config) {
     box.appendChild(el('div', {
       class: 'shl-hint',
       text: '采集飞书界面结构（元素类名、位置、样式、工具栏图标、表情面板外层容器与主题色），用于适配新版飞书。只读，' +
-        '不含聊天内容、昵称、会话名、后端地址、Token 或图片地址。需要采集原生贴纸页时请用「3 秒后采集」，' +
-        '点击后立即切到飞书原生贴纸 Tab。另含渲染层能力探测（CSP、本地存储容量、外链相关接口名）与原生贴纸的' +
-        '组件结构摘要（只有字段名与长度，不含贴纸 key 与图片地址）；原生贴纸没有记进「最近」时，先在原生面板点一次贴纸再采集。',
+        '不含聊天内容、昵称、会话名、后端地址或 Token；贴纸的图片地址与图片 key 按排查需要原样采集。需要采集原生贴纸页时请用' +
+        '「3 秒后采集」，点击后立即切到飞书原生贴纸 Tab。另含渲染层能力探测（CSP、本地存储容量、外链相关接口名）与原生贴纸的' +
+        '组件结构摘要；原生贴纸没有记进「最近」时，先在原生面板点一次贴纸再采集。',
     }));
     var delayBtn = el('button', { class: 'shl-primary', onclick: function () { runDiagnostics(3); } });
     var nowBtn = el('button', { text: '立即采集并复制', onclick: function () { runDiagnostics(0); } });
@@ -7846,13 +8158,32 @@ function stickerhubLarkBoot(win, doc, config) {
     d.out.scrollTop = d.out.scrollHeight;
   }
 
+  function selectConsoleOutput() {
+    var out = root.dbg && root.dbg.out;
+    if (!out || !out.isConnected) return false;
+    try {
+      var range = doc.createRange();
+      range.selectNodeContents(out);
+      var sel = win.getSelection();
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return true;
+    } catch (e) { return false; }
+  }
+
+  function execCopy() {
+    try { return Boolean(doc.execCommand('copy')); } catch (e) { return false; }
+  }
+
   function copyConsoleOutput() {
     var text = consoleRunner().text();
     if (!text) { toast('输出为空', 2000); return; }
     var pending;
     try { pending = win.navigator.clipboard.writeText(text); } catch (e) { pending = Promise.reject(e); }
     Promise.resolve(pending).then(function () { toast('输出已复制（' + text.length + ' 字符）', 2500); }, function () {
-      toast('无法写入剪贴板，请在输出区手动选中复制', 3500);
+      // 剪贴板接口不可用时选中整个输出区，再用 execCommand 复制；仍失败时保留选中，由用户按 ⌘C
+      var ok = selectConsoleOutput() && execCopy();
+      toast(ok ? '输出已复制（' + text.length + ' 字符）' : '无法写入剪贴板：已选中全部输出，请按 ⌘C 复制', 3500);
     });
   }
 
@@ -7945,7 +8276,7 @@ function stickerhubLarkBoot(win, doc, config) {
         harvest: {
           cells: harvest.cells, captured: harvest.captured, borrowed: Object.keys(harvest.srcByKey).length,
           icons: Object.keys(harvest.icons).length,
-          // 只报协议名与计数，不报地址与 key
+          // harvest 只汇总协议名与计数；图片地址与 key 原样记录在 gif 一节
           schemes: harvest.schemes.slice(), borrowedAnim: Object.keys(harvest.srcByKey).filter(function (k) {
             return harvest.srcByKey[k].anim;
           }).length,
