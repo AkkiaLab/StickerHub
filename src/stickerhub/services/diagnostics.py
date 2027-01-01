@@ -4,8 +4,8 @@
 - 管理端（独立管理令牌，见 web_app）可跨账号列表、按编号读取、删除与按时间批量清理。
 - 只保留允许上传的结构化诊断：``diagnostics`` 只留白名单中的分区（与侧边栏 collectDiagnostics 一致），
   调试控制台只接受行数与各级别计数的摘要（调用方按模型校验），任何代码、输出、命令或返回值文本都不入库。
-- 侧边栏已在本机脱敏；服务端入库前再做一次兜底脱敏（Sync Token、Bearer 凭据、Cookie 与 URL 查询参数），
-  过长的字符串截断，并限制单条大小与每账号条数。日志只记录编号、账号 ID 与大小，不记录内容。
+- 侧边栏已在本机去掉登录凭据；服务端入库前再兜底去掉一次（Sync Token、Bearer 凭据与 Cookie），
+  图片地址等排查信息原样保留（诊断只由维护者经管理接口读取）；过长的字符串截断，并限制单条大小与每账号条数。日志只记录编号、账号 ID 与大小，不记录内容。
 """
 
 import asyncio
@@ -48,6 +48,8 @@ ALLOWED_DIAGNOSTIC_SECTIONS = frozenset(
 )
 # 诊断中最长的合法字符串是 CSP <meta> 原文（侧边栏截断到 2000）
 MAX_DIAGNOSTIC_STRING = 2000
+# 原样保留字符串的分区：stickerPanel 里是排查用的完整图片地址与原生数据字段（总量仍受单条上限约束）
+UNTRUNCATED_DIAGNOSTIC_SECTIONS = frozenset({"stickerPanel"})
 MAX_DIAGNOSTICS_PER_USER = 20
 DIAGNOSTIC_RETENTION_SECONDS = 7 * 24 * 3600
 DIAGNOSTIC_CODE_LENGTH = 8
@@ -59,7 +61,6 @@ _REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"shst_[A-Za-z0-9_-]+"), f"shst_{REDACTED}"),
     (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}"), rf"\1 {REDACTED}"),
     (re.compile(r"(?i)\b(set-cookie|cookie)(\s*[:=]\s*)[^\r\n\"\\]*"), rf"\1\2{REDACTED}"),
-    (re.compile(r"(?i)(https?://[^\s\"'\\?#]*)\?[^\s\"'\\#]*"), rf"\1?{REDACTED}"),
 )
 
 
@@ -75,15 +76,30 @@ def redact_text(text: str, secrets: list[str] | None = None) -> str:
     return out
 
 
-def redact_value(value: Any, secrets: list[str] | None = None) -> Any:
-    """递归脱敏 JSON 值中的字符串（键名与取值都处理），超长字符串截断。"""
+def redact_value(
+    value: Any, secrets: list[str] | None = None, max_string: int | None = MAX_DIAGNOSTIC_STRING
+) -> Any:
+    """递归脱敏 JSON 值中的字符串（键名与取值都处理）；max_string 为 None 时不截断字符串。"""
     if isinstance(value, str):
-        return redact_text(value[:MAX_DIAGNOSTIC_STRING], secrets)
+        return redact_text(value if max_string is None else value[:max_string], secrets)
     if isinstance(value, list):
-        return [redact_value(v, secrets) for v in value]
+        return [redact_value(v, secrets, max_string) for v in value]
     if isinstance(value, dict):
-        return {redact_text(str(k), secrets): redact_value(v, secrets) for k, v in value.items()}
+        return {
+            redact_text(str(k), secrets): redact_value(v, secrets, max_string)
+            for k, v in value.items()
+        }
     return value
+
+
+def redact_diagnostics(diagnostics: dict[str, Any], secrets: list[str] | None = None) -> dict:
+    """按分区脱敏：stickerPanel 原样保留完整字符串，其余分区照常截断超长字符串。"""
+    return {
+        redact_text(str(k), secrets): redact_value(
+            v, secrets, None if k in UNTRUNCATED_DIAGNOSTIC_SECTIONS else MAX_DIAGNOSTIC_STRING
+        )
+        for k, v in diagnostics.items()
+    }
 
 
 def filter_diagnostics(diagnostics: dict[str, Any]) -> dict[str, Any]:
@@ -152,7 +168,7 @@ class DiagnosticsService:
         ts = int(time.time()) if now is None else now
         content = json.dumps(
             {
-                "diagnostics": redact_value(filter_diagnostics(diagnostics), secrets),
+                "diagnostics": redact_diagnostics(filter_diagnostics(diagnostics), secrets),
                 # 只有计数与布尔值（调用方已按模型校验），不含任何文本
                 "console": dict(console) if console else None,
             },

@@ -948,7 +948,9 @@ test('native images are borrowed from rendered native cells and native tabs are 
   assert.equal(panel.tabs.favorites, 1);
   assert.equal(panel.tabs.method, 'set_fiber');
   assert.equal(panel.harvest.captured, 2);
-  assert.ok(!JSON.stringify(panel).includes('img_v3') && !JSON.stringify(panel).includes('blob:'));
+  // 诊断原样记录见过的地址（只进自己的后端），blob: 不需要学习协议
+  assert.deepEqual(panel.harvest.schemes, []);
+  assert.ok(panel.gif.seen.some((x) => x.key === 'img_v3_fav_b' && x.srcs[0].src === 'blob:file:///native-fav-b' && x.srcs[0].from === 'panel'));
   fire(byClass(overlay, 'shl-back')[0], 'click');
   // 原生包底栏封面用原生页签上的图标
   const navImgs = findAll(byClass(overlay, 'shl-nav-tabs')[0], (n) => n.tagName === 'IMG');
@@ -969,6 +971,92 @@ test('native images are borrowed from rendered native cells and native tabs are 
   inst.dispose();
   env.body.removeChild(panelRoot);
   assert.deepEqual(env.counts(), ZERO);
+});
+
+test('custom image schemes of loaded Feishu stickers are learned and animated chat stickers win over static panel cells', async () => {
+  const { env, panelRoot, cell, cellImg, tick } = nativeFixture();
+  // 实机形态（虚构协议名与地址）：面板格子是静态首帧，聊天消息里同一张贴纸在播放动图，两者都用飞书自己的图片协议
+  cell.className = 'base-image sticker-img-wrapper sticker-wrapper-static';
+  cellImg.currentSrc = 'lark-fictional://resource/img_v3_fav_a?frame=first';
+  const chatImg = env.doc.createElement('img');
+  Object.assign(chatImg, { complete: true, naturalWidth: 240, naturalHeight: 200, currentSrc: 'lark-fictional://resource/img_v3_fav_a?frame=all' });
+  const chatCell = env.doc.createElement('div');
+  chatCell.className = 'base-image sticker-img-wrapper';
+  chatCell.appendChild(chatImg);
+  const message = env.doc.createElement('div');
+  message.className = 'message-item sticker-message';
+  message.appendChild(chatCell);
+  env.body.appendChild(message);
+  withQuery(message);
+  // 聊天格子的 Fiber：宿主节点往上一层组件带图片 key（DOM 上挂的是宿主 Fiber）
+  const chatComp = { tag: 11, memoizedProps: { imageSource: { source: { key: 'img_v3_fav_a' } } }, return: null };
+  chatCell['__reactFiber$test'] = { tag: 5, stateNode: chatCell, memoizedProps: { className: chatCell.className }, return: chatComp, alternate: null };
+  // 聊天格子里的脚本协议不会被学习
+  const evilImg = env.doc.createElement('img');
+  Object.assign(evilImg, { complete: true, naturalWidth: 10, currentSrc: 'javascript:alert(1)' });
+  const evilCell = env.doc.createElement('div');
+  evilCell.className = 'base-image sticker-img-wrapper';
+  evilCell.appendChild(evilImg);
+  env.body.appendChild(evilCell);
+  withQuery(evilCell);
+  evilCell['__reactFiber$test'] = { tag: 5, stateNode: evilCell, memoizedProps: {}, return: { tag: 11, memoizedProps: { imageSource: { source: { key: 'img_v3_fav_b' } } } } };
+  env.doc.querySelectorAll = (sel) => (/sticker-img-wrapper/.test(sel) ? queryAll(env.body, sel) : []);
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const shown = (key) => findAll(overlay, (n) => n.tagName === 'IMG' && n.attrs['data-shl-native-key'] === key)[0];
+  tick();
+  fire(byClass(panelRoot, 'shl-bar')[0].children[1], 'click'); // 重画：动图优先于面板格子的静态首帧
+  assert.equal(shown('img_v3_fav_a').src, 'lark-fictional://resource/img_v3_fav_a?frame=all');
+  assert.notEqual(shown('img_v3_fav_b').src, 'javascript:alert(1)'); // 脚本协议不学习、不借用
+  const panel = await collectStickerPanel(env, panelRoot);
+  assert.deepEqual(panel.harvest.schemes, ['lark-fictional']);
+  assert.equal(panel.harvest.borrowedAnim, 1);
+  assert.equal(panel.harvest.chatKeyed, 2);
+  const seen = panel.gif.seen.find((x) => x.key === 'img_v3_fav_a').srcs;
+  assert.deepEqual(seen.map((x) => [x.from, x.src, x.anim]), [
+    ['chat', 'lark-fictional://resource/img_v3_fav_a?frame=all', true],
+    ['panel', 'lark-fictional://resource/img_v3_fav_a?frame=first', false],
+  ]);
+  assert.equal(panel.gif.native[0].schemeName, 'lark-fictional');
+  assert.equal(panel.gif.native[0].currentSrc, 'lark-fictional://resource/img_v3_fav_a?frame=first');
+  assert.equal(panel.gif.native[0].key, 'img_v3_fav_a');
+  inst.dispose();
+});
+
+test('a chat sticker whose fiber sides disagree at first is borrowed once they agree, even if its address never changes', () => {
+  const { env, panelRoot, cell, cellImg, tick } = nativeFixture();
+  cell.className = 'base-image sticker-img-wrapper sticker-wrapper-static';
+  cellImg.currentSrc = 'lark-fictional://resource/img_v3_fav_a?frame=first';
+  const chatImg = env.doc.createElement('img');
+  Object.assign(chatImg, { complete: true, naturalWidth: 240, currentSrc: 'lark-fictional://resource/img_v3_fav_a?frame=all' });
+  const chatCell = env.doc.createElement('div');
+  chatCell.className = 'base-image sticker-img-wrapper';
+  chatCell.appendChild(chatImg);
+  env.body.appendChild(chatCell);
+  withQuery(chatCell);
+  const comp = (key) => ({ tag: 11, memoizedProps: { imageSource: { source: { key } } }, return: null });
+  const alt = { tag: 5, stateNode: chatCell, memoizedProps: {}, return: comp('img_v3_other') }; // 上一轮提交的副本
+  const hostFiber = { tag: 5, stateNode: chatCell, memoizedProps: {}, return: comp('img_v3_fav_a'), alternate: alt };
+  chatCell['__reactFiber$test'] = hostFiber;
+  env.doc.querySelectorAll = (sel) => (/sticker-img-wrapper/.test(sel) ? queryAll(env.body, sel) : []);
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const shown = () => findAll(overlay, (n) => n.tagName === 'IMG' && n.attrs['data-shl-native-key'] === 'img_v3_fav_a')[0];
+  const redraw = () => fire(byClass(panelRoot, 'shl-bar')[0].children[1], 'click');
+  tick();
+  redraw();
+  // 两侧不一致：不借聊天地址，只用面板格子的静态首帧
+  assert.equal(shown().src, 'lark-fictional://resource/img_v3_fav_a?frame=first');
+  // 下一次提交后两侧一致；图片地址与加载状态都没变，仍要重新判定并借到动图
+  alt.return = comp('img_v3_fav_a');
+  tick();
+  redraw();
+  assert.equal(shown().src, 'lark-fictional://resource/img_v3_fav_a?frame=all');
+  inst.dispose();
 });
 
 test('conflicting class hints and set data never click a native tab, and the reason is in diagnostics', async () => {
