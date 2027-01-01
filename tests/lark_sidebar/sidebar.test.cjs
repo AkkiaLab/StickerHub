@@ -2218,7 +2218,7 @@ test('native capture stores a thumbnail, caches the original and renders through
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
   const lookup = /function lookupNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(lookup.includes('thumbnail: image ? SHL.nativeThumbnail(image, doc)'));
-  assert.ok(lookup.includes('SHL.nativeCaptureSrc(image.currentSrc || image.src)'));
+  assert.ok(lookup.includes('SHL.nativeCaptureSrc(image.currentSrc || image.src, harvest.schemes)'));
   const record = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(record.includes('captureNativeImage(entry.key,'));
   // 原图缓存：经登记器请求、只收合规图片、写入后淘汰旧条目，全程不上传
@@ -2329,8 +2329,11 @@ test('createUrlPool bounds live blob URLs, revokes evicted ones and stops after 
 // 用真实的 captureNativeImage 函数体，配合模拟的登记器、事务与地址池
 function loadCapture(js) {
   const body = /function captureNativeImage\(key, src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  return new Function('SHL', 'fx', 'nativeImageTx', 'nativeImagePool', 'nativeImageMiss', 'nativeViewsFor',
+  const fn = new Function('SHL', 'fx', 'nativeImageTx', 'nativeImagePool', 'nativeImageMiss', 'nativeViewsFor',
+    'nativeImageAnim', 'nativeCapturing', 'harvest',
     'return function captureNativeImage(key, src) {' + body + '\n};');
+  return (S, fx, tx, pool, miss, views, extra = {}) => fn(S, fx, tx, pool, miss, views,
+    extra.anim || {}, extra.capturing || {}, extra.harvest || { srcByKey: {}, fetchOk: 0, fetchFail: 0, animBytes: 0 });
 }
 
 function fakeCaptureEnv(opts = {}) {
@@ -2340,13 +2343,14 @@ function fakeCaptureEnv(opts = {}) {
   const waiters = [];
   const fx = {
     isDisposed: () => disposed,
-    fetch: () => Promise.resolve({ ok: true, blob: () => Promise.resolve({ type: 'image/gif', size: 100 }) }),
+    fetch: opts.fetch || (() => Promise.resolve({ ok: true, blob: () => Promise.resolve({ type: 'image/gif', size: 100 }) })),
     hold: (p) => p,
   };
   const nativeImageTx = (mode, fn) => {
     const box = { result: null };
     const store = {
       put: (r) => db.set(r.key, { ...r, at: ++t }),
+      get: (k) => { const req = {}; Promise.resolve().then(() => { req.result = db.get(k); if (req.onsuccess) req.onsuccess(); }); return req; },
       delete: (k) => db.delete(k),
       getAll: () => { const req = {}; Promise.resolve().then(() => { req.result = [...db.values()]; req.onsuccess(); }); return req; },
     };
@@ -2401,6 +2405,51 @@ test('captureNativeImage does not create URLs when the write completes after dis
   assert.equal(used.length, 0);
 });
 
+test('captureNativeImage records whether the bytes are animated and never replaces an animated cache with a still image', async () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const gce = [0x21, 0xF9, 0x04, 0, 0, 0, 0, 0];
+  const gif = (frames) => Uint8Array.from([...'GIF89a'].map((c) => c.charCodeAt(0)).concat(Array(7).fill(0),
+    ...Array.from({ length: frames }, () => gce.concat([0x2C, 0, 0]))));
+  let next = gif(2);
+  const env = fakeCaptureEnv({
+    fetch: () => {
+      const body = next;
+      return Promise.resolve({ ok: true, blob: () => Promise.resolve({ type: 'image/gif', size: body.length, arrayBuffer: () => Promise.resolve(body.buffer) }) });
+    },
+  });
+  const anim = {};
+  const harvest = { srcByKey: { img_v3_k: { url: 'lark-fictional://a', anim: false } }, fetchOk: 0, fetchFail: 0, animBytes: 0 };
+  const used = [];
+  const live = [];
+  const views = () => [{ useCache: (u, a) => used.push([u, a]), useLive: (u, a) => live.push([u, a]) }];
+  const capture = loadCapture(js)(SHL, env.fx, env.nativeImageTx, env.pool, {}, views, { anim, harvest });
+  capture('img_v3_k', 'lark-fictional://a');
+  await flush();
+  assert.equal(env.db.get('img_v3_k').anim, true);
+  assert.equal(anim.img_v3_k, true);
+  assert.equal(harvest.srcByKey.img_v3_k.anim, true); // 按字节校正借用记录
+  assert.deepEqual(live, [['lark-fictional://a', true]]);
+  assert.equal(used[0][1], true);
+  assert.equal(harvest.animBytes, 1);
+  // 已缓存动图：同一会话不再请求；新会话里静态图也不覆盖库里的动图
+  capture('img_v3_k', 'lark-fictional://still');
+  await flush();
+  assert.equal(harvest.fetchOk, 1);
+  next = gif(1);
+  const capture2 = loadCapture(js)(SHL, env.fx, env.nativeImageTx, env.pool, {}, views, { harvest });
+  capture2('img_v3_k', 'lark-fictional://still');
+  await flush();
+  assert.equal(env.db.get('img_v3_k').anim, true);
+  // 自定义协议读不出来：只记失败，不写库
+  const failing = fakeCaptureEnv({ fetch: () => Promise.reject(new Error('unsupported scheme')) });
+  const h2 = { srcByKey: {}, fetchOk: 0, fetchFail: 0, animBytes: 0 };
+  loadCapture(js)(SHL, failing.fx, failing.nativeImageTx, failing.pool, {}, views, { harvest: h2 })('img_v3_z', 'lark-fictional://z');
+  await flush();
+  assert.equal(h2.fetchFail, 1);
+  assert.equal(failing.db.size, 0);
+});
+
 test('nativeStickerImg falls back to the thumbnail when the cached original fails to decode on a cold start', async () => {
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
@@ -2414,10 +2463,10 @@ test('nativeStickerImg falls back to the thumbnail when the cached original fail
   const broken = [];
   let resolveCache;
   const fn = new Function('SHL', 'el', 'nativePlaceholder', 'thumbSrc', 'nativeImagePool', 'nativeImageUrl', 'nativeImageBroken',
-    'harvest', 'cellLog', 'toIntUi', 'return function nativeStickerImg(sticker, meta) {' + body + '\n};')(
+    'harvest', 'cellLog', 'toIntUi', 'nativeImageAnim', 'return function nativeStickerImg(sticker, meta) {' + body + '\n};')(
     SHL, mk, () => mk('span', { class: 'shl-ph' }), (u) => (u.startsWith('data:') ? 'blob:file:///thumb' : u),
     { get: () => '' }, () => new Promise((r) => { resolveCache = r; }), (k) => broken.push(k),
-    { srcByKey: {} }, {}, (v) => Number(v) || 0);
+    { srcByKey: {} }, {}, (v) => Number(v) || 0, {});
   const out = fn({ kind: 'native', key: REAL_KEY, preview: THUMB });
   cell.children.push(out); out.parentNode = cell;
   assert.equal(out.tag, 'img');
@@ -2455,9 +2504,9 @@ test('nativeStickerImg borrows the address of a rendered native cell and drops o
   const harvest = { srcByKey: {} };
   const log = {};
   const fn = new Function('SHL', 'el', 'nativePlaceholder', 'thumbSrc', 'nativeImagePool', 'nativeImageUrl', 'nativeImageBroken',
-    'harvest', 'cellLog', 'toIntUi', 'return function nativeStickerImg(sticker, meta) {' + body + '\n};')(
+    'harvest', 'cellLog', 'toIntUi', 'nativeImageAnim', 'return function nativeStickerImg(sticker, meta) {' + body + '\n};')(
     SHL, mk, () => mk('span', { class: 'shl-ph' }), (u) => u, { get: () => '' }, () => Promise.resolve(''), (k) => broken.push(k),
-    harvest, log, (v) => Number(v) || 0);
+    harvest, log, (v) => Number(v) || 0, {});
   // 实机形态：只有 smallUrl（在我们的节点里加载不了）
   const [fav] = SHL.favoriteEntries([fakeNativeSticker('img_v3_fav_a', { origin: [], thumb: [] })]);
   const out = fn(SHL.nativeImageInput(fav.item), { section: 'favorites', index: 0 });
@@ -2468,7 +2517,7 @@ test('nativeStickerImg borrows the address of a rendered native cell and drops o
   assert.equal(cell.children[0].tag, 'span');
   assert.deepEqual(log['favorites:-1:0'], { section: 'favorites', index: 0, source: 'small', result: 'error' });
   // 原生格子渲染出来后借用它的地址
-  harvest.srcByKey['img_v3_fav_a'] = 'blob:file:///native-cell';
+  harvest.srcByKey['img_v3_fav_a'] = { url: 'blob:file:///native-cell', anim: false };
   cell.children[0].shlNativeView.useLive('blob:file:///native-cell');
   assert.equal(cell.children[0].tag, 'img');
   assert.equal(cell.children[0].src, 'blob:file:///native-cell');
@@ -2479,7 +2528,7 @@ test('nativeStickerImg borrows the address of a rendered native cell and drops o
   assert.deepEqual(broken, []);
   assert.equal(harvest.srcByKey['img_v3_fav_a'], undefined);
   // 新渲染的格子直接用已借到的地址
-  harvest.srcByKey['img_v3_fav_a'] = 'blob:file:///native-cell-2';
+  harvest.srcByKey['img_v3_fav_a'] = { url: 'blob:file:///native-cell-2', anim: false };
   assert.equal(fn(SHL.nativeImageInput(fav.item), { section: 'favorites', index: 1 }).src, 'blob:file:///native-cell-2');
   assert.equal(log['favorites:-1:1'].source, 'live');
   // 不同原生包的同序号格子分开记录（包序号，不含包标识）；从未有来源记为 none / no_source
@@ -3955,15 +4004,18 @@ test('settings logout button only reports success after the controller cleared l
 
 // ---- 一键上传诊断：脱敏载荷（以下令牌、地址与 key 均为虚构） ----
 
-test('redactText removes sync tokens, bearer, cookies, query strings and given secrets', () => {
+test('redactText removes sync tokens, bearer, cookies and given secrets but keeps other urls', () => {
   const token = 'shst_FAKEtoken1234567890';
   const out = SHL.redactText(
     `t=${token} Authorization: Bearer fakeBearer123456 cookie: sid=fake; x=1\n` +
-      'see https://sticker.example.com/api/media/1?u=1&sig=fake end https://sticker.example.com',
+      'see https://sticker.example.com/api/media/1?u=1&sig=fake end https://sticker.example.com ' +
+      'img lark-fictional://res/img_v3_fictional?image_size=default&sticker_format=.webp',
     [token, 'https://sticker.example.com'],
   );
   assert.ok(!out.includes('FAKEtoken') && !out.includes('fakeBearer123456'));
-  assert.ok(!out.includes('sid=fake') && !out.includes('sig=fake'));
+  assert.ok(!out.includes('sid=fake'));
+  // 图片地址原样保留（诊断只进自己的后端）
+  assert.ok(out.includes('lark-fictional://res/img_v3_fictional?image_size=default&sticker_format=.webp'));
   assert.ok(!out.includes('sticker.example.com'));
   assert.ok(out.includes('[REDACTED]'));
   // 短于 8 位的「秘密」不按原文替换，避免误伤
@@ -4746,33 +4798,135 @@ test('toolbar diagnostics list bar and scroller children without addresses', () 
   assert.deepEqual(SHL.describeNativeToolbar(dom('div', {})), { found: false, tabs: [] });
 });
 
-test('GIF source diagnostics report image state and url shape without keys, hosts or tokens', () => {
+test('GIF source diagnostics report raw image addresses, scheme names and keys (internal only)', () => {
   const img = dom('img', {});
-  img.src = 'blob:app://x/1';
+  img.src = 'lark-fictional://resource/img_v3_fictional_0001?image_size=default&sticker_format=.webp';
+  img.currentSrc = img.src;
   img.complete = true;
   img.naturalWidth = 40;
+  img.naturalHeight = 30;
   const cells = [
-    dom('div', { class: 'sticker-img-wrapper' }, [img]),
+    dom('div', { class: 'base-image sticker-img-wrapper sticker-wrapper-static' }, [img]),
     dom('div', { class: 'sticker-img-wrapper' }, [dom('canvas', {})]),
   ];
-  const out = SHL.probeStickerCells(cells, () => ({ backgroundImage: 'none' }), 5);
-  assert.deepEqual(out[0], { cls: 'sticker-img-wrapper', img: true, complete: true, loaded: true, scheme: 'blob', background: false, canvas: false });
+  const out = SHL.probeStickerCells(cells, () => ({ backgroundImage: 'none' }), 5, () => 'img_v3_fictional_0001');
+  assert.equal(out[0].scheme, 'other');
+  assert.equal(out[0].schemeName, 'lark-fictional');
+  assert.equal(out[0].currentSrc, img.src); // 原样输出，不打码
+  assert.equal(out[0].naturalWidth, 40);
+  assert.equal(out[0].anim, false); // 带 sticker-wrapper-static
+  assert.equal(out[0].key, 'img_v3_fictional_0001');
+  assert.equal(out[0].cls, 'base-image sticker-img-wrapper sticker-wrapper-static');
   assert.equal(out[1].scheme, 'no_img');
   assert.equal(out[1].canvas, true);
-  const key = 'img_v3_fictional_0001';
-  const shape = SHL.urlShape('https://cdn.feishucdn.example/static/' + key + '~noop.image?image_size=72x72&cut_type=default&token=SECRETTOKEN', key);
-  assert.equal(shape.scheme, 'https');
-  assert.equal(shape.hostKind, 'lark');
-  assert.deepEqual(shape.params, { image_size: '72x72', cut_type: 'default', token: '*' });
-  const text = JSON.stringify(shape);
-  assert.ok(!text.includes('fictional') && !text.includes('SECRETTOKEN') && !text.includes('example'));
-  assert.ok(shape.path.includes('<key>'));
-  assert.deepEqual(SHL.urlShape('', ''), { scheme: 'none' });
-  const probe = SHL.gifDataProbe([fakeNativeSticker(key)]);
-  assert.equal(probe.smallUrl.length, 1);
-  assert.ok(Array.isArray(probe.fields.sticker));
-  assert.ok(!JSON.stringify(probe).includes('fictional'));
-  assert.deepEqual(SHL.gifDataProbe(null), { smallUrl: [], fields: null });
+  assert.equal(out[1].anim, true);
+  const probe = SHL.gifDataProbe([fakeNativeSticker('img_v3_fictional_0001')]);
+  assert.deepEqual(probe.smallUrl, ['https://cdn.example.test/small/img_v3_fictional_0001.png']);
+  assert.equal(probe.image[0].key, 'img_v3_fictional_0001');
+  assert.deepEqual(probe.image[0].origin.urls, ['https://cdn.example.test/origin/img_v3_fictional_0001.gif']);
+  assert.deepEqual(SHL.gifDataProbe(null), { smallUrl: [], image: [] });
+});
+
+test('plainCopy reads own data properties only, with depth and size limits', () => {
+  let called = false;
+  const src = { a: 1, s: 'x', f() {}, nested: { crypto: { type: 1, key: 'fictional' } } };
+  Object.defineProperty(src, 'g', { enumerable: true, get() { called = true; return 'secret'; } });
+  const out = SHL.plainCopy(src);
+  assert.equal(called, false);
+  assert.equal(out.g, undefined);
+  assert.equal(out.f, '[function]');
+  assert.deepEqual(out.nested, { crypto: { type: 1, key: 'fictional' } });
+  let deep = {};
+  const top = deep;
+  for (let i = 0; i < 8; i++) { deep.n = {}; deep = deep.n; }
+  assert.equal(SHL.plainCopy(top).n.n.n.n.n, '[depth]');
+  assert.equal(SHL.plainCopy(Array.from({ length: 50 }, (_, i) => i)).length, 20);
+});
+
+test('image schemes: only schemes seen on loaded Feishu stickers are allowed, script and local schemes never', () => {
+  assert.equal(SHL.imageScheme(' Lark-Fictional://x '), 'lark-fictional');
+  assert.equal(SHL.imageScheme('no scheme here'), '');
+  assert.equal(SHL.learnableScheme('lark-fictional://x'), 'lark-fictional');
+  ['https://a.test/x', 'blob:file:///x', 'javascript:alert(1)', 'JavaScript:alert(1)', 'data:image/png;base64,AA',
+    'file:///etc/passwd', 'vbscript:x', 'about:blank', 'chrome://settings', 'filesystem:x', ''].forEach((u) => {
+    assert.equal(SHL.learnableScheme(u), '', u);
+  });
+  const list = [];
+  assert.equal(SHL.learnImageScheme(list, 'lark-fictional://a'), true);
+  assert.equal(SHL.learnImageScheme(list, 'lark-fictional://b'), false); // 去重
+  assert.equal(SHL.learnImageScheme(list, 'javascript:alert(1)'), false);
+  ['s1:', 's2:', 's3:', 's4:'].forEach((u) => SHL.learnImageScheme(list, u + '//x'));
+  assert.equal(list.length, 4); // 限量
+  // 没学到的协议不放行；学到后放行；脚本协议即使在列表里也不放行
+  assert.equal(SHL.nativeCaptureSrc('lark-fictional://res/k'), '');
+  assert.equal(SHL.nativeCaptureSrc('other-fictional://res/k', ['lark-fictional']), '');
+  assert.equal(SHL.nativeCaptureSrc(' lark-fictional://res/k ', ['lark-fictional']), 'lark-fictional://res/k');
+  assert.equal(SHL.nativeCaptureSrc('javascript:alert(1)', ['javascript']), '');
+  assert.equal(SHL.nativeCaptureSrc('lark-fictional://' + 'x'.repeat(3000), ['lark-fictional']), '');
+});
+
+test('isAnimatedImage tells animated GIF, WebP and APNG from still images by their headers', () => {
+  const bytes = (...parts) => Uint8Array.from(parts.flatMap((p) => (typeof p === 'string' ? [...p].map((c) => c.charCodeAt(0)) : p)));
+  const gce = [0x21, 0xF9, 0x04, 0, 0, 0, 0, 0];
+  const gifHead = ['GIF89a', Array(7).fill(0)];
+  assert.equal(SHL.isAnimatedImage(bytes(...gifHead, gce, 0x2C, Array(20).fill(0))), false);
+  assert.equal(SHL.isAnimatedImage(bytes(...gifHead, gce, 0x2C, Array(10).fill(0), gce, 0x2C)), true);
+  const webp = (flags) => bytes('RIFF', [0, 0, 0, 0], 'WEBPVP8X', [10, 0, 0, 0, flags, 0, 0, 0]);
+  assert.equal(SHL.isAnimatedImage(webp(0x02)), true);
+  assert.equal(SHL.isAnimatedImage(webp(0x10)), false);
+  assert.equal(SHL.isAnimatedImage(bytes('RIFF', [0, 0, 0, 0], 'WEBPVP8 ', Array(10).fill(0))), false);
+  const chunk = (type, len) => [[0, 0, 0, len], type, Array(len + 4).fill(0)];
+  const png = [0x89, 'PNG', [0x0D, 0x0A, 0x1A, 0x0A]];
+  assert.equal(SHL.isAnimatedImage(bytes(...png, ...chunk('IHDR', 13), ...chunk('acTL', 8), ...chunk('IDAT', 2))), true);
+  assert.equal(SHL.isAnimatedImage(bytes(...png, ...chunk('IHDR', 13), ...chunk('IDAT', 2), ...chunk('acTL', 8))), false);
+  assert.equal(SHL.isAnimatedImage(null), false);
+  assert.equal(SHL.isAnimatedImage(bytes('GIF8')), false);
+});
+
+test('overlay choice prefers animated images, then the persistent cache', () => {
+  const still = (url) => ({ url, anim: false });
+  const anim = (url) => ({ url, anim: true });
+  assert.deepEqual(SHL.pickNativeOverlay(still('c'), anim('l')), { from: 'live', url: 'l', anim: true });
+  assert.deepEqual(SHL.pickNativeOverlay(anim('c'), anim('l')), { from: 'cache', url: 'c', anim: true });
+  assert.deepEqual(SHL.pickNativeOverlay(still('c'), still('l')), { from: 'cache', url: 'c', anim: false });
+  assert.deepEqual(SHL.pickNativeOverlay(null, still('l')), { from: 'live', url: 'l', anim: false });
+  assert.equal(SHL.pickNativeOverlay(null, { url: '' }), null);
+  // 借用记录：动图不被静态图替换，同类时换成新地址
+  assert.equal(SHL.shouldReplaceBorrowed(null, still('a')), true);
+  assert.equal(SHL.shouldReplaceBorrowed(anim('a'), still('b')), false);
+  assert.equal(SHL.shouldReplaceBorrowed(still('a'), anim('b')), true);
+  assert.equal(SHL.shouldReplaceBorrowed(still('a'), still('b')), true);
+  assert.equal(SHL.shouldReplaceBorrowed(still('a'), still('a')), false);
+  assert.equal(SHL.shouldReplaceBorrowed(still('a'), null), false);
+  assert.equal(SHL.nativeCellAnimHint('base-image sticker-img-wrapper sticker-wrapper-static'), false);
+  assert.equal(SHL.nativeCellAnimHint('base-image sticker-img-wrapper'), true);
+  // 叠加层可换可撤，不消耗非缓存来源
+  const chain = SHL.nativeSourceChain({ key: REAL_KEY, urls: [], thumb: THUMB });
+  assert.deepEqual(chain.setCache('x'), { kind: 'cache', url: 'x' });
+  assert.deepEqual(chain.setCache(''), { kind: 'list', url: THUMB });
+});
+
+test('chatCellKey reads the key above the cell host fiber and rejects stale or ambiguous trees', () => {
+  const cell = { id: 'chat-cell' };
+  const comp = (key) => ({ tag: 11, memoizedProps: { imageSource: { source: { key } } }, return: { tag: 3 } });
+  const host = (ret, alt) => ({ tag: 5, stateNode: cell, memoizedProps: { className: 'sticker-img-wrapper' }, return: ret, alternate: alt || null });
+  const withFiber = (f) => Object.assign({ id: 'chat-cell' }, { '__reactFiber$x': f });
+  let el = withFiber(null);
+  const h = host(comp('img_v3_chat_a'));
+  h.stateNode = el = withFiber(h);
+  assert.equal(SHL.chatCellKey(el), 'img_v3_chat_a');
+  // alternate 一侧的 key 不同（上一轮提交的副本）：不采用
+  const h2 = host(comp('img_v3_chat_a'));
+  const el2 = withFiber(h2);
+  h2.stateNode = el2;
+  h2.alternate = { tag: 5, stateNode: el2, memoizedProps: {}, return: comp('img_v3_chat_b') };
+  assert.equal(SHL.chatCellKey(el2), '');
+  // 外层宿主节点之上的数据不算
+  const h3 = host({ tag: 5, memoizedProps: {}, return: comp('img_v3_outer') });
+  const el3 = withFiber(h3);
+  h3.stateNode = el3;
+  assert.equal(SHL.chatCellKey(el3), '');
+  assert.equal(SHL.chatCellKey({}), '');
 });
 
 test('set ids of toolbar tabs and keys of rendered native cells are read from the committed tree', () => {

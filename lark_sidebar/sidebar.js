@@ -40,7 +40,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.6';
+var STICKERHUB_LARK_VERSION = '1.8.7';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -594,6 +594,11 @@ var SHL = (function () {
         if (typeof url === 'string' && url) cache = url;
         return current();
       },
+      // 换掉叠加层（空串为撤掉，恢复到原来的非缓存来源），不消耗非缓存来源
+      setCache: function (url) {
+        cache = typeof url === 'string' ? url : '';
+        return current();
+      },
       fail: function () {
         if (cache) cache = '';
         else if (idx < list.length) idx++;
@@ -650,10 +655,106 @@ var SHL = (function () {
     };
   }
 
-  // 记录时可以拿来缓存原图的格子图片地址：只接受 blob: 与 http(s)
-  function nativeCaptureSrc(src) {
+  /*
+   * 借用原生格子图片地址的协议放行规则。飞书渲染层用自己的图片协议显示贴纸（1.8.6 实机诊断：协议归类为 other，
+   * 借用一次都没成功），协议名随客户端版本可能变化，因此不写死：只在飞书自己的贴纸 <img> 已用某个协议加载成功时，
+   * 才在本次会话内放行这个协议（learnImageScheme）。放行结果只存在内存：借来的地址只给我们的 <img> 显示、
+   * 经登记器读取字节写入本机原图缓存，不写进最近使用记录、不同步到后端、不进诊断（诊断只报协议名）。
+   * 脚本类、本地文件、浏览器内部页与非图片协议一律不放行，即使飞书页面里出现。
+   */
+  var IMAGE_SCHEME_RE = /^([a-z][a-z0-9+.-]{0,31}):/i;
+  var BASE_IMAGE_SCHEMES = ['http', 'https', 'blob'];
+  var BLOCKED_IMAGE_SCHEMES = [
+    'javascript', 'vbscript', 'data', 'file', 'filesystem', 'about', 'view-source', 'chrome', 'chrome-extension',
+    'chrome-untrusted', 'devtools', 'ws', 'wss', 'ftp', 'mailto', 'tel', 'sms', 'intent', 'jar',
+  ];
+  var LEARNED_SCHEMES_MAX = 4;
+
+  // 地址的协议名（小写）；不是合法协议前缀时返回空串
+  function imageScheme(src) {
+    var m = IMAGE_SCHEME_RE.exec(typeof src === 'string' ? src.trim() : '');
+    return m ? m[1].toLowerCase() : '';
+  }
+
+  // 可以从飞书已加载的贴纸 <img> 学习放行的协议：不是 http(s) / blob:，也不在禁止名单里
+  function learnableScheme(src) {
+    var s = imageScheme(src);
+    return s && BASE_IMAGE_SCHEMES.indexOf(s) === -1 && BLOCKED_IMAGE_SCHEMES.indexOf(s) === -1 ? s : '';
+  }
+
+  // 把学到的协议加入放行列表（去重、限量）；返回是否新增
+  function learnImageScheme(list, src) {
+    var s = learnableScheme(src);
+    if (!s || !Array.isArray(list) || list.indexOf(s) !== -1 || list.length >= LEARNED_SCHEMES_MAX) return false;
+    list.push(s);
+    return true;
+  }
+
+  // 可以借用 / 缓存的格子图片地址：blob: 与 http(s)，以及本次会话从飞书贴纸 <img> 学到的协议
+  function nativeCaptureSrc(src, schemes) {
     var s = typeof src === 'string' ? src.trim() : '';
-    return s.length <= PREVIEW_MAX && /^(https?:|blob:)/i.test(s) ? s : '';
+    if (!s || s.length > PREVIEW_MAX) return '';
+    if (/^(https?:|blob:)/i.test(s)) return s;
+    var scheme = learnableScheme(s);
+    return scheme && Array.isArray(schemes) && schemes.indexOf(scheme) !== -1 ? s : '';
+  }
+
+  /*
+   * 图片字节是不是动图（只看文件头，读不出时按静态处理）：
+   * GIF 有两个以上图形控制扩展块，WebP 的 VP8X 头带动画标志，PNG 在首个 IDAT 前有 acTL（APNG）。
+   */
+  function isAnimatedImage(bytes) {
+    var b = bytes && typeof bytes.length === 'number' ? bytes : null;
+    if (!b || b.length < 16) return false;
+    var at = function (i, s) {
+      for (var j = 0; j < s.length; j++) if (b[i + j] !== s.charCodeAt(j)) return false;
+      return true;
+    };
+    if (at(0, 'GIF8')) {
+      var frames = 0;
+      for (var i = 13; i + 2 < b.length; i++) {
+        if (b[i] === 0x21 && b[i + 1] === 0xF9 && b[i + 2] === 0x04 && ++frames > 1) return true;
+      }
+      return false;
+    }
+    if (at(0, 'RIFF') && at(8, 'WEBP')) return at(12, 'VP8X') && b.length > 20 && (b[20] & 0x02) !== 0;
+    if (b[0] === 0x89 && at(1, 'PNG')) {
+      for (var p = 8; p + 8 <= b.length;) {
+        var len = ((b[p] << 24) >>> 0) + (b[p + 1] << 16) + (b[p + 2] << 8) + b[p + 3];
+        if (at(p + 4, 'acTL')) return true;
+        if (at(p + 4, 'IDAT')) return false;
+        p += 12 + len;
+      }
+    }
+    return false;
+  }
+
+  /*
+   * 格子里叠加在常规来源之上的图：原图缓存（cache）与借来的原生地址（live），各为 { url, anim } 或空。
+   * 动图优先于静态图，同类时原图缓存优先（重启后仍在）。返回 { from: 'cache' | 'live', url, anim } 或 null。
+   */
+  function pickNativeOverlay(cache, live) {
+    var ok = function (o) { return o && typeof o.url === 'string' && o.url ? o : null; };
+    var c = ok(cache);
+    var l = ok(live);
+    var pick = function (o, from) { return { from: from, url: o.url, anim: Boolean(o.anim) }; };
+    if (c && c.anim) return pick(c, 'cache');
+    if (l && l.anim) return pick(l, 'live');
+    if (c) return pick(c, 'cache');
+    return l ? pick(l, 'live') : null;
+  }
+
+  // 借来的原生地址是否替换已有的：没有旧的、新的是动图而旧的不是，或同为静态 / 动图但地址变了（旧地址可能已失效）
+  function shouldReplaceBorrowed(old, next) {
+    if (!next || !next.url) return false;
+    if (!old || !old.url) return true;
+    if (Boolean(old.anim) !== Boolean(next.anim)) return Boolean(next.anim);
+    return old.url !== next.url;
+  }
+
+  // 原生格子是否在播放动图的提示：飞书静态展示的格子带 sticker-wrapper-static（只作提示，字节判断优先）
+  function nativeCellAnimHint(cls) {
+    return !/(^|\s)sticker-wrapper-static(\s|$)/.test(typeof cls === 'string' ? cls : '');
   }
 
   // 规范化一条飞书原生贴纸记录；缺少有效 key 时返回 null
@@ -1417,6 +1518,29 @@ var SHL = (function () {
     return out;
   }
 
+  /*
+   * 聊天消息里已渲染的原生贴纸格（.sticker-img-wrapper）的图片 key：从格子自己的宿主 Fiber 往上找到最近的
+   * 贴纸数据（不越过外层宿主节点，只读自身数据属性）。DOM 上挂的 Fiber 可能是上一轮提交的副本，
+   * 所以它和 alternate 两侧都要能找到且一致才采用，否则返回空串（宁可不借用，不能借错图）。
+   */
+  function chatCellKey(cell) {
+    var host = fiberOf(cell);
+    if (!host || host.tag !== 5 || host.stateNode !== cell) return '';
+    var keyFrom = function (f) {
+      for (var node = f, d = 0; node && d < NATIVE_FIBER_DEPTH; node = node.return, d++) {
+        if (node.tag === 3 || (node.tag === 5 && node !== f)) return '';
+        var found = stickerInProps(node.memoizedProps, dataProp);
+        if (found === 'ambiguous') return '';
+        if (found) return found.key;
+      }
+      return '';
+    };
+    var key = keyFrom(host);
+    var alt = host.alternate;
+    if (!key || (alt && keyFrom(alt) !== key)) return '';
+    return key;
+  }
+
   // 形如原生贴纸包的对象上的包标识（stickerSetId）；props 里直接带，或某个 props 值上带
   function setIdInProps(mp) {
     if (!mp || typeof mp !== 'object') return '';
@@ -1724,15 +1848,12 @@ var SHL = (function () {
   /*
    * 诊断：找动图来源用的数据形态（不含 key、地址与令牌）：前几个 ❤️ 收藏的 smallUrl 形态与图片字段名。
    */
+  // 诊断：前几个收藏的原始数据（smallUrl 全文、image / origin / thumbnail 的全部字段值，含 key、crypto、type）
   function gifDataProbe(favRaw) {
     var list = Array.isArray(favRaw) ? favRaw.slice(0, 3) : [];
     return {
-      smallUrl: list.map(function (s) {
-        var found = null;
-        try { found = stickerImageOf(s); } catch (e) { found = null; }
-        return urlShape(s && typeof s.smallUrl === 'string' ? s.smallUrl : '', found ? found.key : '');
-      }),
-      fields: list.length ? imageFieldsOf(list[0]) : null,
+      smallUrl: list.map(function (s) { return s && typeof s.smallUrl === 'string' ? s.smallUrl : ''; }),
+      image: list.map(function (s) { return s && typeof s === 'object' ? plainCopy(dataProp(s, 'image')) : null; }),
     };
   }
 
@@ -1756,7 +1877,7 @@ var SHL = (function () {
    */
   var CELL_RESULTS_MAX = 60;
   var CELL_SECTIONS = ['favorites', 'lark', 'recent', 'nav'];
-  var CELL_SOURCES = ['cache', 'live', 'original', 'thumb', 'small', 'none'];
+  var CELL_SOURCES = ['cache', 'cache_anim', 'live', 'live_anim', 'original', 'thumb', 'small', 'none'];
   var CELL_RESULTS = ['ok', 'error', 'pending', 'no_source'];
 
   function summarizeCellResults(cells) {
@@ -3526,13 +3647,13 @@ var SHL = (function () {
     return roots;
   }
 
-  // ---------------------------------------------------------------- diagnostics：一键上传（脱敏载荷）
+  // ---------------------------------------------------------------- diagnostics：一键上传（去掉登录凭据）
   /*
    * 设置页「上传诊断」：把脱敏诊断 JSON 以本设备 Sync Token 上传到后端，换回一个短编号。
    * 只上传允许的结构化分区（DIAG_UPLOAD_SECTIONS，与后端白名单一致）；调试控制台只上传行数与各级别计数，
    * 不上传任何代码、输出、命令或返回值文本（可能含聊天正文）。
-   * 上传前在本机再做一次脱敏（后端入库前还会兜底一次）：本机 Sync Token 与后端地址按原文抹去，
-   * 另去掉 shst_ 令牌、Bearer 凭据、Cookie 与 URL 查询参数。
+   * 上传前在本机去掉登录凭据（后端入库前还会兜底一次）：本机 Sync Token 与后端地址按原文抹去，
+   * 另去掉 shst_ 令牌、Bearer 凭据与 Cookie。图片地址、key 等排查信息原样保留（只进自己的后端，内部读取）。
    */
   var DIAG_UPLOAD_MAX = 256 * 1024;
   var DIAG_UPLOAD_SECTIONS = [
@@ -3545,13 +3666,12 @@ var SHL = (function () {
     [/shst_[A-Za-z0-9_-]+/g, 'shst_' + DIAG_REDACTED],
     [/\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 ' + DIAG_REDACTED],
     [/\b(set-cookie|cookie)(\s*[:=]\s*)[^\r\n"\\]*/gi, '$1$2' + DIAG_REDACTED],
-    [/(https?:\/\/[^\s"'\\?#]*)\?[^\s"'\\#]*/gi, '$1?' + DIAG_REDACTED],
   ];
   var DIAG_CODE_RE = /^[A-Z2-9]{4}-[A-Z2-9]{4}$/;
 
   function redactText(text, secrets) {
     var out = String(text == null ? '' : text);
-    // 先按规则去掉链接参数与凭据，再按原文抹去本机令牌与后端地址（反过来会让链接规则匹配不到）
+    // 先按规则去掉凭据，再按原文抹去本机令牌与后端地址
     DIAG_REDACTIONS.forEach(function (r) { out = out.replace(r[0], r[1]); });
     (secrets || []).forEach(function (s) {
       var v = String(s == null ? '' : s);
@@ -4320,7 +4440,7 @@ var SHL = (function () {
     var tabs = nativeToolbarItems(panelRoot).slice(0, 30).map(function (n) {
       var r = rectOf(n) || { w: 0, h: 0 };
       var has = function (sel) { try { return Boolean(n.querySelector(sel)); } catch (e) { return false; } };
-      return { cls: truncate(classOf(n), 80), w: r.w, h: r.h, img: has('img'), svg: has('svg'), children: elementChildren(n).length };
+      return { cls: classOf(n), w: r.w, h: r.h, img: has('img'), svg: has('svg'), children: elementChildren(n).length };
     });
     var scroller = null;
     try { scroller = bar.querySelector(NATIVE_TABS_SCROLLER_SEL); } catch (e) { scroller = null; }
@@ -4331,10 +4451,11 @@ var SHL = (function () {
   }
 
   /*
-   * 诊断：原生贴纸格子里图片的呈现方式（只有布尔值、地址协议与类名，不含地址），用于找动图来源：
-   * 有没有 <img>、是否加载完成、地址协议、是否用背景图或 canvas 绘制。
+   * 诊断：原生贴纸格子里图片的呈现方式，原样输出（诊断只上传到自己的后端、由研发小队内部读取）：
+   * <img> 的 src / currentSrc / srcset 全文、协议名、是否加载完成与像素尺寸、完整类名、是否用背景图或 canvas 绘制；
+   * keyOf（可选）给出格子的图片 key。
    */
-  function probeStickerCells(nodes, getStyle, max) {
+  function probeStickerCells(nodes, getStyle, max, keyOf) {
     return Array.prototype.slice.call(nodes || [], 0, max || 5).map(function (cell) {
       var img = null;
       var canvas = false;
@@ -4342,60 +4463,47 @@ var SHL = (function () {
       var src = img ? String(img.currentSrc || img.src || '') : '';
       var scheme = !img ? 'no_img' : !src ? 'none' : /^blob:/i.test(src) ? 'blob' : /^https?:/i.test(src) ? 'http' :
         /^data:/i.test(src) ? 'data' : 'other';
-      var bg = false;
+      var bg = '';
       try {
         var cs = getStyle ? getStyle(cell) : null;
-        bg = Boolean(cs && /url\(/i.test(String(cs.backgroundImage || '')));
-      } catch (e) { bg = false; }
-      return {
-        cls: truncate(classOf(cell), 120), img: Boolean(img), complete: Boolean(img && img.complete),
-        loaded: Boolean(img && img.naturalWidth > 0), scheme: scheme, background: bg, canvas: canvas,
+        bg = cs ? String(cs.backgroundImage || '') : '';
+      } catch (e) { bg = ''; }
+      var out = {
+        cls: classOf(cell), img: Boolean(img), complete: Boolean(img && img.complete),
+        loaded: Boolean(img && img.naturalWidth > 0), scheme: scheme, schemeName: imageScheme(src),
+        background: /url\(/i.test(bg), canvas: canvas, anim: nativeCellAnimHint(classOf(cell)),
       };
+      if (img) {
+        out.src = String(img.getAttribute ? img.getAttribute('src') || '' : img.src || '');
+        out.currentSrc = String(img.currentSrc || '');
+        out.srcset = String(img.srcset || '');
+        out.naturalWidth = toInt(img.naturalWidth, 0);
+        out.naturalHeight = toInt(img.naturalHeight, 0);
+        out.imgCls = classOf(img);
+      }
+      if (out.background) out.backgroundImage = bg;
+      if (typeof keyOf === 'function') {
+        try { out.key = keyOf(cell) || ''; } catch (e) { out.key = ''; }
+      }
+      return out;
     });
   }
 
-  /*
-   * 诊断：图片地址的形态（不含主机、key 与任何令牌）：协议、主机类别、路径模板（key 换成 <key>，其他长段换成 *）、
-   * 查询参数名，以及白名单参数（尺寸 / 格式类）的取值。用于判断 smallUrl 能否换成原图 / 动图地址。
-   */
-  var URL_SHAPE_PARAMS = ['image_size', 'cut_type', 'quality', 'format', 'sticker_format', 'width', 'height', 'type', 'mode', 'size'];
-
-  function urlShape(url, key) {
-    var s = typeof url === 'string' ? url : '';
-    var m = /^(https?):\/\/([^/?#]+)([^?#]*)(\?[^#]*)?/i.exec(s);
-    if (!m) return { scheme: s ? 'other' : 'none' };
-    var host = m[2].toLowerCase();
-    var hostKind = /(feishu|larksuite|larkoffice|feishucdn|bytedance|byteimg|pstatp)/.test(host) ? 'lark' : 'other';
-    var k = typeof key === 'string' ? key : '';
-    var path = m[3].split('/').map(function (seg) {
-      if (!seg) return seg;
-      if (k && seg.indexOf(k) !== -1) return seg.split(k).join('<key>').replace(/[^<>a-z~._-]/gi, '*');
-      return seg.length > 20 || /\d{4,}/.test(seg) ? '*' : seg.replace(/[^a-z0-9._~-]/gi, '*');
-    }).join('/');
-    var params = {};
-    (m[4] || '').replace(/^\?/, '').split('&').forEach(function (kv) {
-      if (!kv) return;
-      var i = kv.indexOf('=');
-      var name = (i === -1 ? kv : kv.slice(0, i)).replace(/[^a-z0-9_.-]/gi, '').slice(0, 30);
-      if (!name) return;
-      var val = i === -1 ? '' : kv.slice(i + 1);
-      params[name] = URL_SHAPE_PARAMS.indexOf(name.toLowerCase()) !== -1 ? val.replace(/[^a-z0-9._x-]/gi, '').slice(0, 20) : '*';
-    });
-    return { scheme: m[1].toLowerCase(), hostKind: hostKind, path: truncate(path, 160), params: params };
-  }
-
-  // 诊断：原生贴纸对象上图片相关的字段名（只有键名，不含取值）
-  function imageFieldsOf(sticker) {
-    var image = sticker && typeof sticker.image === 'object' && sticker.image ? sticker.image : null;
-    var keysOf = function (o) { try { return o && typeof o === 'object' ? Object.keys(o).slice(0, 20).map(safeSegment) : []; } catch (e) { return []; } };
-    var out = { sticker: keysOf(sticker), image: keysOf(image) };
-    if (image) {
-      ['origin', 'thumbnail', 'middle', 'source'].forEach(function (f) { if (image[f] && typeof image[f] === 'object') out[f] = keysOf(image[f]); });
+  // 诊断用的只读拷贝：只读自身数据属性（不触发 getter），限深度与条数，函数只记为 '[function]'
+  function plainCopy(value, depth) {
+    var d = depth || 0;
+    if (value === null || typeof value !== 'object') {
+      if (typeof value === 'function') return '[function]';
+      return typeof value === 'string' ? value.slice(0, 2000) : value;
     }
+    if (d >= 5) return '[depth]';
+    if (Array.isArray(value)) return value.slice(0, 20).map(function (v) { return plainCopy(v, d + 1); });
+    var out = {};
+    var keys;
+    try { keys = Object.keys(value).slice(0, 40); } catch (e) { return '[unreadable]'; }
+    keys.forEach(function (k) { out[k] = plainCopy(dataProp(value, k), d + 1); });
     return out;
   }
-
-
 
   // ---- 样式（全部优先引用飞书原生主题变量，带浅色 fallback）
 
@@ -4951,6 +5059,7 @@ var SHL = (function () {
     nextShift: nextShift,
     overlayBox: overlayBox,
     isOwnTarget: isOwnTarget,
+    classOf: classOf,
     attachToPanel: attachToPanel,
     settlePanel: settlePanel,
     detachFromPanel: detachFromPanel,
@@ -4958,9 +5067,8 @@ var SHL = (function () {
     nativeToolbarItems: nativeToolbarItems,
     isSafeNativeTab: isSafeNativeTab,
     probeStickerCells: probeStickerCells,
-    urlShape: urlShape,
     gifDataProbe: gifDataProbe,
-    imageFieldsOf: imageFieldsOf,
+    plainCopy: plainCopy,
     describeNativeToolbar: describeNativeToolbar,
     NATIVE_TAB_EMOJI: NATIVE_TAB_EMOJI,
     NATIVE_TAB_FAVORITES: NATIVE_TAB_FAVORITES,
@@ -4981,6 +5089,14 @@ var SHL = (function () {
     acceptNativeImage: acceptNativeImage,
     nativeImageEvictions: nativeImageEvictions,
     nativeCaptureSrc: nativeCaptureSrc,
+    imageScheme: imageScheme,
+    learnableScheme: learnableScheme,
+    learnImageScheme: learnImageScheme,
+    isAnimatedImage: isAnimatedImage,
+    pickNativeOverlay: pickNativeOverlay,
+    shouldReplaceBorrowed: shouldReplaceBorrowed,
+    nativeCellAnimHint: nativeCellAnimHint,
+    chatCellKey: chatCellKey,
     nativeSourceChain: nativeSourceChain,
     createUrlPool: createUrlPool,
     NATIVE_IMAGE_CACHE_MAX: NATIVE_IMAGE_CACHE_MAX,
@@ -5460,7 +5576,7 @@ function stickerhubLarkBoot(win, doc, config) {
       } catch (e) { entry = null; lookup.reason = 'error'; }
     }
     // 原生格子里飞书已加载出的图片地址（会话内有效），记录成功后用于缓存原图
-    var captureSrc = entry && image ? SHL.nativeCaptureSrc(image.currentSrc || image.src) : '';
+    var captureSrc = entry && image ? SHL.nativeCaptureSrc(image.currentSrc || image.src, harvest.schemes) : '';
     return { match: match, lookup: lookup, entry: entry, fp: fp, cell: cell, captureSrc: captureSrc };
   }
 
@@ -5665,11 +5781,61 @@ function stickerhubLarkBoot(win, doc, config) {
    * 在我们的节点里加载不了（1.8.4 实机诊断）。因此从当前已渲染的原生格子收集图片：先直接借用格子里已加载的地址
    * 显示，同时经 AKKIA-794 的原图缓存写入本机，之后重开面板直接用缓存。
    */
-  var harvest = { sig: '', host: null, srcByKey: {}, captured: 0, cells: 0, icons: {} };
+  /*
+   * 借用地址：key → { url, anim }，anim 先按格子类名提示，读取字节后按 SHL.isAnimatedImage 校正；动图优先于静态图。
+   * 除面板里的格子，还从聊天消息里已渲染的贴纸格借用（聊天里的贴纸通常在播放动图，面板格子是静态首帧）。
+   * schemes：本次会话从飞书贴纸 <img> 学到的图片协议（见 SHL.nativeCaptureSrc），只在内存。
+   */
+  var harvest = {
+    sig: '', host: null, srcByKey: {}, captured: 0, cells: 0, icons: {}, schemes: [],
+    chatSig: '', chatCells: 0, chatKeyed: 0, fetchOk: 0, fetchFail: 0, animBytes: 0,
+  };
+  var CHAT_HARVEST_MAX = 60;
+
+  /*
+   * 诊断：每个 key 见过的原生图片地址（原样，含未放行的协议）与来源（panel / chat）、当时的动图提示，
+   * 用于对比面板静态首帧和聊天里播放动图时的地址变化。只在内存、限量（40 个 key，每个最多 4 个地址）。
+   */
+  var seenSrc = { order: [], byKey: {} };
+  function noteSeen(key, from, img, anim) {
+    if (!key || !img) return;
+    var raw = String(img.currentSrc || img.src || '');
+    if (!raw) return;
+    var list = seenSrc.byKey[key];
+    if (!list) {
+      if (seenSrc.order.length >= 40) return;
+      list = seenSrc.byKey[key] = [];
+      seenSrc.order.push(key);
+    }
+    if (list.length >= 4 || list.some(function (x) { return x.src === raw && x.from === from; })) return;
+    list.push({
+      from: from, src: raw, anim: Boolean(anim), loaded: Boolean(img.complete && img.naturalWidth),
+      w: toIntUi(img.naturalWidth), h: toIntUi(img.naturalHeight),
+    });
+  }
+
+  // 飞书自己的贴纸 <img>（面板格子、聊天消息、原生页签）已加载完成时读取地址；顺带学习它使用的图片协议
+  function nativeImgSrc(img) {
+    if (!img || !img.complete || !img.naturalWidth) return '';
+    var raw = String(img.currentSrc || img.src || '');
+    SHL.learnImageScheme(harvest.schemes, raw);
+    return SHL.nativeCaptureSrc(raw, harvest.schemes);
+  }
+
+  // 记下借来的地址：动图优先，替换时更新正在显示这个 key 的格子，并尝试写入本机原图缓存
+  function borrowNative(key, src, anim) {
+    var next = { url: src, anim: Boolean(anim) };
+    if (!key || !src || !SHL.shouldReplaceBorrowed(harvest.srcByKey[key], next)) return;
+    harvest.srcByKey[key] = next;
+    harvest.captured++;
+    nativeViewsFor(key).forEach(function (v) { v.useLive(next.url, next.anim); });
+    captureNativeImage(key, src);
+  }
 
   function harvestNativeImages() {
     var att = root.att;
     if (!att || !state.nativeHost || fx.isDisposed()) return;
+    harvestChatImages();
     var imgs;
     try { imgs = att.root.querySelectorAll(SHL.NATIVE_STICKER_SEL + ' img, ' + NATIVE_TOOLBAR_IMG_SEL); } catch (e) { return; }
     // 按实际地址与当前提交树识别变化：换页后格子数量、地址长度都可能不变，但地址或格子归属（宿主 Fiber 重新提交）会变
@@ -5684,15 +5850,40 @@ function stickerhubLarkBoot(win, doc, config) {
     harvest.cells = cells.length;
     cells.forEach(function (c) {
       var img = c.node && typeof c.node.querySelector === 'function' ? c.node.querySelector('img') : null;
-      if (!img || !img.complete || !img.naturalWidth) return;
-      var src = SHL.nativeCaptureSrc(img.currentSrc || img.src);
-      if (!src || harvest.srcByKey[c.key] === src) return;
-      harvest.srcByKey[c.key] = src;
-      harvest.captured++;
-      if (!nativeImagePool.get(c.key)) nativeViewsFor(c.key).forEach(function (v) { v.useLive(src); });
-      captureNativeImage(c.key, src);
+      var anim = SHL.nativeCellAnimHint(SHL.classOf(c.node));
+      noteSeen(c.key, 'panel', img, anim);
+      var src = nativeImgSrc(img);
+      if (src) borrowNative(c.key, src, anim);
     });
     harvestToolbarIcons();
+  }
+
+  // 聊天消息里已渲染的原生贴纸（不含表情面板和我们自己的节点）：按 key 借用地址，只取最近的若干条
+  function harvestChatImages() {
+    var att = root.att;
+    var cells;
+    try { cells = doc.querySelectorAll(SHL.NATIVE_STICKER_SEL); } catch (e) { return; }
+    var own = [att && att.root, root.overlay, root.bar].filter(Boolean);
+    var list = Array.prototype.filter.call(cells, function (n) { return !SHL.isOwnTarget(n, own); }).slice(-CHAT_HARVEST_MAX);
+    var imgs = list.map(function (n) { try { return n.querySelector('img'); } catch (e) { return null; } });
+    var sig = list.length + '|' + imgs.map(function (i) {
+      return i ? (i.complete && i.naturalWidth ? 1 : 0) + ':' + String(i.currentSrc || i.src || '') : '-';
+    }).join('\n');
+    if (sig === harvest.chatSig) return;
+    harvest.chatSig = sig;
+    harvest.chatCells = list.length;
+    var keyed = 0;
+    list.forEach(function (cell, i) {
+      var key = '';
+      try { key = SHL.chatCellKey(cell); } catch (e) { key = ''; }
+      if (!key) return;
+      keyed++;
+      var anim = SHL.nativeCellAnimHint(SHL.classOf(cell));
+      noteSeen(key, 'chat', imgs[i], anim);
+      var src = nativeImgSrc(imgs[i]);
+      if (src) borrowNative(key, src, anim);
+    });
+    harvest.chatKeyed = keyed;
   }
 
   var NATIVE_TOOLBAR_IMG_SEL = '.sticker-set-toolbar img';
@@ -5705,7 +5896,7 @@ function stickerhubLarkBoot(win, doc, config) {
       var setId = t.setIds[i];
       if (!setId) return;
       var img = typeof n.querySelector === 'function' ? n.querySelector('img') : null;
-      var src = img && img.complete && img.naturalWidth ? SHL.nativeCaptureSrc(img.currentSrc || img.src) : '';
+      var src = nativeImgSrc(img);
       if (src && harvest.icons[setId] !== src) { harvest.icons[setId] = src; changed = true; }
     });
     if (changed && state.overlayOpen && state.view === 'grid' && flow.sections) {
@@ -6504,11 +6695,14 @@ function stickerhubLarkBoot(win, doc, config) {
     var src = SHL.nativeImageSources(sticker);
     if (!src) { log('none', 'no_source'); return makePh(); }
     var chain = SHL.nativeSourceChain(src);
-    var live = '';
+    // 叠加在常规来源之上的两层：原图缓存与借来的原生地址，各为 { url, anim }；按 SHL.pickNativeOverlay 取用
+    var over = { cache: null, live: null };
     var visible = null; // 当前挂在格子里的节点：图片或占位
     var view = {};
     var kindOf = function (cur) {
-      return cur.kind === 'cache' && live && cur.url === live ? 'live' : SHL.nativeSourceKind(src, cur);
+      if (cur.kind !== 'cache') return SHL.nativeSourceKind(src, cur);
+      var top = SHL.pickNativeOverlay(over.cache, over.live);
+      return (top && top.from === 'live' ? 'live' : 'cache') + (top && top.anim ? '_anim' : '');
     };
     var node = el('img', {
       alt: '', decoding: 'async', referrerpolicy: 'no-referrer', 'data-shl-native-key': src.key,
@@ -6517,10 +6711,18 @@ function stickerhubLarkBoot(win, doc, config) {
         var cur = chain.current();
         lastFailed = kindOf(cur);
         log(lastFailed, 'error');
-        if (cur.kind === 'cache') {
-          if (live && cur.url === live) { live = ''; delete harvest.srcByKey[src.key]; } else nativeImageBroken(src.key);
+        if (cur.kind !== 'cache') return show(chain.fail());
+        // 叠加层加载失败：借来的地址只撤掉借用，原图缓存删掉这条；再看另一层，都没有时回到常规来源
+        var top = SHL.pickNativeOverlay(over.cache, over.live);
+        if (top && top.from === 'live') {
+          over.live = null;
+          var b = harvest.srcByKey[src.key];
+          if (b && b.url === top.url) delete harvest.srcByKey[src.key];
+        } else {
+          over.cache = null;
+          nativeImageBroken(src.key);
         }
-        show(chain.fail());
+        applyOverlay();
       },
     });
     var ph = makePh();
@@ -6540,19 +6742,31 @@ function stickerhubLarkBoot(win, doc, config) {
       if (visible && visible !== next && visible.parentNode) visible.parentNode.replaceChild(next, visible);
       visible = next;
     };
-    // 原图缓存（首次渲染时查库，或记录后缓存刚写入）到达时叠加显示；加载失败由 onerror 恢复原来的来源
-    view.useCache = function (url) { if (url) { live = ''; show(chain.useCache(url)); } };
-    // 从已渲染的原生格子借来的地址：只在还没有原图缓存时使用，失败时撤掉，不影响缓存
-    view.useLive = function (url) {
-      if (!url || chain.current().kind === 'cache') return;
-      live = url;
-      show(chain.useCache(url));
+    var applyOverlay = function () {
+      var top = SHL.pickNativeOverlay(over.cache, over.live);
+      var cur = chain.current();
+      // 没有变化时不重设 src（避免同一张图重新加载）
+      if (visible && (top ? cur.kind === 'cache' && cur.url === top.url : cur.kind !== 'cache')) return;
+      show(chain.setCache(top ? top.url : ''));
+    };
+    // 原图缓存（首次渲染时查库，或记录后缓存刚写入）到达时叠加显示；加载失败由 onerror 恢复
+    view.useCache = function (url, anim) {
+      if (!url) return;
+      over.cache = { url: url, anim: Boolean(anim) };
+      applyOverlay();
+    };
+    // 从已渲染的原生格子 / 聊天消息借来的地址：静态图不盖过原图缓存，动图盖过静态的原图缓存
+    view.useLive = function (url, anim) {
+      if (!url) return;
+      over.live = { url: url, anim: Boolean(anim) };
+      applyOverlay();
     };
     var cached = nativeImagePool.get(src.key);
     var borrowed = harvest.srcByKey[src.key];
-    if (cached) show(chain.useCache(cached));
-    else if (borrowed) { live = borrowed; show(chain.useCache(borrowed)); } else show(chain.current());
-    if (!cached) nativeImageUrl(src.key).then(view.useCache);
+    if (cached) over.cache = { url: cached, anim: Boolean(nativeImageAnim[src.key]) };
+    if (borrowed) over.live = { url: borrowed.url, anim: borrowed.anim };
+    applyOverlay();
+    if (!cached) nativeImageUrl(src.key).then(function (url) { view.useCache(url, nativeImageAnim[src.key]); });
     return visible;
   }
 
@@ -6573,6 +6787,8 @@ function stickerhubLarkBoot(win, doc, config) {
   // key → 原图 blob: 地址（限量，超出时撤销最久未用的；卸载时 close 全部撤销且不再生成）
   var nativeImagePool = SHL.createUrlPool(win.URL, SHL.NATIVE_IMAGE_CACHE_MAX);
   var nativeImageMiss = {}; // key → true：本次会话已确认没有缓存，避免每次渲染都查库
+  var nativeImageAnim = {}; // key → true：本机原图缓存里的是动图（写入时按字节判断）
+  var nativeCapturing = {}; // 正在读取的借用地址，避免同一地址重复请求
 
   function nativeImageDb() {
     if (nativeImageDbPromise) return nativeImageDbPromise;
@@ -6629,6 +6845,7 @@ function stickerhubLarkBoot(win, doc, config) {
     })).then(function (rec) {
       if (fx.isDisposed()) return '';
       if (!rec || !SHL.acceptNativeImage(rec.blob)) { nativeImageMiss[key] = true; return ''; }
+      nativeImageAnim[key] = rec.anim === true;
       return nativeImagePool.get(key) || nativeImagePool.put(key, rec.blob);
     }, function () { return ''; });
   }
@@ -6637,6 +6854,7 @@ function stickerhubLarkBoot(win, doc, config) {
   function nativeImageBroken(key) {
     nativeImagePool.drop(key);
     nativeImageMiss[key] = true;
+    delete nativeImageAnim[key];
     nativeImageTx('readwrite', function (store) { store.delete(key); });
   }
 
@@ -6653,34 +6871,57 @@ function stickerhubLarkBoot(win, doc, config) {
   }
 
   /*
-   * 记录原生贴纸后缓存原图：读取原生格子里飞书已加载出的图片（blob: 或 http(s)，经登记器请求），
-   * 类型与大小合规才写入；写入后淘汰超出上限的旧条目。只有面板里正显示这个 key 时才生成 blob: 地址并
-   * 经各自的切换控制换成原图，否则留给下次渲染按需读取。写入经登记器保护，卸载后不再结算、不生成地址。
+   * 缓存原图：读取原生格子 / 聊天消息里飞书已加载出的图片（blob:、http(s) 或学到的飞书图片协议，经登记器请求），
+   * 类型与大小合规才写入，并按字节记下是不是动图：已缓存动图时不用静态图覆盖；写入后淘汰超出上限的旧条目。
+   * 读出的动图标志同时校正借用记录（类名提示可能不准）。只有面板里正显示这个 key 时才生成 blob: 地址并
+   * 经各自的切换控制换上，否则留给下次渲染按需读取。写入经登记器保护，卸载后不再结算、不生成地址。
+   * 自定义协议不支持读取时（请求失败）只记失败计数，格子照常显示借来的地址，缓存兜底保持现状。
    */
   function captureNativeImage(key, src) {
-    if (!key || !src) return;
+    if (!key || !src || nativeImageAnim[key] || nativeCapturing[src]) return;
+    nativeCapturing[src] = true;
+    var done = function () { delete nativeCapturing[src]; };
+    var got = null;
     fx.fetch(src).then(function (resp) {
       return resp && resp.ok ? resp.blob() : null;
     }).then(function (blob) {
-      if (!SHL.acceptNativeImage(blob)) return null;
+      if (!SHL.acceptNativeImage(blob)) { harvest.fetchFail++; return null; }
+      harvest.fetchOk++;
+      got = { blob: blob, anim: false };
+      return typeof blob.arrayBuffer === 'function' ? blob.arrayBuffer() : null;
+    }, function () { harvest.fetchFail++; return null; }).then(function (buf) {
+      if (!got || fx.isDisposed()) return null;
+      got.anim = Boolean(buf) && SHL.isAnimatedImage(new Uint8Array(buf));
+      if (got.anim) harvest.animBytes++;
+      var b = harvest.srcByKey[key];
+      if (b && b.url === src && b.anim !== got.anim) {
+        b.anim = got.anim;
+        nativeViewsFor(key).forEach(function (v) { v.useLive(b.url, b.anim); });
+      }
       return fx.hold(nativeImageTx('readwrite', function (store, box) {
-        store.put({ key: key, blob: blob, at: Date.now() });
-        var all = store.getAll();
-        all.onsuccess = function () {
-          SHL.nativeImageEvictions((all.result || []).map(function (r) { return { key: r.key, at: r.at }; }))
-            .forEach(function (k) { if (k !== key) { store.delete(k); nativeImagePool.drop(k); } });
+        var old = store.get(key);
+        old.onsuccess = function () {
+          if (old.result && old.result.anim === true && !got.anim) return; // 已缓存动图，不用静态图覆盖
+          store.put({ key: key, blob: got.blob, at: Date.now(), anim: got.anim });
+          box.result = got;
+          var all = store.getAll();
+          all.onsuccess = function () {
+            SHL.nativeImageEvictions((all.result || []).map(function (r) { return { key: r.key, at: r.at }; }))
+              .forEach(function (k) { if (k !== key) { store.delete(k); nativeImagePool.drop(k); delete nativeImageAnim[k]; } });
+          };
         };
-        box.result = blob;
       }));
-    }).then(function (blob) {
-      if (!blob || fx.isDisposed()) return;
+    }).then(function (saved) {
+      done();
+      if (!saved || fx.isDisposed()) return;
       delete nativeImageMiss[key];
+      nativeImageAnim[key] = saved.anim;
       nativeImagePool.drop(key); // 旧地址指向旧字节，换新
       var views = nativeViewsFor(key);
       if (!views.length) return;
-      var url = nativeImagePool.put(key, blob);
-      if (url) views.forEach(function (v) { v.useCache(url); });
-    }).catch(function () { /* 缓存是增强项：失败时保持兜底预览 */ });
+      var url = nativeImagePool.put(key, saved.blob);
+      if (url) views.forEach(function (v) { v.useCache(url, saved.anim); });
+    }).catch(function () { done(); /* 缓存是增强项：失败时保持兜底预览 */ });
   }
 
   // 持久缩略图按内容复用 blob: 地址（页面 CSP 通常放行 blob: 图片）；无法转换时直接使用 data: 地址
@@ -7692,6 +7933,13 @@ function stickerhubLarkBoot(win, doc, config) {
         harvest: {
           cells: harvest.cells, captured: harvest.captured, borrowed: Object.keys(harvest.srcByKey).length,
           icons: Object.keys(harvest.icons).length,
+          // 只报协议名与计数，不报地址与 key
+          schemes: harvest.schemes.slice(), borrowedAnim: Object.keys(harvest.srcByKey).filter(function (k) {
+            return harvest.srcByKey[k].anim;
+          }).length,
+          chatCells: harvest.chatCells, chatKeyed: harvest.chatKeyed,
+          fetchOk: harvest.fetchOk, fetchFail: harvest.fetchFail, animBytes: harvest.animBytes,
+          cachedAnim: Object.keys(nativeImageAnim).filter(function (k) { return nativeImageAnim[k]; }).length,
         },
         cells: Object.keys(cellLog).map(function (k) { return cellLog[k]; }),
         gif: gifProbe(),
@@ -7705,14 +7953,23 @@ function stickerhubLarkBoot(win, doc, config) {
     var out = { native: [], chat: [] };
     var getStyle = function (n) { return win.getComputedStyle ? win.getComputedStyle(n) : null; };
     var panel = root.att && root.att.root;
-    try { if (panel) out.native = SHL.probeStickerCells(panel.querySelectorAll(SHL.NATIVE_STICKER_SEL), getStyle, 5); } catch (e) { out.native = []; }
+    var panelKeys = [];
+    try { panelKeys = state.nativeHost ? SHL.nativeCellKeys(state.nativeHost) : []; } catch (e) { panelKeys = []; }
+    var panelKeyOf = function (cell) {
+      for (var i = 0; i < panelKeys.length; i++) if (panelKeys[i].node === cell) return panelKeys[i].key;
+      return '';
+    };
+    try { if (panel) out.native = SHL.probeStickerCells(panel.querySelectorAll(SHL.NATIVE_STICKER_SEL), getStyle, 8, panelKeyOf); } catch (e) { out.native = []; }
     try {
+      var own = [panel, root.overlay, root.bar].filter(Boolean);
       var chat = Array.prototype.filter.call(doc.querySelectorAll(SHL.NATIVE_STICKER_SEL + ', .message-sticker, .sticker-message'), function (n) {
-        return !(panel && panel.contains(n));
-      });
-      out.chat = SHL.probeStickerCells(chat, getStyle, 5);
+        return !SHL.isOwnTarget(n, own);
+      }).slice(-8);
+      out.chat = SHL.probeStickerCells(chat, getStyle, 8, SHL.chatCellKey);
     } catch (e) { out.chat = []; }
     try { out.data = SHL.gifDataProbe(state.native.favRaw); } catch (e) { out.data = { error: 'section_failed' }; }
+    // 同一 key 在面板与聊天里见过的地址（播放动图时的地址变化）
+    out.seen = seenSrc.order.map(function (k) { return { key: k, srcs: seenSrc.byKey[k] }; });
     return out;
   }
 

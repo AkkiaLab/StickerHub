@@ -174,7 +174,7 @@ def test_v3_database_upgrades_through_v4_to_v5(tmp_path: Path) -> None:
 # ---- 服务层 ----
 
 
-def test_redaction_removes_tokens_cookies_and_query_strings() -> None:
+def test_redaction_removes_tokens_and_cookies_but_keeps_urls() -> None:
     text = (
         "token=shst_FAKEabc123_-xyz Authorization: Bearer fakeBearerValue123 "
         "cookie: sid=fake; other=1\nurl https://sticker.example.test/api/media/1?u=1&sig=fake end "
@@ -182,9 +182,10 @@ def test_redaction_removes_tokens_cookies_and_query_strings() -> None:
     )
     out = redact_text(text, ["my-own-fake-secret-value"])
     assert "shst_FAKE" not in out and "fakeBearerValue123" not in out
-    assert "sid=fake" not in out and "sig=fake" not in out
+    assert "sid=fake" not in out
     assert "my-own-fake-secret-value" not in out
-    assert "https://sticker.example.test/api/media/1?[REDACTED]" in out
+    # 图片地址（含查询参数）是排查信息，原样保留
+    assert "https://sticker.example.test/api/media/1?u=1&sig=fake" in out
     nested = redact_value({"a": ["shst_FAKE1234567"], "shst_KEYNAME": 1, "n": 3})
     assert nested == {"a": ["shst_[REDACTED]"], "shst_[REDACTED]": 1, "n": 3}
 
