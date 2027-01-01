@@ -39,7 +39,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.1';
+var STICKERHUB_LARK_VERSION = '1.8.2';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -4801,7 +4801,7 @@ function stickerhubLarkBoot(win, doc, config) {
       panelOpen: Boolean(root.att) || state.overlayOpen,
       sending: fx.busy(),
       hotBusy: hot.busy,
-      diagBusy: diag.busy || diag.countdown > 0,
+      diagBusy: diag.busy || diag.countdown > 0 || up.busy,
       loginBusy: phase === 'starting' || phase === 'waiting',
       // 最近使用有待上传或正在同步的操作：等上传完成再切换
       recentBusy: recentTimer !== null || recentSync.state().inflight || Object.keys(recentFlushes).length > 0,
@@ -5761,7 +5761,7 @@ function stickerhubLarkBoot(win, doc, config) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
-    return win.fetch(url, init).then(function (resp) {
+    return fx.fetch(url, init).then(function (resp) {
       if (resp.status === 204) return null;
       return resp.json().catch(function () { return {}; }).then(function (json) {
         if (resp.ok) return json;
