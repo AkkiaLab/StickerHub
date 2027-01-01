@@ -3,7 +3,8 @@
 鉴权分两类，互不通用：
 - Web 控制台接口：账号密码登录后的 HttpOnly 会话 Cookie；写操作额外校验 Origin。
 - 飞书侧边栏同步接口（`/api/sync/`）：`Authorization: Bearer <Sync Token>`，读取启用的贴纸包，
-  并可上报飞书客户端上传得到的 key；不能访问管理接口，不读会话 Cookie，因此写请求不做 Origin 校验。
+  可上报飞书客户端上传得到的 key，并读写本账号的「最近使用」（`/api/sync/recent`）；
+  不能访问管理接口，不读会话 Cookie，因此写请求不做 Origin 校验。
 
 浏览器一键登录（类 OAuth 2.0 Device Flow）分两侧：
 - 侧边栏侧 `POST /api/auth/device/start`、`/poll`：匿名、按 IP 限流，只凭高熵设备码换取令牌，
@@ -34,7 +35,15 @@ from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoin
 
 from stickerhub.adapters.lark_sidebar_bundle import LarkSidebarBundle
 from stickerhub.core.errors import PackBusyError, UserFacingError
-from stickerhub.core.models import PackDetail, PackItemView, PackSummary, SyncTokenInfo, WebUser
+from stickerhub.core.models import (
+    PackDetail,
+    PackItemView,
+    PackSummary,
+    RecentRemoval,
+    RecentSticker,
+    SyncTokenInfo,
+    WebUser,
+)
 from stickerhub.core.ports import RemotePackSource
 from stickerhub.services.auth import (
     DEVICE_LABEL_MAX_LENGTH,
@@ -44,6 +53,12 @@ from stickerhub.services.auth import (
 )
 from stickerhub.services.binding import BindingService
 from stickerhub.services.pack_library import PackLibraryService
+from stickerhub.services.recent_stickers import (
+    DIMENSION_MAX,
+    PREVIEW_MAX_LENGTH,
+    RECENT_ENTRY_ID_PATTERN,
+    RecentStickerService,
+)
 from stickerhub.utils.media_signing import media_expiry, sign_media, verify_media_signature
 from stickerhub.utils.rate_limit import SlidingWindowRateLimiter
 
@@ -54,6 +69,12 @@ MEDIA_URL_TTL_SECONDS = 3600
 MAX_BODY_BYTES = 64 * 1024
 DISPLAY_NAME_MAX_LENGTH = 64
 SYNC_API_VERSION = 1
+RECENT_API_VERSION = 1
+# 单次合并请求的事件上限（侧边栏按更小的批次发送，保证请求体不超过 MAX_BODY_BYTES）
+RECENT_USES_PER_REQUEST = 50
+RECENT_REMOVALS_PER_REQUEST = 100
+# 毫秒时间戳上限（JS Number.MAX_SAFE_INTEGER）
+_MAX_TIMESTAMP_MS = 2**53 - 1
 # 跨域只开放给侧边栏使用的只读接口
 _SYNC_PATH_PREFIX = "/api/sync/"
 # 侧边栏发起与轮询一键登录的两个匿名端点（精确匹配，不含浏览器侧的批准接口）
@@ -160,6 +181,27 @@ class FeishuKeyIn(BaseModel):
     image_key: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
 
 
+class RecentUseIn(BaseModel):
+    id: str = Field(pattern=RECENT_ENTRY_ID_PATTERN)
+    used_at: int = Field(ge=1, le=_MAX_TIMESTAMP_MS)
+    # 以下只对飞书原生贴纸（id 为 native:<key>）有意义，StickerHub 贴纸忽略
+    width: int = Field(default=0, ge=0, le=DIMENSION_MAX)
+    height: int = Field(default=0, ge=0, le=DIMENSION_MAX)
+    preview: str = Field(default="", max_length=PREVIEW_MAX_LENGTH)
+
+
+class RecentRemoveIn(BaseModel):
+    id: str = Field(pattern=RECENT_ENTRY_ID_PATTERN)
+    removed_at: int = Field(ge=1, le=_MAX_TIMESTAMP_MS)
+
+
+class RecentMergeIn(BaseModel):
+    used: list[RecentUseIn] = Field(default_factory=list, max_length=RECENT_USES_PER_REQUEST)
+    removed: list[RecentRemoveIn] = Field(
+        default_factory=list, max_length=RECENT_REMOVALS_PER_REQUEST
+    )
+
+
 # ---- 应用工厂 ----
 
 
@@ -173,6 +215,7 @@ def create_web_app(
     rate_limits: RateLimits | None = None,
     lark_sidebar: LarkSidebarBundle | None = None,
     clock: Callable[[], float] = time.time,
+    recents: RecentStickerService | None = None,
 ) -> FastAPI:
     limits = rate_limits or RateLimits()
     secure_cookie = config.base_url.startswith("https://")
@@ -554,6 +597,41 @@ def create_web_app(
             raise HTTPException(status_code=404, detail="贴纸不存在")
         return Response(status_code=204)
 
+    # ---- 飞书侧边栏「最近使用」（按账号同步，多设备共享） ----
+
+    def require_recents() -> RecentStickerService:
+        if recents is None:
+            raise HTTPException(status_code=404, detail="最近使用同步未启用")
+        return recents
+
+    RecentsDep = Annotated[RecentStickerService, Depends(require_recents)]
+
+    @app.get("/api/sync/recent")
+    async def sync_recent(user: SyncUserDep, service: RecentsDep) -> dict[str, Any]:
+        entries = await service.list_recent(user.user_id)
+        return _recent_json(user, service, entries)
+
+    @app.post("/api/sync/recent")
+    async def merge_recent(
+        body: RecentMergeIn, user: SyncUserDep, service: RecentsDep
+    ) -> dict[str, Any]:
+        """合并侧边栏上报的使用 / 移除事件（各取较新时间戳），返回合并后的列表。"""
+        entries = await service.merge(
+            user.user_id,
+            [
+                RecentSticker(
+                    entry_id=u.id,
+                    used_at=u.used_at,
+                    width=u.width,
+                    height=u.height,
+                    preview=u.preview,
+                )
+                for u in body.used
+            ],
+            [RecentRemoval(entry_id=r.id, removed_at=r.removed_at) for r in body.removed],
+        )
+        return _recent_json(user, service, entries)
+
     @app.get("/api/media/{item_id}")
     async def get_media(
         item_id: int,
@@ -755,6 +833,32 @@ def _token_info_json(info: SyncTokenInfo) -> dict[str, Any]:
 
 
 MediaUrlBuilder = Callable[[int, int], str]
+
+
+def _recent_json(
+    user: WebUser, service: RecentStickerService, entries: list[RecentSticker]
+) -> dict[str, Any]:
+    items: list[dict[str, Any]] = []
+    for entry in entries:
+        item: dict[str, Any] = {"id": entry.entry_id, "used_at": entry.used_at}
+        if entry.entry_id.startswith("native:"):
+            item.update(
+                {
+                    "key": entry.entry_id.removeprefix("native:"),
+                    "width": entry.width,
+                    "height": entry.height,
+                    "preview": entry.preview,
+                }
+            )
+        items.append(item)
+    return {
+        "version": RECENT_API_VERSION,
+        # 侧边栏据此判断本机缓存属于哪个账号：换账号登录时不把上一个账号的记录合并进来
+        "account": str(user.user_id),
+        "max": service.max_entries,
+        "server_time": service.now_ms(),
+        "items": items,
+    }
 
 
 def _pack_json(summary: PackSummary, user_id: int, media_url: MediaUrlBuilder) -> dict[str, Any]:

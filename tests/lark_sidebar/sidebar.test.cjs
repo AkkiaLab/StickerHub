@@ -85,13 +85,14 @@ test('searchItems matches emoji and pack name', () => {
   assert.deepEqual(SHL.searchItems(packs, '  '), []);
 });
 
-test('recent list dedupes, caps and resolves against current packs', () => {
-  let recent = [];
-  recent = SHL.pushRecent(recent, 1, 10);
-  recent = SHL.pushRecent(recent, 2, 20);
-  recent = SHL.pushRecent(recent, 1, 10);
-  assert.deepEqual(recent, ['1:10', '2:20']);
-  assert.equal(SHL.pushRecent(['a', 'b', 'c'], 9, 9, 2).length, 2);
+test('recent list dedupes and resolves against current packs', () => {
+  const srv = 'https://a.example.test';
+  const fp = SHL.configFingerprint(srv, 'tokA');
+  let store = SHL.migrateRecentStore(null);
+  store = SHL.recordRecentOp(store, { op: 'use', entry: SHL.recentId(1, 10) }, fp, 1000);
+  store = SHL.recordRecentOp(store, { op: 'use', entry: SHL.recentId(2, 20) }, fp, 1000);
+  store = SHL.recordRecentOp(store, { op: 'use', entry: SHL.recentId(1, 10) }, fp, 1000);
+  assert.deepEqual(SHL.recentView(store, fp), ['1:10', '2:20']);
   const { packs } = SHL.parseSyncResponse(sampleSync());
   const resolved = SHL.resolveRecent(['2:20', '1:99', '1:10'], packs);
   assert.deepEqual(resolved.map((e) => e.item.id), [20, 10]);
@@ -236,9 +237,6 @@ test('config fingerprint isolates caches and recent lists per server and token',
   assert.deepEqual(SHL.packsForConfig(cache, b), []);
   assert.deepEqual(SHL.packsForConfig(cache, ''), []);
   assert.deepEqual(SHL.packsForConfig({ packs: [{}] }, a), []); // 旧版无指纹缓存不可用
-  assert.deepEqual(SHL.recentForConfig({ fp: a, list: ['1:1'] }, a), ['1:1']);
-  assert.deepEqual(SHL.recentForConfig({ fp: a, list: ['1:1'] }, b), []);
-  assert.deepEqual(SHL.recentForConfig(['1:1'], a), []);
 });
 
 test('shouldApplySync drops superseded or reconfigured responses', () => {
@@ -1341,26 +1339,60 @@ test('closeAfterSend defaults to on and respects an explicit false', () => {
 
 const NATIVE_A = { kind: 'native', key: 'img_v3_native_a', width: 300, height: 280, preview: 'https://cdn.example.test/a.png' };
 
+const RS = 'https://a.example.test';
+const RFP = SHL.configFingerprint(RS, 'tokA');
+const RFP2 = SHL.configFingerprint(RS, 'tokA2');
+
+function useAll(store, entries, fp = RFP, t0 = 1000) {
+  return entries.reduce((acc, e, i) => SHL.recordRecentOp(acc, { op: 'use', entry: e }, fp, t0 + i), store);
+}
+
+function okJson(json) {
+  return { ok: true, status: 200, json: () => Promise.resolve(json) };
+}
+
 test('mixed recent list keeps string ids and native entries ordered by last use', () => {
-  let recent = SHL.pushRecent([], 1, 10);
-  recent = SHL.pushRecentEntry(recent, NATIVE_A);
-  recent = SHL.pushRecent(recent, 2, 20);
-  assert.deepEqual(recent.map(SHL.recentEntryId), ['2:20', 'native:img_v3_native_a', '1:10']);
+  let store = useAll(SHL.migrateRecentStore(null), ['1:10', NATIVE_A, '2:20']);
+  assert.deepEqual(SHL.recentView(store, RFP).map(SHL.recentEntryId), ['2:20', 'native:img_v3_native_a', '1:10']);
   // 再次使用原生贴纸：去重并排到最前（key 前后的空白与引号先规范化）
-  recent = SHL.pushRecentEntry(recent, { ...NATIVE_A, key: ' "img_v3_native_a" ', preview: 'javascript:alert(1)' });
-  assert.deepEqual(recent.map(SHL.recentEntryId), ['native:img_v3_native_a', '2:20', '1:10']);
-  assert.equal(recent[0].preview, ''); // 不安全的预览地址被丢弃
+  store = SHL.recordRecentOp(store, { op: 'use', entry: { ...NATIVE_A, key: ' "img_v3_native_a" ', preview: 'javascript:alert(1)' } }, RFP, 5000);
+  const view = SHL.recentView(store, RFP);
+  assert.deepEqual(view.map(SHL.recentEntryId), ['native:img_v3_native_a', '2:20', '1:10']);
+  assert.equal(view[0].preview, ''); // 不安全的预览地址被丢弃
+  // 每条记录只保留最后一次操作
+  assert.equal(store.pending.length, 3);
   // 无效记录不入列，也不破坏已有列表
-  assert.deepEqual(SHL.pushRecentEntry(recent, { kind: 'native', key: 'bad key!' }).map(SHL.recentEntryId),
-    ['native:img_v3_native_a', '2:20', '1:10']);
+  const same = SHL.recordRecentOp(store, { op: 'use', entry: { kind: 'native', key: 'bad key!' } }, RFP, 6000);
+  assert.deepEqual(SHL.recentView(same, RFP).map(SHL.recentEntryId), ['native:img_v3_native_a', '2:20', '1:10']);
+  assert.equal(SHL.recordRecentOp(store, { op: 'use', entry: 5 }, RFP, 6000).pending.length, 3);
   // 共用上限
-  let many = [];
+  let many = SHL.migrateRecentStore(null);
   for (let i = 0; i < SHL.RECENT_MAX + 5; i++) {
-    many = i % 2 ? SHL.pushRecent(many, 1, i) : SHL.pushRecentEntry(many, { key: 'img_v3_n' + i });
+    many = SHL.recordRecentOp(many, { op: 'use', entry: i % 2 ? SHL.recentId(1, i) : { key: 'img_v3_n' + i } }, RFP, 1000);
   }
-  assert.equal(many.length, SHL.RECENT_MAX);
-  // 存储里混入的损坏记录被丢弃
-  assert.deepEqual(SHL.pushRecent([null, 5, { kind: 'native' }, '1:10'], 2, 20), ['2:20', '1:10']);
+  const manyView = SHL.recentView(many, RFP);
+  assert.equal(manyView.length, SHL.RECENT_MAX);
+  assert.equal(SHL.recentEntryId(manyView[0]), 'native:img_v3_n44');
+});
+
+test('recordRecentOp keeps timestamps strictly increasing and does not mutate input', () => {
+  const s0 = SHL.migrateRecentStore(null);
+  const s1 = SHL.recordRecentOp(s0, { op: 'use', entry: '1:10' }, RFP, 5000);
+  const s2 = SHL.recordRecentOp(s1, { op: 'use', entry: '1:11' }, RFP, 4000); // 时钟回拨
+  assert.deepEqual(s2.pending.map((x) => x.at), [5000, 5001]);
+  assert.equal(s0.pending.length, 0);
+  assert.equal(s1.pending.length, 1);
+  // 未登录或无后端地址时不记录
+  assert.equal(SHL.recordRecentOp(s0, { op: 'use', entry: '1:10' }, '', 1), s0);
+  // 换到其他凭据（含其他后端）：原有操作保留，新操作记在新凭据名下
+  const other = SHL.recordRecentOp(s1, { op: 'use', entry: '1:12' }, 'fpB', 6000);
+  assert.deepEqual(other.pending.map((x) => [x.id, x.owner]), [['1:10', 'f:' + RFP], ['1:12', 'f:fpB']]);
+  // 待上传操作数量有上限，只保留最新的
+  let big = SHL.migrateRecentStore(null);
+  for (let i = 0; i < 130; i++) big = SHL.recordRecentOp(big, { op: 'remove', id: '9:' + i }, RFP, 1000);
+  assert.equal(big.pending.length, 60);
+  assert.equal(big.pending[0].id, '9:70');
+  assert.equal(SHL.recordRecentOp(big, { op: 'remove', id: '../x' }, RFP, 1).pending.length, 60);
 });
 
 test('resolveRecent restores native entries alongside synced stickers and skips missing ones', () => {
@@ -1378,13 +1410,421 @@ test('resolveRecent restores native entries alongside synced stickers and skips 
   assert.deepEqual(SHL.resolveRecent(list, []).map((e) => e.id), ['native:img_v3_native_a']);
 });
 
-test('removeRecent drops only the targeted entry of either kind', () => {
-  const list = ['2:20', NATIVE_A, '1:10'];
-  assert.deepEqual(SHL.removeRecent(list, 'native:img_v3_native_a'), ['2:20', '1:10']);
-  assert.deepEqual(SHL.removeRecent(list, '2:20').map(SHL.recentEntryId), ['native:img_v3_native_a', '1:10']);
-  assert.deepEqual(SHL.removeRecent(list, 'nope').length, 3);
-  assert.deepEqual(SHL.removeRecent(null, '1:10'), []);
-  assert.equal(list.length, 3); // 不修改原列表
+test('removing a recent entry records a tombstone that hides it locally and is uploaded', () => {
+  let store = useAll(SHL.migrateRecentStore(null), ['1:10', NATIVE_A, '2:20']);
+  store = SHL.recordRecentOp(store, { op: 'remove', id: 'native:img_v3_native_a' }, RFP, 9000);
+  assert.deepEqual(SHL.recentView(store, RFP).map(SHL.recentEntryId), ['2:20', '1:10']);
+  store = SHL.recordRecentOp(store, { op: 'remove', id: '2:20' }, RFP, 9001);
+  assert.deepEqual(SHL.recentView(store, RFP), ['1:10']);
+  const body = SHL.recentRequestBody(SHL.recentOpsToSend(store, RFP));
+  assert.deepEqual(body.used, [{ id: '1:10', used_at: 1000 }]);
+  assert.deepEqual(body.removed, [
+    { id: 'native:img_v3_native_a', removed_at: 9000 },
+    { id: '2:20', removed_at: 9001 },
+  ]);
+  // 已同步列表中的条目同样可以移除
+  const synced = SHL.applyRecentResponse(store, { account: '7', list: [{ id: '3:30', entry: '3:30', at: 5 }] }, RS, RFP, [], true);
+  const removed = SHL.recordRecentOp(synced, { op: 'remove', id: '3:30' }, RFP, 10000);
+  assert.ok(!SHL.recentView(removed, RFP).includes('3:30'));
+});
+
+test('legacy local-only recent list migrates to pending uploads in original order', () => {
+  const legacy = { fp: RFP, list: ['2:20', NATIVE_A, null, 'bogus', '1:10'] };
+  const store = SHL.migrateRecentStore(legacy);
+  assert.equal(store.v, 3);
+  assert.deepEqual(store.list, []);
+  assert.deepEqual(store.bindings, []);
+  assert.deepEqual(store.pending.map((x) => [x.op, x.id, x.owner]), [
+    ['use', '2:20', 'f:' + RFP],
+    ['use', 'native:img_v3_native_a', 'f:' + RFP],
+    ['use', '1:10', 'f:' + RFP],
+  ]);
+  // 旧记录使用极早的时间戳：保持原顺序，排在任何真实使用之后
+  assert.ok(store.pending.every((x) => x.at > 0 && x.at < 2000000));
+  assert.deepEqual(SHL.recentView(store, RFP).map(SHL.recentEntryId), ['2:20', 'native:img_v3_native_a', '1:10']);
+  const next = SHL.recordRecentOp(store, { op: 'use', entry: '5:50' }, RFP, Date.now());
+  assert.equal(SHL.recentView(next, RFP)[0], '5:50');
+  // 首次同步把本机已有记录合并上传
+  const body = SHL.recentRequestBody(SHL.recentOpsToSend(store, RFP));
+  assert.deepEqual(body.used.map((x) => x.id), ['1:10', 'native:img_v3_native_a', '2:20']);
+  assert.deepEqual(body.used[1], { id: 'native:img_v3_native_a', used_at: body.used[1].used_at, width: 300, height: 280, preview: 'https://cdn.example.test/a.png' });
+  // 其他凭据的旧记录不显示、不上传
+  assert.deepEqual(SHL.recentView(store, RFP2), []);
+  assert.deepEqual(SHL.recentOpsToSend(store, RFP2), []);
+  // 损坏或未知结构
+  assert.deepEqual(SHL.migrateRecentStore('x').pending, []);
+  const bad = SHL.migrateRecentStore({ v: 3, list: [{ id: '1:1', entry: '1:1', at: 'x' }], bindings: [{ fp: '' }, 5], pending: [{ op: 'use', entry: '1:1', at: 5 }, { op: 'remove', id: '1:2', at: 5, owner: 'x' }] });
+  assert.deepEqual([bad.list, bad.bindings, bad.pending], [[], [], []]);
+  // v2 结构原样读回
+  const round = SHL.migrateRecentStore(JSON.parse(JSON.stringify(next)));
+  assert.deepEqual(round, next);
+});
+
+test('parseRecentResponse validates account and entries', () => {
+  assert.equal(SHL.parseRecentResponse(null), null);
+  assert.equal(SHL.parseRecentResponse({ items: [] }), null); // 缺少账号
+  assert.equal(SHL.parseRecentResponse({ account: '7' }), null);
+  const parsed = SHL.parseRecentResponse({
+    account: 7,
+    items: [
+      { id: 'native:img_v3_native_a', used_at: 30, key: 'img_v3_native_a', width: 300, height: 280, preview: 'https://cdn.example.test/a.png' },
+      { id: '1:10', used_at: 20 },
+      { id: 'native:img_v3_x', used_at: 10, key: 'img_v3_other' }, // id 与 key 不一致
+      { id: '../etc', used_at: 5 },
+      { id: '1:11' }, // 缺少时间
+      null,
+    ],
+  });
+  assert.equal(parsed.account, '7');
+  assert.deepEqual(parsed.list.map((x) => [x.id, x.at]), [['native:img_v3_native_a', 30], ['1:10', 20]]);
+  assert.deepEqual(parsed.list[0].entry, NATIVE_A);
+});
+
+test('applyRecentResponse binds the credential, adopts the list and keeps unsent ops', () => {
+  let store = useAll(SHL.migrateRecentStore(null), ['1:10', '2:20']);
+  const sent = SHL.recentOpsToSend(store, RFP);
+  // 请求期间又发送了一张
+  store = SHL.recordRecentOp(store, { op: 'use', entry: '3:30' }, RFP, 2000);
+  const server = { account: '7', list: [{ id: '2:20', entry: '2:20', at: 1001 }, { id: '1:10', entry: '1:10', at: 1000 }, { id: '4:40', entry: '4:40', at: 500 }] };
+  store = SHL.applyRecentResponse(store, server, RS, RFP, sent, true);
+  assert.deepEqual(store.bindings, [{ fp: RFP, account: RS + '|7' }]);
+  assert.equal(store.listOwner, RS + '|7');
+  assert.deepEqual(store.pending.map((x) => [x.id, x.owner]), [['3:30', 'a:' + RS + '|7']]);
+  assert.deepEqual(SHL.recentView(store, RFP), ['3:30', '2:20', '1:10', '4:40']);
+  // 已确认账号后的新操作记在账号名下
+  store = SHL.recordRecentOp(store, { op: 'use', entry: '5:50' }, RFP, 3000);
+  assert.equal(store.pending.at(-1).owner, 'a:' + RS + '|7');
+  // 不替换列表的结果（如旧凭据补传）只确认归属
+  const flushed = SHL.applyRecentResponse(store, { account: '8', list: [{ id: '9:90', entry: '9:90', at: 1 }] }, RS, 'fpOld', [], false);
+  assert.equal(flushed.listOwner, RS + '|7');
+  assert.deepEqual(SHL.recentView(flushed, RFP), SHL.recentView(store, RFP));
+});
+
+test('new credential only sees its own operations until the same account is confirmed', () => {
+  let store = useAll(SHL.migrateRecentStore(null), ['1:10', NATIVE_A]);
+  store = SHL.applyRecentResponse(store, { account: '7', list: [{ id: '2:20', entry: '2:20', at: 900 }] }, RS, RFP, SHL.recentOpsToSend(store, RFP), true);
+  store = SHL.recordRecentOp(store, { op: 'use', entry: '5:50' }, RFP, 3000); // 账号名下尚未上传的操作
+  // 同一后端换了令牌：确认账号前看不到旧账号的列表与待上传操作（即使没有任何贴纸包也不会解析出旧账号的原生贴纸）
+  assert.deepEqual(SHL.recentView(store, RFP2), []);
+  assert.deepEqual(SHL.resolveRecent(SHL.recentView(store, RFP2), []), []);
+  assert.deepEqual(SHL.recentOpsToSend(store, RFP2), []);
+  const relog = SHL.recordRecentOp(store, { op: 'use', entry: '6:60' }, RFP2, 4000);
+  assert.deepEqual(SHL.recentView(relog, RFP2), ['6:60']);
+  assert.deepEqual(SHL.recentOpsToSend(relog, RFP2).map((x) => x.id), ['6:60']);
+  // 确认是同一账号：恢复显示账号的列表与待上传操作，并接着上传
+  const same = SHL.applyRecentResponse(relog, { account: '7', list: [{ id: '2:20', entry: '2:20', at: 900 }] }, RS, RFP2, SHL.recentOpsToSend(relog, RFP2), true);
+  assert.deepEqual(SHL.recentView(same, RFP2), ['5:50', '2:20']);
+  assert.deepEqual(SHL.recentOpsToSend(same, RFP2).map((x) => x.id), ['5:50']);
+  // 确认是另一个账号：只显示新账号的内容；旧账号的待上传操作保留在本机、不显示也不上传，旧账号再登录时补传
+  const other = SHL.applyRecentResponse(relog, { account: '8', list: [{ id: '9:90', entry: '9:90', at: 1 }] }, RS, RFP2, SHL.recentOpsToSend(relog, RFP2), true);
+  assert.deepEqual(SHL.recentView(other, RFP2), ['9:90']);
+  assert.deepEqual(SHL.recentOpsToSend(other, RFP2), []);
+  assert.equal(SHL.recentHeldCount(other, RFP2), 1);
+  const back = SHL.applyRecentResponse(other, { account: '7', list: [] }, RS, 'fp3', [], true);
+  assert.deepEqual(SHL.recentOpsToSend(back, 'fp3').map((x) => x.id), ['5:50']);
+});
+
+test('pending cap drops operations of other owners before the current ones', () => {
+  let store = SHL.recordRecentOp(SHL.migrateRecentStore(null), { op: 'use', entry: '7:1' }, 'fpOther', 1);
+  for (let i = 0; i < 60; i++) store = SHL.recordRecentOp(store, { op: 'use', entry: '1:' + i }, RFP, 1000 + i);
+  assert.equal(store.pending.length, 60);
+  assert.ok(store.pending.every((x) => x.owner === 'f:' + RFP));
+  assert.equal(store.pending[0].id, '1:0');
+});
+
+test('logout keeps pending operations and only drops the local list', () => {
+  let store = useAll(SHL.migrateRecentStore(null), ['1:10']);
+  store = SHL.applyRecentResponse(store, { account: '7', list: [{ id: '2:20', entry: '2:20', at: 5 }] }, RS, RFP, [], true);
+  const out = SHL.dropRecentList(store);
+  assert.deepEqual([out.list, out.listOwner], [[], '']);
+  assert.deepEqual(out.pending, store.pending);
+  assert.deepEqual(out.bindings, store.bindings);
+  assert.equal(store.list.length, 1); // 不修改入参
+});
+
+test('settings change flushes with the old credential before revoking it and never deletes pending ops', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const apply = /function applySettings\(next\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(apply.includes('flushRecentFor(prev);'));
+  assert.ok(apply.includes('SHL.dropRecentList(state.recentStore)'));
+  assert.ok(apply.includes('resetRecentSync();'));
+  assert.ok(!apply.includes('removeItem(LS_RECENT)') && !apply.includes('migrateRecentStore(null)'));
+  const revoke = /function revokeOwnToken\(server, token\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(revoke.indexOf('waitRecentFlush(token)') !== -1);
+  assert.ok(revoke.indexOf('waitRecentFlush(token)') < revoke.indexOf('win.fetch(urls.logout'));
+  // 打开面板与同步贴纸包后节流拉取，本机操作后稍后上传
+  assert.ok(/syncPacks\(false\);\n {4}maybeSyncRecent\(\);/.test(js));
+  const record = /function recordRecent\(op\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(record.includes('recentSync.sync()'));
+});
+
+test('recentOpsToSend batches oldest operations first', () => {
+  let store = SHL.migrateRecentStore(null);
+  for (let i = 0; i < 45; i++) store = SHL.recordRecentOp(store, { op: 'use', entry: '1:' + i }, RFP, 1000 + i);
+  const batch = SHL.recentOpsToSend(store, RFP);
+  assert.equal(batch.length, 20);
+  assert.equal(batch[0].id, '1:0');
+  assert.deepEqual(SHL.recentOpsToSend(store, 'fpOther'), []);
+  assert.deepEqual(SHL.recentOpsToSend(null, RFP), []);
+});
+
+test('recentOpsToSend keeps each request within the byte budget for native thumbnails', () => {
+  const thumb = 'data:image/webp;base64,' + 'A'.repeat(16384 - 23);
+  assert.equal(SHL.nativeRecent({ key: 'img_v3_t', preview: thumb }).preview, thumb);
+  let store = SHL.migrateRecentStore(null);
+  for (let i = 0; i < 8; i++) store = SHL.recordRecentOp(store, { op: 'use', entry: { key: 'img_v3_t' + i, preview: thumb } }, RFP, 1000 + i);
+  store = SHL.recordRecentOp(store, { op: 'remove', id: '1:1' }, RFP, 2000);
+  const batch = SHL.recentOpsToSend(store, RFP);
+  assert.equal(batch.length, 3);
+  const bytes = Buffer.byteLength(JSON.stringify(SHL.recentRequestBody(batch)));
+  assert.ok(bytes <= SHL.RECENT_SYNC_BYTES && bytes < 64 * 1024, String(bytes));
+  // 待上传操作数量有上限（本机存储空间有限）
+  let big = SHL.migrateRecentStore(null);
+  for (let i = 0; i < 80; i++) big = SHL.recordRecentOp(big, { op: 'use', entry: '2:' + i }, RFP, 1000 + i);
+  assert.equal(big.pending.length, 60);
+});
+
+function recentSyncHarness(responses) {
+  const h = { store: SHL.migrateRecentStore(null), calls: [], applied: 0, ctx: { server: RS, fp: RFP, token: 'tokA' }, now: 100 };
+  h.sync = SHL.createRecentSync({
+    fetch: (url, init) => {
+      h.calls.push({ url, init, body: init.body ? JSON.parse(init.body) : null });
+      const next = responses.shift();
+      return typeof next === 'function' ? next(h) : next;
+    },
+    now: () => h.now,
+    context: () => h.ctx,
+    getStore: () => h.store,
+    setStore: (s) => { h.store = s; },
+    onApplied: () => { h.applied += 1; },
+  });
+  return h;
+}
+
+test('createRecentSync pulls when nothing pending and pushes pending ops with bearer token', async () => {
+  const h = recentSyncHarness([
+    okJson({ account: '7', items: [{ id: '2:20', used_at: 50 }] }),
+    okJson({ account: '7', items: [{ id: '1:10', used_at: 200 }, { id: '2:20', used_at: 50 }] }),
+  ]);
+  assert.equal(await h.sync.sync(), 'ok');
+  assert.equal(h.calls[0].url, RS + '/api/sync/recent');
+  assert.equal(h.calls[0].init.method, 'GET');
+  assert.equal(h.calls[0].init.headers.Authorization, 'Bearer tokA');
+  assert.equal(h.calls[0].init.credentials, 'omit');
+  assert.deepEqual(SHL.recentView(h.store, RFP), ['2:20']);
+  h.store = SHL.recordRecentOp(h.store, { op: 'use', entry: '1:10' }, RFP, 200);
+  assert.equal(await h.sync.sync(), 'ok');
+  assert.equal(h.calls[1].init.method, 'POST');
+  assert.equal(h.calls[1].init.headers['Content-Type'], 'application/json');
+  assert.deepEqual(h.calls[1].body, { used: [{ id: '1:10', used_at: 200 }], removed: [] });
+  assert.deepEqual(h.store.pending, []);
+  assert.deepEqual(SHL.recentView(h.store, RFP), ['1:10', '2:20']);
+  assert.equal(h.applied, 2);
+  assert.equal(h.sync.state().lastOkAt, 100);
+});
+
+test('createRecentSync degrades to local cache when backend fails', async () => {
+  const h = recentSyncHarness([
+    () => Promise.reject(new TypeError('Failed to fetch')),
+    { ok: false, status: 500, json: () => Promise.resolve({}) },
+    { ok: false, status: 401, json: () => Promise.resolve({}) },
+    okJson({ unexpected: true }),
+    () => { throw new Error('sync throw'); },
+  ]);
+  h.store = useAll(h.store, ['1:10', NATIVE_A]);
+  const before = h.store;
+  for (let i = 0; i < 5; i++) assert.equal(await h.sync.sync(), 'failed');
+  // 本机缓存与待上传操作原样保留，列表照常可用
+  assert.equal(h.store, before);
+  assert.deepEqual(SHL.recentView(h.store, RFP).map(SHL.recentEntryId), ['native:img_v3_native_a', '1:10']);
+  assert.match(h.sync.state().error, /sync throw/);
+  assert.equal(h.applied, 0);
+});
+
+test('createRecentSync stops requesting after 404 from an older backend', async () => {
+  const h = recentSyncHarness([{ ok: false, status: 404, json: () => Promise.resolve({}) }]);
+  assert.equal(await h.sync.sync(), 'failed');
+  assert.equal(h.sync.state().unsupportedFp, RFP);
+  assert.equal(await h.sync.sync(), 'skipped');
+  assert.equal(h.calls.length, 1);
+  // 换凭据后重新尝试（这里没有预置响应，按失败处理，异常不会抛到调用方）
+  h.ctx = { server: RS, fp: RFP2, token: 'tokA2' };
+  assert.equal(await h.sync.sync(), 'failed');
+  assert.equal(h.calls.length, 2);
+});
+
+test('createRecentSync skips without login and keeps results of requests that outlive a credential switch', async () => {
+  const none = recentSyncHarness([]);
+  none.ctx = { server: '', fp: '', token: '' };
+  assert.equal(await none.sync.sync(), 'skipped');
+  assert.equal(none.calls.length, 0);
+
+  let release;
+  const h = recentSyncHarness([() => new Promise((r) => { release = r; })]);
+  h.store = useAll(h.store, ['1:10']);
+  const pending = h.sync.sync();
+  assert.equal(await h.sync.sync(), 'queued');
+  h.ctx = { server: RS, fp: RFP2, token: 'tokA2' }; // 请求途中换了凭据
+  h.sync.reset();
+  release(okJson({ account: '7', items: [{ id: '1:10', used_at: 1000 }] }));
+  assert.equal(await pending, 'ok');
+  // 后端已合并的操作不再待上传，旧凭据的归属被记下；列表不替换，新凭据确认账号前也看不到
+  assert.deepEqual(h.store.pending, []);
+  assert.deepEqual(h.store.bindings, [{ fp: RFP, account: RS + '|7' }]);
+  assert.equal(h.store.listOwner, '');
+  assert.deepEqual(SHL.recentView(h.store, RFP2), []);
+  assert.equal(h.applied, 0);
+});
+
+const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); };
+
+test('late response of an old-credential sync never overwrites the newer list of the same account', async () => {
+  let releaseOld;
+  const h = recentSyncHarness([
+    () => new Promise((r) => { releaseOld = r; }),
+    okJson({ account: '7', items: [{ id: '1:10', used_at: 1000 }] }),
+    () => new Promise((r) => { releaseRefresh = r; }),
+  ]);
+  let releaseRefresh;
+  const old = h.sync.sync(); // 旧凭据的 GET 暂不返回
+  h.ctx = { server: RS, fp: RFP2, token: 'tokA2' };
+  h.sync.reset();
+  assert.equal(await h.sync.sync(), 'ok'); // 同账号新凭据先完成
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['1:10']);
+  releaseOld(okJson({ account: '7', items: [] })); // 旧响应后到：空列表
+  assert.equal(await old, 'ok');
+  await settle();
+  // 随后的拉取还没返回时，本机缓存（重新读取）仍是新凭据拿到的列表
+  const reread = SHL.migrateRecentStore(JSON.parse(JSON.stringify(h.store)));
+  assert.deepEqual(SHL.recentView(reread, RFP2), ['1:10']);
+  assert.equal(reread.list.length, 1);
+  assert.equal(h.calls.length, 3); // 迟到响应属于同一账号：以一次新的拉取为准
+  releaseRefresh(okJson({ account: '7', items: [{ id: '1:10', used_at: 1000 }] }));
+  await settle();
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['1:10']);
+});
+
+test('late flush response of the old credential never resurrects an entry removed by the new credential', async () => {
+  let releaseFlush;
+  const h = recentSyncHarness([
+    okJson({ account: '7', items: [] }),
+    () => new Promise((r) => { releaseFlush = r; }),
+    okJson({ account: '7', items: [] }),
+    okJson({ account: '7', items: [{ id: '3:30', used_at: 5000 }] }),
+    okJson({ account: '7', items: [] }),
+    () => new Promise((r) => { releaseRefresh = r; }),
+  ]);
+  let releaseRefresh;
+  assert.equal(await h.sync.sync(), 'ok'); // 旧凭据已确认账号 7
+  h.store = SHL.recordRecentOp(h.store, { op: 'use', entry: '3:30' }, RFP, 5000);
+  const flushing = h.sync.flush({ server: RS, fp: RFP, token: 'tokA' }); // 旧凭据补传使用，响应延迟
+  h.ctx = { server: RS, fp: RFP2, token: 'tokA2' };
+  h.sync.reset();
+  assert.equal(await h.sync.sync(), 'ok'); // 确认同账号后补传同一条使用
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['3:30']);
+  h.store = SHL.recordRecentOp(h.store, { op: 'remove', id: '3:30' }, RFP2, 6000);
+  assert.equal(await h.sync.sync(), 'ok'); // 新凭据成功移除
+  assert.deepEqual(SHL.recentView(h.store, RFP2), []);
+  releaseFlush(okJson({ account: '7', items: [{ id: '3:30', used_at: 5000 }] })); // 旧补传响应后到
+  assert.equal(await flushing, 'ok');
+  await settle();
+  // 随后的拉取还没返回时，条目也没有重新出现
+  assert.deepEqual(SHL.recentView(h.store, RFP2), []);
+  assert.deepEqual(h.store.list, []);
+  assert.deepEqual(h.store.pending, []);
+  assert.equal(h.calls.at(-1).init.method, 'GET');
+  releaseRefresh(okJson({ account: '7', items: [] }));
+  await settle();
+  assert.deepEqual(SHL.recentView(h.store, RFP2), []);
+});
+
+test('flush result that removes visible pending ops refreshes the current list of the same account', async () => {
+  let releaseFlush;
+  const h = recentSyncHarness([
+    okJson({ account: '7', items: [] }),
+    () => new Promise((r) => { releaseFlush = r; }),
+    okJson({ account: '7', items: [{ id: '3:30', used_at: 5000 }] }),
+  ]);
+  await h.sync.sync();
+  h.store = SHL.recordRecentOp(h.store, { op: 'use', entry: '3:30' }, RFP, 5000);
+  const flushing = h.sync.flush({ server: RS, fp: RFP, token: 'tokA' });
+  // 新凭据只做了拉取（后端当时还没收到补传），该条仍靠账号名下的待上传操作显示
+  h.ctx = { server: RS, fp: RFP2, token: 'tokA2' };
+  h.sync.reset();
+  h.store = SHL.applyRecentResponse(h.store, { account: '7', list: [] }, RS, RFP2, [], true);
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['3:30']);
+  releaseFlush(okJson({ account: '7', items: [{ id: '3:30', used_at: 5000 }] }));
+  await flushing;
+  await settle();
+  // 补传清理了待上传操作，但不用旧响应替换列表；随后的拉取让该条重新以后端结果显示
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['3:30']);
+  assert.deepEqual(h.store.pending, []);
+  assert.deepEqual(h.store.list.map((x) => x.id), ['3:30']);
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls[2].init.headers.Authorization, 'Bearer tokA2');
+});
+
+test('createRecentSync.flush uploads with the old credential so legacy and unsent records survive a switch', async () => {
+  // 旧版本只存本机的记录，首次同步前就换了令牌
+  const h = recentSyncHarness([
+    okJson({ account: '7', items: [{ id: '2:20', used_at: 999999 }, { id: '1:10', used_at: 999998 }] }),
+    okJson({ account: '7', items: [{ id: '2:20', used_at: 999999 }, { id: '1:10', used_at: 999998 }] }),
+  ]);
+  h.store = SHL.migrateRecentStore({ fp: RFP, list: ['2:20', '1:10'] });
+  const old = { server: RS, fp: RFP, token: 'tokA' };
+  h.ctx = { server: RS, fp: RFP2, token: 'tokA2' };
+  assert.equal(await h.sync.flush(old), 'ok');
+  assert.equal(h.calls[0].init.headers.Authorization, 'Bearer tokA');
+  assert.deepEqual(h.calls[0].body.used.map((x) => x.id), ['1:10', '2:20']);
+  assert.deepEqual(h.store.pending, []);
+  // 新凭据确认是同一账号后看到完整列表
+  assert.equal(await h.sync.sync(), 'ok');
+  assert.equal(h.calls[1].init.headers.Authorization, 'Bearer tokA2');
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['2:20', '1:10']);
+  // 没有要补传的操作时不发请求
+  assert.equal(await h.sync.flush(old), 'skipped');
+  assert.equal(h.calls.length, 2);
+});
+
+test('createRecentSync.flush failure keeps operations for the same account to upload after re-login', async () => {
+  const h = recentSyncHarness([
+    okJson({ account: '7', items: [] }),
+    () => Promise.reject(new TypeError('Failed to fetch')),
+    okJson({ account: '9', items: [] }),
+    okJson({ account: '7', items: [] }),
+    okJson({ account: '7', items: [{ id: '3:30', used_at: 5000 }] }),
+  ]);
+  assert.equal(await h.sync.sync(), 'ok'); // 当前凭据已确认账号 7
+  h.store = SHL.recordRecentOp(h.store, { op: 'use', entry: '3:30' }, RFP, 5000);
+  h.store = SHL.recordRecentOp(h.store, { op: 'remove', id: '1:10' }, RFP, 5001);
+  // 1.5 秒上传延迟内退出登录：补传失败，操作留在本机
+  assert.equal(await h.sync.flush({ server: RS, fp: RFP, token: 'tokA' }), 'failed');
+  assert.equal(h.store.pending.length, 2);
+  // 另一个账号登录：看不到也不上传这些操作
+  h.ctx = { server: RS, fp: 'fpOther', token: 'tokOther' };
+  assert.equal(await h.sync.sync(), 'ok');
+  assert.equal(h.calls[2].init.method, 'GET');
+  assert.deepEqual(SHL.recentView(h.store, 'fpOther'), []);
+  assert.equal(h.store.pending.length, 2);
+  // 原账号重新登录：确认账号后补传使用与移除
+  h.ctx = { server: RS, fp: RFP2, token: 'tokA2' };
+  h.sync.reset();
+  assert.equal(await h.sync.sync(), 'ok');
+  assert.equal(h.calls[3].init.method, 'GET'); // 先确认新凭据的账号
+  assert.equal(h.calls[4].init.method, 'POST'); // 确认是同一账号后，同一次触发里接着补传
+  assert.deepEqual(h.calls[4].body, { used: [{ id: '3:30', used_at: 5000 }], removed: [{ id: '1:10', removed_at: 5001 }] });
+  assert.deepEqual(h.store.pending, []);
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['3:30']);
+});
+
+test('createRecentSync continues in batches until pending ops are uploaded', async () => {
+  const reply = () => okJson({ account: '7', items: [] });
+  const h = recentSyncHarness([reply(), reply(), reply(), reply()]);
+  for (let i = 0; i < 45; i++) h.store = SHL.recordRecentOp(h.store, { op: 'use', entry: '1:' + i }, RFP, 1000 + i);
+  assert.equal(await h.sync.sync(), 'ok');
+  assert.deepEqual(h.calls.map((c) => c.body.used.length), [20, 20, 5]);
+  assert.deepEqual(h.store.pending, []);
 });
 
 // 原生贴纸面板的构造（结构为推断，非实机样本）：HostRoot → grid 宿主（含多个格子）→ Cell 组件(sticker) → 格子宿主
@@ -1642,17 +2082,19 @@ test('native pending read is consumed once by the real click handler', () => {
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
   const body = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  const run = new Function('SHL', 'state', 'currentFp', 'recentList', 'save', 'LS_RECENT', 'lookupNativeSticker',
+  const run = new Function('SHL', 'state', 'currentFp', 'recordRecent', 'lookupNativeSticker',
     'function recordNativeSticker(target, inPopup) {' + body + '\n}\nreturn recordNativeSticker;');
   const entryA = { kind: 'native', key: 'img_v3_native_a', width: 0, height: 0, preview: '' };
   const gone = { isConnected: false };
   const state = { nativeClick: null, recentStore: null,
     nativePending: { cell: gone, entry: entryA, fp: 'fp1', time: Date.now(), selector: '.sticker-img-wrapper', hasRoot: true, hasPath: true } };
   let saves = 0;
-  const record = run(SHL, state, () => 'fp1', () => (state.recentStore ? state.recentStore.list : []), () => { saves++; }, 'k', () => null);
+  const recorded = [];
+  const recordOp = (op) => { saves++; recorded.push(op); };
+  const record = run(SHL, state, () => 'fp1', recordOp, () => null);
   record({}, true);
   assert.equal(saves, 1);
-  assert.deepEqual(state.recentStore.list.map(SHL.recentEntryId), ['native:img_v3_native_a']);
+  assert.deepEqual(recorded.map((op) => [op.op, SHL.recentEntryId(op.entry)]), [['use', 'native:img_v3_native_a']]);
   assert.equal(state.nativeClick.stopReason, 'pending');
   assert.equal(state.nativePending, null);
   record({}, true); // 再次点击：预读已消费，不再写入，诊断保持上一次
@@ -1661,7 +2103,7 @@ test('native pending read is consumed once by the real click handler', () => {
   // 同一已连接节点被复用、click 判为 ambiguous：不写入
   const live = { isConnected: true };
   state.nativePending = { cell: live, entry: entryA, fp: 'fp1', time: Date.now(), selector: '.sticker-img-wrapper' };
-  const record2 = run(SHL, state, () => 'fp1', () => [], () => { saves++; }, 'k',
+  const record2 = run(SHL, state, () => 'fp1', recordOp,
     () => ({ match: { selector: '.sticker-img-wrapper' }, cell: live, entry: null, fp: 'fp1', lookup: { reason: 'ambiguous', hasRoot: true, hasPath: true } }));
   record2({}, true);
   assert.equal(saves, 1);
@@ -1689,8 +2131,9 @@ test('native recent keeps a small self-contained thumbnail so the preview surviv
   assert.equal(SHL.nativeRecent({ key: REAL_KEY, preview: THUMB }).preview, THUMB);
   assert.equal(SHL.nativeRecent({ key: REAL_KEY, preview: 'data:image/gif;base64,AAAA' }).preview, '');
   // 新记录覆盖同 key 的旧记录（旧的 blob: 预览被刷新）
-  const list = SHL.pushRecentEntry([{ kind: 'native', key: REAL_KEY, width: 0, height: 0, preview: 'blob:file:///old' }], entry);
-  assert.deepEqual(list.map((e) => e.preview), [THUMB]);
+  let store = SHL.recordRecentOp(SHL.migrateRecentStore(null), { op: 'use', entry: { kind: 'native', key: REAL_KEY, width: 0, height: 0, preview: 'blob:file:///old' } }, RFP, 1000);
+  store = SHL.recordRecentOp(store, { op: 'use', entry }, RFP, 2000);
+  assert.deepEqual(SHL.recentView(store, RFP).map((e) => e.preview), [THUMB]);
 });
 
 test('nativeThumbnail scales the loaded cell image down and rejects tainted or unloaded images', () => {
@@ -1777,12 +2220,13 @@ test('recent tab UI wires native capture, remove button and native resend', () =
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
   const remove = /function removeButton\(id\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(remove.includes('ev.stopPropagation()') && remove.includes('SHL.removeRecent('));
-  assert.ok(remove.includes('save(LS_RECENT'));
+  assert.ok(remove.includes('ev.stopPropagation()') && remove.includes("recordRecent({ op: 'remove', id: id })"));
+  const record = /function recordRecent\(op\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(record.includes('SHL.recordRecentOp(') && record.includes('save(LS_RECENT'));
   assert.ok(!remove.includes('sendItem'));
   const capture = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   const lookup = /function lookupNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(lookup.includes('SHL.nativeCellOf(target)') && capture.includes('SHL.pushRecentEntry('));
+  assert.ok(lookup.includes('SHL.nativeCellOf(target)') && capture.includes("recordRecent({ op: 'use', entry: entry })"));
   assert.ok(lookup.includes('SHL.nativeStickerFromTree(') && lookup.includes('SHL.currentRootOf('));
   assert.ok(lookup.includes('domSize:') && lookup.includes('naturalWidth'));
   assert.ok(!lookup.includes('preventDefault') && !lookup.includes('stopPropagation'));

@@ -38,7 +38,7 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-VERSION = "1.7.1"
+VERSION = "1.8.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_JS = os.path.join(HERE, "sidebar.js")
 DEFAULT_HOME = os.path.expanduser("~/.stickerhub-lark")

@@ -146,3 +146,26 @@ class PackDetail:
 class MediaFile:
     path: str
     mime_type: str
+
+
+@dataclass(slots=True)
+class RecentSticker:
+    """飞书侧边栏「最近使用」中的一条可见记录。
+
+    entry_id 为 ``packId:itemId``（StickerHub 贴纸）或 ``native:<key>``（飞书原生贴纸）；
+    width / height / preview 只对飞书原生贴纸有意义；used_at 为毫秒时间戳。
+    """
+
+    entry_id: str
+    used_at: int
+    width: int = 0
+    height: int = 0
+    preview: str = ""
+
+
+@dataclass(slots=True)
+class RecentRemoval:
+    """移除一条最近使用记录（墓碑），removed_at 为毫秒时间戳。"""
+
+    entry_id: str
+    removed_at: int
