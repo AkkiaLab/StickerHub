@@ -580,6 +580,28 @@ test('hotSwapBlocker only allows switching when nothing is in progress', () => {
   }
 });
 
+// 已发布的最后一个没有卸载能力的版本：装着它的客户端必须把当前版本当作新版本下载并在重开后执行
+const LAST_RELEASED_WITHOUT_DISPOSE = '1.8.1';
+
+test('a client with the released 1.8.1 bundled accepts the current version as a hot update', () => {
+  assert.equal(SHL.isNewerVersion(BUNDLED_VERSION, LAST_RELEASED_WITHOUT_DISPOSE), true);
+  const size = Buffer.byteLength(SIDEBAR_SOURCE, 'utf8');
+  const meta = SHL.parseHotMeta({ protocol: 1, version: BUNDLED_VERSION, size });
+  // 运行中的 1.8.1 后台检查：下载（不是 not_newer）
+  assert.equal(SHL.planHotUpdate(meta, null, HOT_SERVER, LAST_RELEASED_WITHOUT_DISPOSE, 1), 'download');
+  assert.equal(SHL.validateHotScript(SIDEBAR_SOURCE, meta, 1), '');
+  // 重开飞书：内置 1.8.1 的 Loader 选中缓存的当前版本执行
+  const store = SHL.hotStoreEntry(HOT_SERVER, meta, SIDEBAR_SOURCE, 1, 1);
+  const pick = SHL.hotCandidate(store, {
+    enabled: true, server: HOT_SERVER, bundledVersion: LAST_RELEASED_WITHOUT_DISPOSE, protocol: 1,
+  });
+  assert.equal(pick.entry, store);
+  // 执行后导出的版本与缓存一致，Loader 的核对能通过
+  const exp = SHL.evaluateHotScript(SIDEBAR_SOURCE, {}, {});
+  assert.equal(exp.version, BUNDLED_VERSION);
+  assert.equal(exp.protocol, 1);
+});
+
 test('hotSwapTarget picks what the Loader would run, unless it is already running', () => {
   const source = sidebarAs('99.0.0');
   const store = { server: HOT_SERVER, version: '99.0.0', protocol: 1, size: 1, fetchedAt: 1, source };
