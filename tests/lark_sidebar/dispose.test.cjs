@@ -940,6 +940,59 @@ function nativeFixture(opts) {
   return { env, panelRoot, tabs, clicks, cell, cellImg, cellFiber, host, tick, fireTimeout };
 }
 
+test('deleting a favorite confirmed by the native list component updates the panel at once and stays correct', async () => {
+  const { env, panelRoot } = panelEnv();
+  // 两张虚构收藏补上飞书贴纸编号；原生 ❤️ 列表组件（唯一）挂在面板宿主下，与外层缓存共用同一批对象
+  const host = panelRoot['__reactFiber$test'];
+  const favs = host.memoizedProps.customizedStickers;
+  favs.forEach((f, i) => { f.stickerId = 'sid-' + i; });
+  const calls = [];
+  const inst = {
+    props: { customizedStickers: favs.slice() },
+    deleteSticker(sticker, lock) {
+      calls.push(sticker.stickerId);
+      lock.unlock();
+      // 只让组件换成剩余一张的新数组：不派发 action，外层缓存保持旧的两张
+      inst.props = { customizedStickers: inst.props.customizedStickers.filter((x) => x !== sticker) };
+      ownerFiber.memoizedProps = inst.props;
+      return new Promise(() => {});
+    },
+  };
+  const ownerFiber = { tag: 1, stateNode: inst, memoizedProps: inst.props, child: null, sibling: null, return: host };
+  host.child = ownerFiber;
+
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const sidebar = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const favRow = () => byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
+  const favCells = () => favRow().children.length - 1; // 去掉第一格 ＋
+  assert.equal(favCells(), 2);
+
+  fire(favRow().children[2], 'contextmenu'); // 第二张收藏
+  fire(byClass(overlay, 'shl-menu')[0].children[2], 'click');
+  const [confirm] = byClass(overlay, 'shl-confirm');
+  fire(findAll(confirm, (n) => n.tagName === 'BUTTON')[0], 'click');
+  await drainTimeouts(env, 200, 10);
+  assert.deepEqual(calls, ['sid-1']);
+  assert.match(toastText(env), /已从飞书收藏删除/);
+  assert.match(overlay.className, /\bopen\b/);
+  assert.equal(favCells(), 1); // 格子立即消失
+
+  // 轮询重读（外层缓存仍是两张）与切换页签回来后都不回退
+  for (const [, t] of [...env.timers]) if (t.kind === 'interval' && t.ms === 400) t.fn();
+  assert.equal(favCells(), 1);
+  fire(byClass(bar, 'shl-mode')[0], 'click');
+  fire(byClass(bar, 'shl-mode')[1], 'click');
+  for (const [, t] of [...env.timers]) if (t.kind === 'interval' && t.ms === 400) t.fn();
+  assert.equal(favCells(), 1);
+
+  sidebar.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
 test('native images are borrowed from rendered native cells and native tabs are recognised inside the scroller', async () => {
   const { env, panelRoot, clicks, cellImg, cellFiber, tick } = nativeFixture();
   const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);

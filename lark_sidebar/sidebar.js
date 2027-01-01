@@ -1478,7 +1478,8 @@ var SHL = (function () {
    *   wait(ms) → Promise；stepMs 轮询间隔；timeoutMs 从调用删除起等待确认的总时长（默认 8 秒）
    * 删除成功只认本次调用之后的更新证据：调用后收到的完整列表里没有这张，或原生列表组件的数组换了新对象且没有这张。
    * 调用前就存在的缓存（无论是否含这张）都不算；飞书的 Promise 一直不结束也照样计时，迟到的拒绝被吞掉。
-   * target：{ key, stickerId }。返回 Promise<{ ok, reason }>，reason：
+   * target：{ key, stickerId }。返回 Promise<{ ok, reason, list }>：成功时 list 为确认删除的那份新列表
+   * （调用方用它立即刷新面板，不要再读可能落后的缓存），reason：
    *   no_owner 找不到原生列表组件 / not_found 列表里没有唯一对应的这一张（不调用删除）/
    *   call_failed 调用同步抛错 / not_confirmed 超时没有看到删除后的新列表（调用方不应重试）。
    */
@@ -1500,18 +1501,20 @@ var SHL = (function () {
     if (called && typeof called.then === 'function') { try { called.then(noop, noop); } catch (e) { /* ignore */ } }
     var step = deps.stepMs || 200;
     var total = deps.timeoutMs || 8000;
+    // 返回确认删除的新列表；还没有证据时返回 null
     var confirmed = function () {
       try {
         if ((Number(deps.pushSeq()) || 0) > seq0) {
           var pushed = deps.latestPush();
-          if (Array.isArray(pushed) && !favoriteListHas(pushed, t.stickerId)) return true;
+          if (Array.isArray(pushed) && !favoriteListHas(pushed, t.stickerId)) return pushed;
         }
         var now = deps.ownerList();
-        return Array.isArray(now) && now !== before && !favoriteListHas(now, t.stickerId);
-      } catch (e) { return false; }
+        return Array.isArray(now) && now !== before && !favoriteListHas(now, t.stickerId) ? now : null;
+      } catch (e) { return null; }
     };
     var poll = function (left) {
-      if (confirmed()) return { ok: true, reason: '' };
+      var list = confirmed();
+      if (list) return { ok: true, reason: '', list: list };
       if (left <= 0) return { ok: false, reason: 'not_confirmed' };
       return deps.wait(step).then(function () { return poll(left - step); });
     };
@@ -6261,6 +6264,8 @@ function stickerhubLarkBoot(win, doc, config) {
       state.favDeleting = false;
       if (fx.isDisposed()) return;
       if (res.ok) {
+        // 用确认删除的新列表刷新，直到飞书派发更新的收藏变化（外层缓存落后，不能再读它）
+        if (Array.isArray(res.list)) state.favPush = res.list;
         toast('已从飞书收藏删除', 2500);
         if (refreshNativeData() && state.overlayOpen && state.view === 'grid') renderContent();
         return;

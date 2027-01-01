@@ -5113,7 +5113,8 @@ test('deleteNativeFavorite passes the original favorite object and a lock stub, 
     },
   };
   const res = await SHL.deleteNativeFavorite(favDeps(state, owner), TARGET_B);
-  assert.deepEqual(res, { ok: true, reason: '' });
+  assert.deepEqual(res, { ok: true, reason: '', list: [a] });
+  assert.equal(res.list, state.pushed); // 返回确认用的那份新列表
   assert.deepEqual(calls, [b]);
   assert.deepEqual(state.pushed, [a]); // 只删了目标，列表即时更新
 });
@@ -5123,7 +5124,9 @@ test('deleteNativeFavorite also accepts the native list component switching to a
   const b = fakeNativeSticker('img_v3_b');
   const state = {};
   const owner = { list: [a, b], inst: { deleteSticker() { state.ownerList = [a]; return new Promise(() => {}); } } };
-  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps(state, owner), TARGET_B), { ok: true, reason: '' });
+  const res = await SHL.deleteNativeFavorite(favDeps(state, owner), TARGET_B);
+  assert.equal(res.ok, true);
+  assert.equal(res.list, state.ownerList);
 });
 
 test('deleteNativeFavorite times out from the call even if the native promise never settles, and swallows late rejections', async () => {
