@@ -801,7 +801,8 @@ var SHL = (function () {
    * 采用后端用某个凭据（server + fp）返回的结果：
    * - 记下「凭据 → 账号」的对应关系，该凭据自己的待上传操作改记到账号名下；
    * - 本次请求上传的操作（sent）已被后端合并，从待上传中移除；其他归属的操作原样保留；
-   * - adoptList 为真时用返回结果替换本机列表（当前凭据的同步，或列表本就属于该账号）。
+   * - 只有 adoptList 为真（当前凭据、当前代次的同步）才用返回结果替换本机列表；旧凭据的补传、换凭据前发出的请求
+   *   等迟到的结果只确认归属、清理已上传的操作，不会用较旧的列表覆盖当前列表（即使属于同一账号）。
    */
   function applyRecentResponse(store, parsed, server, fp, sent, adoptList) {
     var base = store && store.v === RECENT_STORE_VERSION ? store : emptyRecentStore();
@@ -817,7 +818,7 @@ var SHL = (function () {
     next.bindings = base.bindings.filter(function (b) { return b.fp !== fp; });
     next.bindings.push({ fp: fp, account: account });
     next.bindings = next.bindings.slice(-RECENT_BINDINGS_MAX);
-    if (adoptList || base.listOwner === account) {
+    if (adoptList) {
       next.list = parsed.list.slice();
       next.listOwner = account;
     }
@@ -889,11 +890,17 @@ var SHL = (function () {
       st.again = false;
       st.lastAttemptAt = deps.now();
       return post(ctx, ops).then(function (parsed) {
-        // 后端已合并本次上传的操作：即使凭据已在请求途中切换也要记下结果，只是不替换当前列表
-        var current = deps.context().fp === ctx.fp;
+        // 后端已合并本次上传的操作：即使凭据已在请求途中切换也要记下结果，
+        // 但只有当前凭据、当前代次的响应才替换列表，迟到的旧响应不得覆盖更新的列表
+        var current = seq === st.seq && deps.context().fp === ctx.fp;
         deps.setStore(applyRecentResponse(deps.getStore(), parsed, ctx.server, ctx.fp, ops, current));
-        if (seq === st.seq) { st.lastOkAt = deps.now(); st.error = ''; }
-        if (current && typeof deps.onApplied === 'function') deps.onApplied();
+        if (current) {
+          st.lastOkAt = deps.now();
+          st.error = '';
+          if (typeof deps.onApplied === 'function') deps.onApplied();
+        } else {
+          refreshIfSameAccount(ctx.server + '|' + parsed.account);
+        }
         return 'ok';
       }, function (e) {
         if (seq === st.seq) st.error = String((e && e.message) || e);
@@ -919,10 +926,18 @@ var SHL = (function () {
         rounds++;
         return post(ctx, ops).then(function (parsed) {
           deps.setStore(applyRecentResponse(deps.getStore(), parsed, ctx.server, ctx.fp, ops, false));
+          refreshIfSameAccount(ctx.server + '|' + parsed.account);
           return rounds < RECENT_MAX_ROUNDS ? step() : 'ok';
         }, function () { return 'failed'; });
       }
       return step();
+    }
+
+    // 迟到的结果不替换列表，但清理了已上传的操作：当前凭据属于同一账号时重新拉取一次，
+    // 以后端合并后的结果为准（同步进行中时排在其后）
+    function refreshIfSameAccount(account) {
+      var fp = deps.context().fp;
+      if (fp && recentAccountOf(deps.getStore(), fp) === account) sync();
     }
 
     return {

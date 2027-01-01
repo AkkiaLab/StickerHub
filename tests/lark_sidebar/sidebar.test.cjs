@@ -1677,6 +1677,94 @@ test('createRecentSync skips without login and keeps results of requests that ou
   assert.equal(h.applied, 0);
 });
 
+const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r)); };
+
+test('late response of an old-credential sync never overwrites the newer list of the same account', async () => {
+  let releaseOld;
+  const h = recentSyncHarness([
+    () => new Promise((r) => { releaseOld = r; }),
+    okJson({ account: '7', items: [{ id: '1:10', used_at: 1000 }] }),
+    () => new Promise((r) => { releaseRefresh = r; }),
+  ]);
+  let releaseRefresh;
+  const old = h.sync.sync(); // 旧凭据的 GET 暂不返回
+  h.ctx = { server: RS, fp: RFP2, token: 'tokA2' };
+  h.sync.reset();
+  assert.equal(await h.sync.sync(), 'ok'); // 同账号新凭据先完成
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['1:10']);
+  releaseOld(okJson({ account: '7', items: [] })); // 旧响应后到：空列表
+  assert.equal(await old, 'ok');
+  await settle();
+  // 随后的拉取还没返回时，本机缓存（重新读取）仍是新凭据拿到的列表
+  const reread = SHL.migrateRecentStore(JSON.parse(JSON.stringify(h.store)));
+  assert.deepEqual(SHL.recentView(reread, RFP2), ['1:10']);
+  assert.equal(reread.list.length, 1);
+  assert.equal(h.calls.length, 3); // 迟到响应属于同一账号：以一次新的拉取为准
+  releaseRefresh(okJson({ account: '7', items: [{ id: '1:10', used_at: 1000 }] }));
+  await settle();
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['1:10']);
+});
+
+test('late flush response of the old credential never resurrects an entry removed by the new credential', async () => {
+  let releaseFlush;
+  const h = recentSyncHarness([
+    okJson({ account: '7', items: [] }),
+    () => new Promise((r) => { releaseFlush = r; }),
+    okJson({ account: '7', items: [] }),
+    okJson({ account: '7', items: [{ id: '3:30', used_at: 5000 }] }),
+    okJson({ account: '7', items: [] }),
+    () => new Promise((r) => { releaseRefresh = r; }),
+  ]);
+  let releaseRefresh;
+  assert.equal(await h.sync.sync(), 'ok'); // 旧凭据已确认账号 7
+  h.store = SHL.recordRecentOp(h.store, { op: 'use', entry: '3:30' }, RFP, 5000);
+  const flushing = h.sync.flush({ server: RS, fp: RFP, token: 'tokA' }); // 旧凭据补传使用，响应延迟
+  h.ctx = { server: RS, fp: RFP2, token: 'tokA2' };
+  h.sync.reset();
+  assert.equal(await h.sync.sync(), 'ok'); // 确认同账号后补传同一条使用
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['3:30']);
+  h.store = SHL.recordRecentOp(h.store, { op: 'remove', id: '3:30' }, RFP2, 6000);
+  assert.equal(await h.sync.sync(), 'ok'); // 新凭据成功移除
+  assert.deepEqual(SHL.recentView(h.store, RFP2), []);
+  releaseFlush(okJson({ account: '7', items: [{ id: '3:30', used_at: 5000 }] })); // 旧补传响应后到
+  assert.equal(await flushing, 'ok');
+  await settle();
+  // 随后的拉取还没返回时，条目也没有重新出现
+  assert.deepEqual(SHL.recentView(h.store, RFP2), []);
+  assert.deepEqual(h.store.list, []);
+  assert.deepEqual(h.store.pending, []);
+  assert.equal(h.calls.at(-1).init.method, 'GET');
+  releaseRefresh(okJson({ account: '7', items: [] }));
+  await settle();
+  assert.deepEqual(SHL.recentView(h.store, RFP2), []);
+});
+
+test('flush result that removes visible pending ops refreshes the current list of the same account', async () => {
+  let releaseFlush;
+  const h = recentSyncHarness([
+    okJson({ account: '7', items: [] }),
+    () => new Promise((r) => { releaseFlush = r; }),
+    okJson({ account: '7', items: [{ id: '3:30', used_at: 5000 }] }),
+  ]);
+  await h.sync.sync();
+  h.store = SHL.recordRecentOp(h.store, { op: 'use', entry: '3:30' }, RFP, 5000);
+  const flushing = h.sync.flush({ server: RS, fp: RFP, token: 'tokA' });
+  // 新凭据只做了拉取（后端当时还没收到补传），该条仍靠账号名下的待上传操作显示
+  h.ctx = { server: RS, fp: RFP2, token: 'tokA2' };
+  h.sync.reset();
+  h.store = SHL.applyRecentResponse(h.store, { account: '7', list: [] }, RS, RFP2, [], true);
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['3:30']);
+  releaseFlush(okJson({ account: '7', items: [{ id: '3:30', used_at: 5000 }] }));
+  await flushing;
+  await settle();
+  // 补传清理了待上传操作，但不用旧响应替换列表；随后的拉取让该条重新以后端结果显示
+  assert.deepEqual(SHL.recentView(h.store, RFP2), ['3:30']);
+  assert.deepEqual(h.store.pending, []);
+  assert.deepEqual(h.store.list.map((x) => x.id), ['3:30']);
+  assert.equal(h.calls.length, 3);
+  assert.equal(h.calls[2].init.headers.Authorization, 'Bearer tokA2');
+});
+
 test('createRecentSync.flush uploads with the old credential so legacy and unsent records survive a switch', async () => {
   // 旧版本只存本机的记录，首次同步前就换了令牌
   const h = recentSyncHarness([
