@@ -572,6 +572,83 @@ var SHL = (function () {
     return list.slice().sort(function (a, b) { return b.at - a.at; }).slice(limit).map(function (r) { return r.key; });
   }
 
+  /*
+   * 一个原生贴纸图片的来源切换状态（纯逻辑，nativeStickerImg 使用）：
+   * - 非缓存来源按 urls → thumb 的顺序排列，只有「当前来源加载失败」才前进到下一个；
+   * - 原图缓存命中时叠加在当前来源之上，不消耗非缓存来源；缓存加载失败时撤掉缓存，恢复到原来的非缓存来源。
+   * current() 返回 { kind: 'cache' | 'list' | 'none', url }，kind 为 'none' 时应显示占位。
+   */
+  function nativeSourceChain(src) {
+    var list = src && Array.isArray(src.urls) ? src.urls.slice() : [];
+    if (src && src.thumb) list.push(src.thumb);
+    var idx = 0;
+    var cache = '';
+    var current = function () {
+      if (cache) return { kind: 'cache', url: cache };
+      return idx < list.length ? { kind: 'list', url: list[idx] } : { kind: 'none', url: '' };
+    };
+    return {
+      current: current,
+      useCache: function (url) {
+        if (typeof url === 'string' && url) cache = url;
+        return current();
+      },
+      fail: function () {
+        if (cache) cache = '';
+        else if (idx < list.length) idx++;
+        return current();
+      },
+    };
+  }
+
+  /*
+   * 按 key 管理 blob: 地址：同一 key 重新生成时撤销旧地址；总数超过 max 时撤销最久未用的；
+   * close() 撤销全部地址，之后 put 一律不再生成（卸载后迟到的异步结果不会新建地址）。
+   */
+  function createUrlPool(U, max) {
+    var urls = {};
+    var order = [];
+    var closed = false;
+    var limit = typeof max === 'number' && max > 0 ? max : NATIVE_IMAGE_CACHE_MAX;
+    function revoke(k) {
+      try { U.revokeObjectURL(urls[k]); } catch (e) { /* ignore */ }
+      delete urls[k];
+      var i = order.indexOf(k);
+      if (i !== -1) order.splice(i, 1);
+    }
+    function touch(k) {
+      var i = order.indexOf(k);
+      if (i !== -1) order.splice(i, 1);
+      order.push(k);
+    }
+    return {
+      get: function (k) {
+        if (!Object.prototype.hasOwnProperty.call(urls, k)) return '';
+        touch(k);
+        return urls[k];
+      },
+      put: function (k, blob) {
+        if (closed || !U || typeof U.createObjectURL !== 'function') return '';
+        if (Object.prototype.hasOwnProperty.call(urls, k)) revoke(k);
+        var url;
+        try { url = U.createObjectURL(blob); } catch (e) { return ''; }
+        urls[k] = url;
+        order.push(k);
+        while (order.length > limit) revoke(order[0]);
+        return url;
+      },
+      drop: function (k) {
+        if (Object.prototype.hasOwnProperty.call(urls, k)) revoke(k);
+      },
+      size: function () { return order.length; },
+      isClosed: function () { return closed; },
+      close: function () {
+        closed = true;
+        order.slice().forEach(revoke);
+      },
+    };
+  }
+
   // 记录时可以拿来缓存原图的格子图片地址：只接受 blob: 与 http(s)
   function nativeCaptureSrc(src) {
     var s = typeof src === 'string' ? src.trim() : '';
@@ -4049,6 +4126,9 @@ var SHL = (function () {
     acceptNativeImage: acceptNativeImage,
     nativeImageEvictions: nativeImageEvictions,
     nativeCaptureSrc: nativeCaptureSrc,
+    nativeSourceChain: nativeSourceChain,
+    createUrlPool: createUrlPool,
+    NATIVE_IMAGE_CACHE_MAX: NATIVE_IMAGE_CACHE_MAX,
     NATIVE_IMAGE_MAX: NATIVE_IMAGE_MAX,
     NATIVE_THUMB_STEPS: NATIVE_THUMB_STEPS,
     safeThumb: safeThumb,
@@ -5283,39 +5363,31 @@ function stickerhubLarkBoot(win, doc, config) {
   function nativeStickerImg(sticker) {
     var src = SHL.nativeImageSources(sticker);
     if (!src) return nativePlaceholder();
-    var chain = src.urls.slice();
-    if (src.thumb) chain.push(src.thumb);
-    var cur = '';
+    var chain = SHL.nativeSourceChain(src);
     var visible = null; // 当前挂在格子里的节点：图片或占位
-    var swap = function (next) {
-      if (visible && visible !== next && visible.parentNode) visible.parentNode.replaceChild(next, visible);
-      visible = next;
-    };
+    var view = {};
     var node = el('img', {
       alt: '', decoding: 'async', referrerpolicy: 'no-referrer', 'data-shl-native-key': src.key,
       onerror: function () {
-        if (cur === 'cache') nativeImageBroken(src.key);
-        if (!showNext()) swap(nativePlaceholder());
+        if (chain.current().kind === 'cache') nativeImageBroken(src.key);
+        show(chain.fail());
       },
     });
-    var showNext = function () {
-      if (!chain.length) return false;
-      cur = chain.shift();
-      node.src = thumbSrc(cur);
-      swap(node);
-      return true;
+    var ph = nativePlaceholder();
+    ph.setAttribute('data-shl-native-key', src.key);
+    node.shlNativeView = view;
+    ph.shlNativeView = view;
+    var show = function (cur) {
+      var next = cur.kind === 'none' ? ph : node;
+      if (cur.kind !== 'none') node.src = cur.kind === 'cache' ? cur.url : thumbSrc(cur.url);
+      if (visible && visible !== next && visible.parentNode) visible.parentNode.replaceChild(next, visible);
+      visible = next;
     };
-    var useCache = function (url) {
-      cur = 'cache';
-      node.src = url;
-      swap(node);
-    };
-    if (nativeImageUrls[src.key]) {
-      useCache(nativeImageUrls[src.key]);
-      return visible;
-    }
-    if (!showNext()) visible = nativePlaceholder();
-    nativeImageUrl(src.key).then(function (url) { if (url) useCache(url); });
+    // 原图缓存（首次渲染时查库，或记录后缓存刚写入）到达时叠加显示；加载失败由 onerror 恢复原来的来源
+    view.useCache = function (url) { if (url) show(chain.useCache(url)); };
+    var cached = nativeImagePool.get(src.key);
+    show(cached ? chain.useCache(cached) : chain.current());
+    if (!cached) nativeImageUrl(src.key).then(view.useCache);
     return visible;
   }
 
@@ -5327,7 +5399,8 @@ function stickerhubLarkBoot(win, doc, config) {
   var NATIVE_IMAGE_DB = 'stickerhub-lark';
   var NATIVE_IMAGE_STORE = 'nativeImages';
   var nativeImageDbPromise = null;
-  var nativeImageUrls = {}; // key → 已生成的 blob: 地址（卸载时回收）
+  // key → 原图 blob: 地址（限量，超出时撤销最久未用的；卸载时 close 全部撤销且不再生成）
+  var nativeImagePool = SHL.createUrlPool(win.URL, SHL.NATIVE_IMAGE_CACHE_MAX);
   var nativeImageMiss = {}; // key → true：本次会话已确认没有缓存，避免每次渲染都查库
 
   function nativeImageDb() {
@@ -5374,39 +5447,44 @@ function stickerhubLarkBoot(win, doc, config) {
     });
   }
 
-  function nativeImageBlobUrl(key, blob) {
-    var U = win.URL;
-    if (!U || typeof U.createObjectURL !== 'function') return '';
-    if (nativeImageUrls[key]) { try { U.revokeObjectURL(nativeImageUrls[key]); } catch (e) { /* ignore */ } }
-    try { nativeImageUrls[key] = U.createObjectURL(blob); } catch (e) { delete nativeImageUrls[key]; return ''; }
-    return nativeImageUrls[key];
-  }
-
-  // 按 key 取原图缓存的 blob: 地址；没有缓存或数据库不可用时结算为空串
+  // 按 key 取原图缓存的 blob: 地址；没有缓存、数据库不可用或已卸载时结算为空串
   function nativeImageUrl(key) {
-    if (nativeImageUrls[key]) return Promise.resolve(nativeImageUrls[key]);
+    var have = nativeImagePool.get(key);
+    if (have) return Promise.resolve(have);
     if (nativeImageMiss[key]) return Promise.resolve('');
     return fx.hold(nativeImageTx('readonly', function (store, box) {
       var req = store.get(key);
       req.onsuccess = function () { box.result = req.result || null; };
     })).then(function (rec) {
+      if (fx.isDisposed()) return '';
       if (!rec || !SHL.acceptNativeImage(rec.blob)) { nativeImageMiss[key] = true; return ''; }
-      return nativeImageBlobUrl(key, rec.blob);
+      return nativeImagePool.get(key) || nativeImagePool.put(key, rec.blob);
     }, function () { return ''; });
   }
 
-  // 缓存的原图无法解码：删掉这条缓存，之后按其他来源显示
+  // 缓存的原图无法解码：撤销地址并删掉这条缓存，之后按其他来源显示
   function nativeImageBroken(key) {
-    var U = win.URL;
-    if (nativeImageUrls[key]) { try { U.revokeObjectURL(nativeImageUrls[key]); } catch (e) { /* ignore */ } }
-    delete nativeImageUrls[key];
+    nativeImagePool.drop(key);
     nativeImageMiss[key] = true;
     nativeImageTx('readwrite', function (store) { store.delete(key); });
   }
 
+  // 面板里正在显示这个 key 的原生贴纸图片（含占位）的切换控制
+  function nativeViewsFor(key) {
+    if (!root.overlay) return [];
+    var out = [];
+    Array.prototype.forEach.call(root.overlay.querySelectorAll('[data-shl-native-key]'), function (n) {
+      if (n.getAttribute('data-shl-native-key') === key && n.shlNativeView && out.indexOf(n.shlNativeView) === -1) {
+        out.push(n.shlNativeView);
+      }
+    });
+    return out;
+  }
+
   /*
    * 记录原生贴纸后缓存原图：读取原生格子里飞书已加载出的图片（blob: 或 http(s)，经登记器请求），
-   * 类型与大小合规才写入；写入后淘汰超出上限的旧条目，并把面板里同 key 的图片换成原图。失败时静默跳过。
+   * 类型与大小合规才写入；写入后淘汰超出上限的旧条目。只有面板里正显示这个 key 时才生成 blob: 地址并
+   * 经各自的切换控制换成原图，否则留给下次渲染按需读取。写入经登记器保护，卸载后不再结算、不生成地址。
    */
   function captureNativeImage(key, src) {
     if (!key || !src) return;
@@ -5414,23 +5492,23 @@ function stickerhubLarkBoot(win, doc, config) {
       return resp && resp.ok ? resp.blob() : null;
     }).then(function (blob) {
       if (!SHL.acceptNativeImage(blob)) return null;
-      return nativeImageTx('readwrite', function (store, box) {
+      return fx.hold(nativeImageTx('readwrite', function (store, box) {
         store.put({ key: key, blob: blob, at: Date.now() });
         var all = store.getAll();
         all.onsuccess = function () {
           SHL.nativeImageEvictions((all.result || []).map(function (r) { return { key: r.key, at: r.at }; }))
-            .forEach(function (k) { if (k !== key) store.delete(k); });
+            .forEach(function (k) { if (k !== key) { store.delete(k); nativeImagePool.drop(k); } });
         };
         box.result = blob;
-      });
+      }));
     }).then(function (blob) {
-      if (!blob) return;
+      if (!blob || fx.isDisposed()) return;
       delete nativeImageMiss[key];
-      var url = nativeImageBlobUrl(key, blob);
-      if (!url || !root.overlay) return;
-      Array.prototype.forEach.call(root.overlay.querySelectorAll('img[data-shl-native-key]'), function (n) {
-        if (n.getAttribute('data-shl-native-key') === key) n.src = url;
-      });
+      nativeImagePool.drop(key); // 旧地址指向旧字节，换新
+      var views = nativeViewsFor(key);
+      if (!views.length) return;
+      var url = nativeImagePool.put(key, blob);
+      if (url) views.forEach(function (v) { v.useCache(url); });
     }).catch(function () { /* 缓存是增强项：失败时保持兜底预览 */ });
   }
 
@@ -6244,10 +6322,7 @@ function stickerhubLarkBoot(win, doc, config) {
       });
       thumbUrls = {};
       thumbOrder = [];
-      Object.keys(nativeImageUrls).forEach(function (k) {
-        try { U.revokeObjectURL(nativeImageUrls[k]); } catch (e) { /* ignore */ }
-      });
-      nativeImageUrls = {};
+      nativeImagePool.close();
     });
     mount();
     fx.listen(doc, 'focusin', function (e) {

@@ -2205,6 +2205,7 @@ test('native capture stores a thumbnail, caches the original and renders through
   // 原图缓存：经登记器请求、只收合规图片、写入后淘汰旧条目，全程不上传
   const cap = /function captureNativeImage\(key, src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(cap.includes('fx.fetch(src)') && cap.includes('SHL.acceptNativeImage(blob)') && cap.includes('SHL.nativeImageEvictions('));
+  assert.ok(cap.includes('fx.hold(nativeImageTx(') && cap.includes('fx.isDisposed()'));
   assert.ok(!cap.includes('recordRecent') && !cap.includes('preview'));
   const dbOpen = /function nativeImageDb\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(dbOpen.includes('fx.onDispose(') && dbOpen.includes('db.close()'));
@@ -2212,10 +2213,10 @@ test('native capture stores a thumbnail, caches the original and renders through
   assert.ok(js.includes('nativeStickerImg(e.item.native)'));
   const show = /function nativeStickerImg\(sticker\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(show.includes('SHL.nativeImageSources(sticker)') && show.includes('nativeImageUrl(src.key)'));
-  assert.ok(show.includes('thumbSrc(cur)') && show.includes('nativePlaceholder()') && show.includes('nativeImageBroken('));
+  assert.ok(show.includes('SHL.nativeSourceChain(src)') && show.includes('nativePlaceholder()') && show.includes('nativeImageBroken('));
   const thumb = /function thumbSrc\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(thumb.includes('SHL.safeThumb(src)') && thumb.includes('createObjectURL') && thumb.includes('revokeObjectURL'));
-  assert.ok(/nativeImageUrls\[k\]/.test(js)); // 卸载时回收原图 blob: 地址
+  assert.ok(js.includes('nativeImagePool.close();')); // 卸载时回收原图 blob: 地址，之后不再生成
 });
 
 test('nativeImageSources is shared by recent entries and native panel sticker data, never using small images', () => {
@@ -2256,6 +2257,163 @@ test('native original cache accepts bounded image blobs and evicts the oldest en
   assert.equal(SHL.nativeCaptureSrc('https://cdn.example.test/a.gif'), 'https://cdn.example.test/a.gif');
   assert.equal(SHL.nativeCaptureSrc('data:image/png;base64,AA'), '');
   assert.equal(SHL.nativeCaptureSrc('javascript:alert(1)'), '');
+});
+
+test('nativeSourceChain keeps the fallback when a cached original fails to decode', () => {
+  const chain = SHL.nativeSourceChain({ key: REAL_KEY, urls: ['https://cdn.example.test/o.gif'], thumb: THUMB });
+  assert.deepEqual(chain.current(), { kind: 'list', url: 'https://cdn.example.test/o.gif' });
+  assert.deepEqual(chain.useCache('blob:file:///orig'), { kind: 'cache', url: 'blob:file:///orig' });
+  // 缓存解码失败：恢复到被覆盖的原图地址，而不是跳过它
+  assert.deepEqual(chain.fail(), { kind: 'list', url: 'https://cdn.example.test/o.gif' });
+  assert.deepEqual(chain.fail(), { kind: 'list', url: THUMB });
+  assert.deepEqual(chain.fail(), { kind: 'none', url: '' });
+  assert.deepEqual(chain.fail(), { kind: 'none', url: '' });
+  // 只有缩略图：冷启动先显示缩略图，缓存命中后解码失败，回到缩略图
+  const only = SHL.nativeSourceChain({ key: REAL_KEY, urls: [], thumb: THUMB });
+  assert.deepEqual(only.current(), { kind: 'list', url: THUMB });
+  only.useCache('blob:file:///orig');
+  assert.deepEqual(only.fail(), { kind: 'list', url: THUMB });
+  // 没有任何非缓存来源：缓存失败后显示占位
+  const none = SHL.nativeSourceChain({ key: REAL_KEY, urls: [], thumb: '' });
+  assert.equal(none.current().kind, 'none');
+  assert.equal(none.useCache('blob:file:///orig').kind, 'cache');
+  assert.equal(none.fail().kind, 'none');
+  assert.equal(none.useCache('').kind, 'none');
+});
+
+test('createUrlPool bounds live blob URLs, revokes evicted ones and stops after close', () => {
+  const created = [];
+  const revoked = [];
+  const U = { createObjectURL: () => { const u = 'blob:file:///' + created.length; created.push(u); return u; },
+    revokeObjectURL: (u) => revoked.push(u) };
+  const pool = SHL.createUrlPool(U, 3);
+  ['a', 'b', 'c'].forEach((k) => pool.put(k, {}));
+  assert.equal(pool.get('a'), 'blob:file:///0'); // get 刷新最近使用
+  pool.put('d', {});
+  assert.deepEqual(revoked, ['blob:file:///1']); // 淘汰最久未用的 b
+  assert.equal(pool.get('b'), '');
+  assert.equal(pool.size(), 3);
+  pool.put('a', {}); // 同 key 重新生成：撤销旧地址
+  assert.deepEqual(revoked.slice(-1), ['blob:file:///0']);
+  pool.drop('c');
+  assert.equal(pool.size(), 2);
+  pool.close();
+  assert.equal(pool.size(), 0);
+  assert.equal(pool.put('e', {}), ''); // 关闭后不再生成
+  assert.equal(created.length, 5);
+  assert.equal(new Set(revoked).size, revoked.length);
+  assert.equal(revoked.length, created.length); // 生成的地址全部撤销
+});
+
+// 用真实的 captureNativeImage 函数体，配合模拟的登记器、事务与地址池
+function loadCapture(js) {
+  const body = /function captureNativeImage\(key, src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  return new Function('SHL', 'fx', 'nativeImageTx', 'nativeImagePool', 'nativeImageMiss', 'nativeViewsFor',
+    'return function captureNativeImage(key, src) {' + body + '\n};');
+}
+
+function fakeCaptureEnv(opts = {}) {
+  const db = new Map();
+  let disposed = false;
+  let t = 0;
+  const waiters = [];
+  const fx = {
+    isDisposed: () => disposed,
+    fetch: () => Promise.resolve({ ok: true, blob: () => Promise.resolve({ type: 'image/gif', size: 100 }) }),
+    hold: (p) => p,
+  };
+  const nativeImageTx = (mode, fn) => {
+    const box = { result: null };
+    const store = {
+      put: (r) => db.set(r.key, { ...r, at: ++t }),
+      delete: (k) => db.delete(k),
+      getAll: () => { const req = {}; Promise.resolve().then(() => { req.result = [...db.values()]; req.onsuccess(); }); return req; },
+    };
+    fn(store, box);
+    const done = new Promise((r) => setTimeout(() => r(box.result), 0));
+    if (opts.gate) return new Promise((r) => waiters.push(() => done.then(r)));
+    return done;
+  };
+  const created = [];
+  const revoked = [];
+  const U = { createObjectURL: () => { const u = 'blob:file:///' + created.length; created.push(u); return u; },
+    revokeObjectURL: (u) => revoked.push(u) };
+  const pool = SHL.createUrlPool(U, SHL.NATIVE_IMAGE_CACHE_MAX);
+  return { db, fx, nativeImageTx, pool, created, revoked, waiters, dispose: () => { disposed = true; pool.close(); } };
+}
+
+const flush = () => new Promise((r) => setTimeout(r, 5));
+
+test('captureNativeImage keeps at most 80 object URLs across a long session and only builds URLs for shown cells', async () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const env = fakeCaptureEnv();
+  const used = [];
+  const views = () => [{ useCache: (u) => used.push(u) }];
+  const capture = loadCapture(js)(SHL, env.fx, env.nativeImageTx, env.pool, {}, views);
+  for (let i = 0; i < 90; i++) { capture('img_v3_k' + i, 'blob:file:///cell' + i); await flush(); }
+  assert.equal(env.db.size, 80);
+  assert.equal(env.pool.size(), 80);
+  assert.equal(env.created.length - env.revoked.length, 80); // 淘汰的地址已撤销
+  assert.equal(used.length, 90); // 每次都通过切换控制换成原图，不直接改 src
+  // 面板没有显示这个 key：只写库，不生成地址
+  const quiet = fakeCaptureEnv();
+  const capture2 = loadCapture(js)(SHL, quiet.fx, quiet.nativeImageTx, quiet.pool, {}, () => []);
+  for (let i = 0; i < 5; i++) { capture2('img_v3_q' + i, 'blob:file:///c' + i); await flush(); }
+  assert.equal(quiet.db.size, 5);
+  assert.equal(quiet.created.length, 0);
+});
+
+test('captureNativeImage does not create URLs when the write completes after dispose', async () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const env = fakeCaptureEnv({ gate: true });
+  const used = [];
+  const capture = loadCapture(js)(SHL, env.fx, env.nativeImageTx, env.pool, {}, () => [{ useCache: (u) => used.push(u) }]);
+  capture('img_v3_late', 'blob:file:///cell');
+  await flush();
+  assert.equal(env.waiters.length, 1); // 写事务已开始、尚未完成
+  env.dispose();
+  env.waiters[0]();
+  await flush();
+  assert.equal(env.created.length, 0);
+  assert.equal(used.length, 0);
+});
+
+test('nativeStickerImg falls back to the thumbnail when the cached original fails to decode on a cold start', async () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const body = /function nativeStickerImg\(sticker\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const mk = (tag, attrs = {}) => {
+    const n = { tag, attrs: { ...attrs }, parentNode: null, src: '' };
+    n.setAttribute = (k, v) => { n.attrs[k] = v; };
+    return n;
+  };
+  const cell = { children: [], replaceChild(next, old) { this.children[this.children.indexOf(old)] = next; next.parentNode = this; old.parentNode = null; } };
+  const broken = [];
+  let resolveCache;
+  const fn = new Function('SHL', 'el', 'nativePlaceholder', 'thumbSrc', 'nativeImagePool', 'nativeImageUrl', 'nativeImageBroken',
+    'return function nativeStickerImg(sticker) {' + body + '\n};')(
+    SHL, mk, () => mk('span', { class: 'shl-ph' }), (u) => (u.startsWith('data:') ? 'blob:file:///thumb' : u),
+    { get: () => '' }, () => new Promise((r) => { resolveCache = r; }), (k) => broken.push(k));
+  const out = fn({ kind: 'native', key: REAL_KEY, preview: THUMB });
+  cell.children.push(out); out.parentNode = cell;
+  assert.equal(out.tag, 'img');
+  assert.equal(out.src, 'blob:file:///thumb'); // 冷启动先显示兜底缩略图
+  resolveCache('blob:file:///orig');
+  await flush();
+  assert.equal(cell.children[0].src, 'blob:file:///orig'); // 缓存命中换成原图
+  cell.children[0].attrs.onerror(); // 原图解码失败
+  assert.deepEqual(broken, [REAL_KEY]);
+  assert.equal(cell.children[0].tag, 'img');
+  assert.equal(cell.children[0].src, 'blob:file:///thumb'); // 回到缩略图，而不是占位
+  cell.children[0].attrs.onerror(); // 缩略图也失败：占位
+  assert.equal(cell.children[0].tag, 'span');
+  assert.equal(cell.children[0].attrs['data-shl-native-key'], REAL_KEY);
+  // 占位状态下记录后缓存到达：经同一切换控制换回图片
+  cell.children[0].shlNativeView.useCache('blob:file:///new');
+  assert.equal(cell.children[0].tag, 'img');
+  assert.equal(cell.children[0].src, 'blob:file:///new');
 });
 
 test('buildNativeStickerPayload reuses the verified P0 shape and rejects incomplete records', () => {
