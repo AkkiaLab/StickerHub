@@ -1473,37 +1473,49 @@ var SHL = (function () {
   /*
    * 删除一条飞书收藏。deps：
    *   findOwner() → { inst, list } | null（原生 ❤️ 页的列表组件，调用方负责必要时先切到原生 ❤️ 页）
-   *   currentFavorites() → 当前最新收藏列表（收藏变化 action 优先）
-   *   wait(ms) → Promise；timeoutMs 等待确认的总时长（默认 8 秒）
+   *   pushSeq() → 已收到的收藏变化 action 计数；latestPush() → 最近一次收到的完整收藏列表
+   *   ownerList() → 此刻原生列表组件的 customizedStickers（重新从当前提交树读取，没有时返回 null）
+   *   wait(ms) → Promise；stepMs 轮询间隔；timeoutMs 从调用删除起等待确认的总时长（默认 8 秒）
+   * 删除成功只认本次调用之后的更新证据：调用后收到的完整列表里没有这张，或原生列表组件的数组换了新对象且没有这张。
+   * 调用前就存在的缓存（无论是否含这张）都不算；飞书的 Promise 一直不结束也照样计时，迟到的拒绝被吞掉。
    * target：{ key, stickerId }。返回 Promise<{ ok, reason }>，reason：
    *   no_owner 找不到原生列表组件 / not_found 列表里没有唯一对应的这一张（不调用删除）/
-   *   call_failed 调用抛错 / not_confirmed 超时仍在列表里。
+   *   call_failed 调用同步抛错 / not_confirmed 超时没有看到删除后的新列表（调用方不应重试）。
    */
   function deleteNativeFavorite(deps, target) {
     var t = target || {};
     var owner = null;
     try { owner = deps.findOwner(); } catch (e) { owner = null; }
     if (!owner) return Promise.resolve({ ok: false, reason: 'no_owner' });
-    var raw = pickFavoriteTarget(owner.list, t.key, t.stickerId);
+    var before = owner.list;
+    var raw = pickFavoriteTarget(before, t.key, t.stickerId);
     if (!raw) return Promise.resolve({ ok: false, reason: 'not_found' });
+    var seq0 = Number(deps.pushSeq()) || 0;
     var noop = function () { /* 我们的面板不锁原生列表 */ };
     var called;
     try { called = owner.inst.deleteSticker(raw, { lock: noop, unlock: noop }); } catch (e) {
       return Promise.resolve({ ok: false, reason: 'call_failed' });
     }
+    // 结果只看列表；飞书 Promise 的结算（含迟到的拒绝）一律忽略
+    if (called && typeof called.then === 'function') { try { called.then(noop, noop); } catch (e) { /* ignore */ } }
     var step = deps.stepMs || 200;
     var total = deps.timeoutMs || 8000;
-    var gone = function () {
-      var list = null;
-      try { list = deps.currentFavorites(); } catch (e) { list = null; }
-      return Array.isArray(list) && !favoriteListHas(list, t.stickerId);
+    var confirmed = function () {
+      try {
+        if ((Number(deps.pushSeq()) || 0) > seq0) {
+          var pushed = deps.latestPush();
+          if (Array.isArray(pushed) && !favoriteListHas(pushed, t.stickerId)) return true;
+        }
+        var now = deps.ownerList();
+        return Array.isArray(now) && now !== before && !favoriteListHas(now, t.stickerId);
+      } catch (e) { return false; }
     };
     var poll = function (left) {
-      if (gone()) return { ok: true, reason: '' };
+      if (confirmed()) return { ok: true, reason: '' };
       if (left <= 0) return { ok: false, reason: 'not_confirmed' };
       return deps.wait(step).then(function () { return poll(left - step); });
     };
-    return Promise.resolve(called).then(function () { return poll(total); }, function () { return poll(total); });
+    return Promise.resolve().then(function () { return poll(total); });
   }
 
   var FAVORITE_DELETE_REASONS = {
@@ -5475,6 +5487,7 @@ function stickerhubLarkBoot(win, doc, config) {
     native: { favRaw: null, setsRaw: null, favorites: null, sets: [] },
     // 最近一次 CUSTOMIZED_STICKERS_CHANGE 带来的完整收藏列表（比原生面板组件里缓存的列表新），null 表示还没收到
     favPush: null,
+    favPushSeq: 0,
     favDeleting: false,
     usageSnapshot: null, // 本次打开面板时的包排序依据：面板打开期间发送不立即重排，下次打开生效
     sentThisOpen: false,
@@ -6157,15 +6170,10 @@ function stickerhubLarkBoot(win, doc, config) {
   // 飞书派发了新的收藏列表：在派发之外的下一轮刷新，避免在飞书的 reducer 调用栈里重画
   function onFavoritesPushed(list) {
     state.favPush = list;
+    state.favPushSeq++;
     fx.timeout(function () {
       if (root.att && refreshNativeData() && state.overlayOpen && state.view === 'grid') renderContent();
     }, 0);
-  }
-
-  function currentFavorites() {
-    if (state.favPush) return state.favPush;
-    refreshNativeData();
-    return state.native.favRaw;
   }
 
   function favoriteOwner() {
@@ -6244,7 +6252,9 @@ function stickerhubLarkBoot(win, doc, config) {
     var job = ensureFavoriteOwner().then(function (owner) {
       return SHL.deleteNativeFavorite({
         findOwner: function () { return owner && favoriteOwner(); },
-        currentFavorites: currentFavorites,
+        pushSeq: function () { return state.favPushSeq; },
+        latestPush: function () { return state.favPush; },
+        ownerList: function () { var o = favoriteOwner(); return o ? o.list : null; },
         wait: wait,
       }, { key: entry.item.key, stickerId: stickerId });
     }).then(function (res) {

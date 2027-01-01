@@ -5077,39 +5077,81 @@ test('pickFavoriteTarget requires both image key and stickerId to match exactly 
   assert.equal(SHL.pickFavoriteTarget(list, '', 's-img_v3_a'), null);
 });
 
+// state：{ seq, pushed, ownerList, waits }；owner 为原生列表组件的替身
 function favDeps(state, owner) {
   return {
     findOwner: () => owner,
-    currentFavorites: () => state.list,
-    wait: () => Promise.resolve(),
+    pushSeq: () => state.seq || 0,
+    latestPush: () => state.pushed || null,
+    ownerList: () => (state.ownerList === undefined ? (owner && owner.list) : state.ownerList),
+    wait: () => { state.waits = (state.waits || 0) + 1; return Promise.resolve(); },
     stepMs: 100,
     timeoutMs: 500,
   };
 }
 
-test('deleteNativeFavorite passes the original favorite object and a lock stub, then confirms by the pushed list', async () => {
+const TARGET_B = { key: 'img_v3_b', stickerId: 's-img_v3_b' };
+
+test('deleteNativeFavorite passes the original favorite object and a lock stub, then confirms by a list pushed after the call', async () => {
   const a = fakeNativeSticker('img_v3_a');
   const b = fakeNativeSticker('img_v3_b');
-  const state = { list: [a, b] };
+  const state = {};
   const calls = [];
   const owner = {
-    list: state.list,
+    list: [a, b],
     inst: {
       deleteSticker(sticker, lock) {
         calls.push(sticker);
         assert.equal(typeof lock.lock, 'function');
         assert.equal(typeof lock.unlock, 'function');
         lock.unlock();
-        // 飞书派发 CUSTOMIZED_STICKERS_CHANGE：列表里去掉这一张
-        state.list = state.list.filter((s) => s !== sticker);
+        // 飞书在调用内同步派发 CUSTOMIZED_STICKERS_CHANGE：新列表去掉这一张
+        state.seq = 1;
+        state.pushed = owner.list.filter((s) => s !== sticker);
         return Promise.resolve();
       },
     },
   };
-  const res = await SHL.deleteNativeFavorite(favDeps(state, owner), { key: 'img_v3_b', stickerId: 's-img_v3_b' });
+  const res = await SHL.deleteNativeFavorite(favDeps(state, owner), TARGET_B);
   assert.deepEqual(res, { ok: true, reason: '' });
   assert.deepEqual(calls, [b]);
-  assert.deepEqual(state.list, [a]); // 只删了目标，列表即时更新
+  assert.deepEqual(state.pushed, [a]); // 只删了目标，列表即时更新
+});
+
+test('deleteNativeFavorite also accepts the native list component switching to a new array without the target', async () => {
+  const a = fakeNativeSticker('img_v3_a');
+  const b = fakeNativeSticker('img_v3_b');
+  const state = {};
+  const owner = { list: [a, b], inst: { deleteSticker() { state.ownerList = [a]; return new Promise(() => {}); } } };
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps(state, owner), TARGET_B), { ok: true, reason: '' });
+});
+
+test('deleteNativeFavorite times out from the call even if the native promise never settles, and swallows late rejections', async () => {
+  const b = fakeNativeSticker('img_v3_b');
+  const state = {};
+  let reject;
+  const owner = { list: [b], inst: { deleteSticker() { return new Promise((_, rj) => { reject = rj; }); } } };
+  const res = await SHL.deleteNativeFavorite(favDeps(state, owner), TARGET_B);
+  assert.deepEqual(res, { ok: false, reason: 'not_confirmed' });
+  assert.equal(state.waits, 5); // 500 ms / 100 ms，从调用起计时
+  reject(new Error('late'));
+  await new Promise((r) => setImmediate(r)); // 迟到的拒绝不会成为未处理的 rejection
+});
+
+test('deleteNativeFavorite never trusts lists from before the call', async () => {
+  const b = fakeNativeSticker('img_v3_b');
+  const noopOwner = () => ({ list: [b], inst: { deleteSticker() { return Promise.resolve(); } } });
+  // 调用前已有一份不含目标的旧推送 / 缓存，调用后没有新推送：不算成功
+  const stalePush = { seq: 3, pushed: [] };
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps(stalePush, noopOwner()), TARGET_B), { ok: false, reason: 'not_confirmed' });
+  // 原生列表组件的数组没换（旧缓存不变）：不算成功
+  const sameList = {};
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps(sameList, noopOwner()), TARGET_B), { ok: false, reason: 'not_confirmed' });
+  // 调用后来了新推送但仍含目标（别的变化）：继续等，最终未确认
+  const owner = noopOwner();
+  const unrelated = {};
+  owner.inst.deleteSticker = () => { unrelated.seq = 1; unrelated.pushed = [b]; return Promise.resolve(); };
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps(unrelated, owner), TARGET_B), { ok: false, reason: 'not_confirmed' });
 });
 
 test('deleteNativeFavorite never calls delete without an exact target and reports failures for the fallback', async () => {
@@ -5117,25 +5159,21 @@ test('deleteNativeFavorite never calls delete without an exact target and report
   let called = 0;
   const owner = { list: [a], inst: { deleteSticker() { called++; return Promise.resolve(); } } };
   // 找不到原生列表组件
-  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps({ list: [a] }, null), { key: 'img_v3_a', stickerId: 's-img_v3_a' }),
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps({}, null), { key: 'img_v3_a', stickerId: 's-img_v3_a' }),
     { ok: false, reason: 'no_owner' });
   // 列表里没有对应的这一张：不调用删除
-  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps({ list: [a] }, owner), { key: 'img_v3_x', stickerId: 's-img_v3_x' }),
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps({}, owner), { key: 'img_v3_x', stickerId: 's-img_v3_x' }),
     { ok: false, reason: 'not_found' });
   assert.equal(called, 0);
-  // 调用了但飞书没有确认（内部吞掉错误，列表里仍在）
-  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps({ list: [a] }, owner), { key: 'img_v3_a', stickerId: 's-img_v3_a' }),
-    { ok: false, reason: 'not_confirmed' });
-  assert.equal(called, 1);
-  // 调用抛错
+  // 调用同步抛错
   const throwing = { list: [a], inst: { deleteSticker() { throw new Error('x'); } } };
-  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps({ list: [a] }, throwing), { key: 'img_v3_a', stickerId: 's-img_v3_a' }),
+  assert.deepEqual(await SHL.deleteNativeFavorite(favDeps({}, throwing), { key: 'img_v3_a', stickerId: 's-img_v3_a' }),
     { ok: false, reason: 'call_failed' });
   Object.keys(SHL.FAVORITE_DELETE_REASONS).forEach((k) => assert.ok(SHL.FAVORITE_DELETE_REASONS[k]));
 });
 
 test('favorites shown after a native change follow the pushed list, not the stale cached one', () => {
-  // 1.8.7 实机探测：删除后原生面板外层缓存的列表仍是删除前的 11 张，派发的新列表是 10 张
+  // 实机探测：增删后原生面板外层缓存的列表落后一拍，派发的新列表才是最新的
   const stale = [fakeNativeSticker('img_v3_new'), fakeNativeSticker('img_v3_a')];
   const pushed = [fakeNativeSticker('img_v3_a')];
   const store = fakeStore();
