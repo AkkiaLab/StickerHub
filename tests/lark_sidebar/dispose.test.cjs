@@ -349,6 +349,48 @@ test('a new version that fails to start is marked failed and the previous versio
   assert.deepEqual(env.counts(), ZERO);
 });
 
+test('remote to remote: a failing newer version keeps the previous remote version running', async () => {
+  const env = browserEnv(settingsStorage());
+  SHL.stickerhubLarkLoad(env.win, env.doc);
+  env.runFrames();
+  serve(env, '99.0.0', sidebarAs('99.0.0'));
+  env.fire(HOT_FIRST_CHECK_MS);
+  await flush();
+  const remote = env.win.__STICKERHUB_LARK__;
+  assert.equal(remote.version, '99.0.0');
+  // 由热更新版本 99.0.0 切到 99.0.1，后者加载即抛错
+  serve(env, '99.0.1', sidebarAs('99.0.1', 'throw new TypeError("broken at load");'));
+  const errors = await quietly(async () => {
+    env.fire(HOT_FIRST_CHECK_MS);
+    await flush();
+  });
+  assert.equal(errors.length, 1);
+  // 当前页恢复切换前的可用版本（远程 99.0.0，重新启动的新实例），不是内置版本
+  const inst = env.win.__STICKERHUB_LARK__;
+  assert.equal(inst.version, '99.0.0');
+  assert.notEqual(inst, remote);
+  const loader = env.win.__STICKERHUB_LARK_LOADER__;
+  assert.equal(loader.source, 'remote');
+  assert.equal(loader.running, '99.0.0');
+  assert.equal(loader.swapFailed, '99.0.1');
+  assert.match(SHL.hotStatusText(loader), /热更新版本 v99\.0\.0.*v99\.0\.1 切换失败/);
+  const stored = JSON.parse(env.win.localStorage.getItem(SHL.STORAGE_KEYS.hot));
+  assert.equal(stored.source, undefined);
+  assert.equal(stored.failed.version, '99.0.1');
+  env.runFrames();
+  assert.deepEqual(env.counts(), SWITCHED_INSTANCE);
+  assert.equal(toastText(env), 'StickerHub v99.0.1 启动失败，已继续使用 v99.0.0');
+  // 下次打开飞书：缓存只剩失败记录，内置 Loader 按原规则回退内置版本
+  const again = browserEnv(Object.fromEntries(env.win.localStorage.data));
+  SHL.stickerhubLarkLoad(again.win, again.doc);
+  assert.equal(again.win.__STICKERHUB_LARK_LOADER__.source, 'bundled');
+  assert.equal(again.win.__STICKERHUB_LARK_LOADER__.reason, 'failed_before');
+  assert.equal(again.win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
+  again.win.__STICKERHUB_LARK__.dispose();
+  inst.dispose();
+  assert.deepEqual(env.counts(), ZERO);
+});
+
 test('a new version that throws during its first mount is rolled back cleanly', async () => {
   const env = browserEnv(settingsStorage());
   SHL.stickerhubLarkLoad(env.win, env.doc);
@@ -396,6 +438,68 @@ test('an in-flight request is aborted on dispose and its callbacks never run', a
   env.win.__STICKERHUB_LARK__.dispose();
   assert.equal(env.aborted.length, 1);
   assert.equal(env.requests[0].init.signal.aborted, true);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('dispose while the response body is still being read aborts it and drops every callback', async () => {
+  const env = browserEnv(settingsStorage());
+  SHL.stickerhubLarkLoad(env.win, env.doc);
+  env.runFrames();
+  // 元信息响应头已到，正文迟迟未到
+  let resolveBody;
+  env.routes[HOT_SERVER + '/api/lark-sidebar/hot'] = () => ({
+    ok: true, status: 200, json: () => new Promise((r) => { resolveBody = r; }),
+  });
+  env.routes[HOT_SERVER + '/api/lark-sidebar/sidebar.js'] = () => ({ ok: true, status: 200, text: async () => sidebarAs('99.0.0') });
+  env.fire(HOT_FIRST_CHECK_MS);
+  await flush();
+  assert.equal(typeof resolveBody, 'function');
+  env.win.__STICKERHUB_LARK__.dispose();
+  assert.equal(env.requests[0].init.signal.aborted, true);
+  const source = sidebarAs('99.0.0');
+  resolveBody({ protocol: 1, version: '99.0.0', size: Buffer.byteLength(source, 'utf8') });
+  await flush();
+  // 旧实例的回调没有继续：没有下载脚本、没有写缓存、没有启动新版本
+  assert.equal(env.requests.length, 1);
+  assert.equal(env.win.localStorage.getItem(SHL.STORAGE_KEYS.hot), null);
+  assert.equal(env.win.__STICKERHUB_LARK__, undefined);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('a request stays registered until its body is read; unread bodies are released next turn', async () => {
+  const env = browserEnv({});
+  const fx = SHL.createEffects(env.win);
+  let resolveBody;
+  env.routes['https://a.example.test/slow-body'] = () => ({
+    ok: true, status: 200, json: () => new Promise((r) => { resolveBody = r; }),
+  });
+  const resp = await fx.fetch('https://a.example.test/slow-body');
+  assert.equal(resp.status, 200);
+  let got = null;
+  resp.json().then((v) => { got = v; });
+  env.fire(0); // 正文读取已开始：下一轮不移除
+  assert.equal(fx.counts().requests, 1);
+  resolveBody({ a: 1 });
+  await flush();
+  assert.deepEqual(got, { a: 1 });
+  assert.equal(fx.counts().requests, 0);
+  // 只看状态码不读正文：下一轮移除
+  env.routes['https://a.example.test/status'] = () => ({ ok: false, status: 404 });
+  const r2 = await fx.fetch('https://a.example.test/status');
+  assert.equal(r2.ok, false);
+  assert.equal(fx.counts().requests, 1);
+  env.fire(0);
+  assert.equal(fx.counts().requests, 0);
+  assert.equal(fx.counts().timers, 0);
+  // 正文读取中卸载：中止请求，正文结果不再回调
+  const r3 = await fx.fetch('https://a.example.test/slow-body');
+  let late = 0;
+  r3.json().then(() => { late++; }, () => { late++; });
+  fx.dispose();
+  assert.equal(env.aborted.length, 1);
+  resolveBody({ b: 2 });
+  await flush();
+  assert.equal(late, 0);
   assert.deepEqual(env.counts(), ZERO);
 });
 
@@ -447,7 +551,8 @@ test('guarded promises settle before dispose and never after', async () => {
   const fx = SHL.createEffects(env.win);
   env.routes['https://a.example.test/ok'] = () => ({ ok: true });
   const got = await fx.fetch('https://a.example.test/ok');
-  assert.deepEqual(got, { ok: true });
+  assert.equal(got.ok, true);
+  env.fire(0);
   assert.equal(fx.counts().requests, 0);
   let resolveHold;
   const held = new Promise((r) => { resolveHold = r; });
@@ -462,12 +567,14 @@ test('guarded promises settle before dispose and never after', async () => {
 });
 
 test('hotSwapBlocker only allows switching when nothing is in progress', () => {
-  const idle = { disposed: false, panelOpen: false, sending: false, hotBusy: false, diagBusy: false, loginBusy: false };
+  const idle = {
+    disposed: false, panelOpen: false, sending: false, hotBusy: false, diagBusy: false, loginBusy: false, recentBusy: false,
+  };
   assert.equal(SHL.hotSwapBlocker(idle), '');
   assert.equal(SHL.hotSwapBlocker(null), 'disposed');
   for (const [k, reason] of [
     ['disposed', 'disposed'], ['panelOpen', 'panel_open'], ['sending', 'sending'],
-    ['hotBusy', 'hot_busy'], ['diagBusy', 'diag_busy'], ['loginBusy', 'login_busy'],
+    ['hotBusy', 'hot_busy'], ['diagBusy', 'diag_busy'], ['loginBusy', 'login_busy'], ['recentBusy', 'recent_busy'],
   ]) {
     assert.equal(SHL.hotSwapBlocker(Object.assign({}, idle, { [k]: true })), reason);
   }

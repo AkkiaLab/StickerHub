@@ -1552,7 +1552,7 @@ test('settings change flushes with the old credential before revoking it and nev
   assert.ok(!apply.includes('removeItem(LS_RECENT)') && !apply.includes('migrateRecentStore(null)'));
   const revoke = /function revokeOwnToken\(server, token\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(revoke.indexOf('waitRecentFlush(token)') !== -1);
-  assert.ok(revoke.indexOf('waitRecentFlush(token)') < revoke.indexOf('win.fetch(urls.logout'));
+  assert.ok(revoke.indexOf('waitRecentFlush(token)') < revoke.indexOf('fx.fetch(urls.logout'));
   // 打开面板与同步贴纸包后节流拉取，本机操作后稍后上传
   assert.ok(/syncPacks\(false\);\n {4}maybeSyncRecent\(\);/.test(js));
   const record = /function recordRecent\(op\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];

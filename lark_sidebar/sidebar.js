@@ -3088,6 +3088,34 @@ var SHL = (function () {
       });
     }
 
+    /*
+     * 响应头到达后请求仍保持登记（可中止）：正文读取结束才移除。调用方在同一轮事件循环内没有读取正文
+     * （如只看状态码）时，下一轮移除。正文读取方法同样经 guard，卸载后不再结算。
+     */
+    function wrapResponse(resp, done) {
+      var reading = false;
+      var out = {
+        ok: resp.ok, status: resp.status, statusText: resp.statusText, headers: resp.headers,
+        url: resp.url, redirected: resp.redirected, type: resp.type,
+      };
+      ['json', 'text', 'blob', 'arrayBuffer'].forEach(function (m) {
+        out[m] = function () {
+          reading = true;
+          var r;
+          try { r = Promise.resolve(resp[m]()); } catch (e) { r = Promise.reject(e); }
+          r.then(done, done);
+          return guard(r);
+        };
+      });
+      var rec = { kind: 'timeout', id: null };
+      rec.id = win.setTimeout(function () {
+        drop(timers, rec);
+        if (!reading) done();
+      }, 0);
+      timers.push(rec);
+      return out;
+    }
+
     function captureOf(opts) {
       return Boolean(opts === true || (opts && typeof opts === 'object' && opts.capture));
     }
@@ -3161,7 +3189,7 @@ var SHL = (function () {
         return node;
       },
 
-      // 可中止的请求：卸载时中止并丢弃结果
+      // 可中止的请求：卸载时中止（含正文读取阶段）并丢弃结果
       fetch: function (url, init) {
         if (disposed) return new Promise(function () {});
         var ctrl = typeof win.AbortController === 'function' ? new win.AbortController() : { abort: function () {} };
@@ -3172,8 +3200,13 @@ var SHL = (function () {
         var done = function () { drop(requests, ctrl); };
         var p;
         try { p = Promise.resolve(win.fetch(url, opts)); } catch (e) { p = Promise.reject(e); }
-        p.then(done, done);
-        return guard(p);
+        return guard(p.then(function (resp) {
+          if (disposed) return resp;
+          return wrapResponse(resp, done);
+        }, function (e) {
+          done();
+          throw e;
+        }));
       },
 
       // 登记进行中的操作（发送、上传、复制图片）：busy() 为 true 时不切换版本
@@ -3225,6 +3258,7 @@ var SHL = (function () {
     if (s.hotBusy) return 'hot_busy';
     if (s.diagBusy) return 'diag_busy';
     if (s.loginBusy) return 'login_busy';
+    if (s.recentBusy) return 'recent_busy';
     return '';
   }
 
@@ -3617,7 +3651,9 @@ function stickerhubLarkBoot(win, doc, config) {
     } catch (e) { return fallback; }
   }
 
+  // 卸载后不再写本机缓存：切换版本后旧实例迟到的结果不能覆盖新版本的数据
   function save(key, value) {
+    if (fx.isDisposed()) return;
     try { win.localStorage.setItem(key, JSON.stringify(value)); } catch (e) { /* ignore */ }
   }
 
@@ -4220,7 +4256,7 @@ function stickerhubLarkBoot(win, doc, config) {
       }).then(function (source) {
         var bad = SHL.validateHotScript(source, meta, LOADER.protocol);
         if (bad) throw hotError(bad);
-        if (SHL.normalizeServer(state.settings.server) !== server) return;
+        if (SHL.normalizeServer(state.settings.server) !== server || fx.isDisposed()) return;
         try {
           win.localStorage.setItem(LS_HOT, JSON.stringify(SHL.hotStoreEntry(server, meta, source, LOADER.protocol, Date.now())));
         } catch (e) { throw hotError('storage_full'); }
@@ -4260,6 +4296,8 @@ function stickerhubLarkBoot(win, doc, config) {
       hotBusy: hot.busy,
       diagBusy: diag.busy || diag.countdown > 0,
       loginBusy: phase === 'starting' || phase === 'waiting',
+      // 最近使用有待上传或正在同步的操作：等上传完成再切换
+      recentBusy: recentTimer !== null || recentSync.state().inflight || Object.keys(recentFlushes).length > 0,
     });
   }
 
@@ -4418,7 +4456,7 @@ function stickerhubLarkBoot(win, doc, config) {
   var recentTimer = null;
 
   var recentSync = SHL.createRecentSync({
-    fetch: function (url, init) { return win.fetch(url, init); },
+    fetch: function (url, init) { return fx.fetch(url, init); },
     now: function () { return Date.now(); },
     context: function () {
       return {
@@ -4441,8 +4479,8 @@ function stickerhubLarkBoot(win, doc, config) {
   function recordRecent(op) {
     state.recentStore = SHL.recordRecentOp(state.recentStore, op, currentFp(), Date.now());
     save(LS_RECENT, state.recentStore);
-    if (recentTimer !== null) clearTimeout(recentTimer);
-    recentTimer = setTimeout(function () { recentTimer = null; recentSync.sync(); }, RECENT_PUSH_DELAY_MS);
+    fx.clear(recentTimer);
+    recentTimer = fx.timeout(function () { recentTimer = null; recentSync.sync(); }, RECENT_PUSH_DELAY_MS);
   }
 
   // 打开表情面板、同步贴纸包后：节流拉取其他设备的更新
@@ -4860,13 +4898,14 @@ function stickerhubLarkBoot(win, doc, config) {
   function waitRecentFlush(token) {
     var pending = recentFlushes[token];
     if (!pending) return Promise.resolve();
-    return Promise.race([pending, new Promise(function (resolve) { setTimeout(resolve, RECENT_FLUSH_WAIT_MS); })]);
+    return Promise.race([pending, new Promise(function (resolve) { fx.timeout(resolve, RECENT_FLUSH_WAIT_MS); })]);
   }
 
   // 放弃等待进行中的最近使用同步（其结果仍按所用凭据记录），下次触发立即重新同步
   function resetRecentSync() {
     recentSync.reset();
-    if (recentTimer !== null) { clearTimeout(recentTimer); recentTimer = null; }
+    fx.clear(recentTimer);
+    recentTimer = null;
   }
 
   // ---------------------------------------------------------------- 浏览器一键登录
