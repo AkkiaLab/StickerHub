@@ -993,6 +993,98 @@ test('deleting a favorite confirmed by the native list component updates the pan
   assert.deepEqual(env.counts(), ZERO);
 });
 
+test('the ＋ cell opens Feishu\'s own add-sticker picker under the panel, and falls back to the native ❤️ page without it', async () => {
+  const { env, panelRoot } = panelEnv();
+  // 原生 ❤️ 页的 ＋：默认还没渲染，切到原生 ❤️ 页后才出现
+  const nativeAdd = env.doc.createElement('div');
+  nativeAdd.className = 'customized-sticker-item add-sticker-btn';
+  let nativeClicks = 0;
+  nativeAdd.click = () => { nativeClicks++; };
+  let favTabShown = false;
+  let withButton = true;
+  const origQuery = panelRoot.querySelectorAll;
+  panelRoot.querySelectorAll = (sel) => (sel === SHL.NATIVE_ADD_FAVORITE_SEL ? (favTabShown && withButton ? [nativeAdd] : []) : origQuery.call(panelRoot, sel));
+
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const sidebar = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const plus = () => byClass(overlay, 'shl-add')[0];
+  // 原生 ❤️ 页已渲染（切页签由删除用例覆盖）：直接点它的 ＋
+  favTabShown = true;
+  fire(plus(), 'click');
+  await drainTimeouts(env, 200, 5);
+  assert.equal(nativeClicks, 1);
+  assert.match(overlay.className, /\bopen\b/); // 我们的面板保持打开
+  assert.match(toastText(env), /飞书弹出的窗口里选择图片/);
+  // 找不到原生 ＋：不乱点，退回切到飞书原生收藏
+  withButton = false;
+  fire(plus(), 'click');
+  await drainTimeouts(env, 200, 25);
+  assert.equal(nativeClicks, 1);
+  assert.doesNotMatch(overlay.className, /\bopen\b/);
+  assert.match(toastText(env), /＋ 添加表情/);
+
+  sidebar.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('switching to Emoji while waiting for the native ＋ cancels the add: no late ❤️ click, fallback or toast', async () => {
+  const { env, panelRoot, clicks } = nativeFixture();
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const sidebar = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const plus = () => byClass(overlay, 'shl-add')[0];
+  // 没有原生 ＋：点统一面板 ＋ 后先切到 ❤️ 等待，用户随即点顶栏 Emoji
+  fire(plus(), 'click');
+  assert.deepEqual(clicks, ['t-fav']);
+  fire(byClass(bar, 'shl-mode')[0], 'click');
+  const toastBefore = toastText(env);
+  await drainTimeouts(env, 200, 25);
+  assert.deepEqual(clicks, ['t-fav', 't-emoji']); // 最后停在 Emoji，没有迟到的 ❤️
+  assert.doesNotMatch(overlay.className, /\bopen\b/);
+  assert.equal(toastText(env), toastBefore); // 没有退路提示
+  assert.equal(JSON.parse(env.win.localStorage.getItem('stickerhub_lark_panel_tab')), 'emoji');
+
+  // 回到「表情」后还能发起新的添加；一直停在原面板时照常超时并走退路
+  fire(byClass(bar, 'shl-mode')[1], 'click');
+  clicks.length = 0;
+  fire(plus(), 'click');
+  assert.deepEqual(clicks, ['t-fav']);
+  await drainTimeouts(env, 200, 25);
+  assert.deepEqual(clicks, ['t-fav', 't-fav']);
+  assert.doesNotMatch(overlay.className, /\bopen\b/);
+  assert.match(toastText(env), /＋ 添加表情/);
+
+  sidebar.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('the delete confirmation shows the favorite with the same image chain as its cell', async () => {
+  const { env, panelRoot } = panelEnv();
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const sidebar = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
+  const cellImg = findAll(favRow.children[1], (n) => n.tagName === 'IMG')[0];
+  fire(favRow.children[1], 'contextmenu');
+  fire(byClass(overlay, 'shl-menu')[0].children[2], 'click');
+  const [box] = byClass(overlay, 'shl-confirm-img');
+  const img = findAll(box, (n) => n.tagName === 'IMG')[0];
+  assert.ok(img, '确认层有图片节点');
+  assert.ok(img.src, '确认层的图片有地址');
+  assert.equal(img.src, cellImg.src); // 与格子同一来源
+  assert.equal(img.attrs['data-shl-native-key'], 'img_v3_fav_a');
+  sidebar.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
 test('native images are borrowed from rendered native cells and native tabs are recognised inside the scroller', async () => {
   const { env, panelRoot, clicks, cellImg, cellFiber, tick } = nativeFixture();
   const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
