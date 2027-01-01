@@ -72,7 +72,7 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 | `GET /api/lark-sidebar`、`/download`、`/install.sh` | 无 | 内置的飞书侧边栏补丁包：版本与 SHA-256、补丁包下载、安装脚本；未内置时返回 404 |
 | `GET /api/lark-sidebar/hot`、`/sidebar.js` | 无 | 侧边栏热更新：元信息（热更新协议版本、版本号、`sidebar.js` 字节数与 SHA-256，不含任何 URL）与 `sidebar.js` 原文；未内置时返回 404 |
 
-「最近使用」同步（`/api/sync/recent`）：同一账号的所有设备共享一份列表，重新登录或换设备后不丢失。`POST` 请求体为 `{"used": [{"id": "12:345", "used_at": 毫秒}], "removed": [{"id": "native:<key>", "removed_at": 毫秒}]}`，`id` 为 `packId:itemId`（StickerHub 贴纸）或 `native:<飞书图片 key>`（飞书原生贴纸，可附 `width`、`height` 与 `http(s)` 预览地址）；单次最多 50 条使用、100 条移除。后端对每条记录分别保留最近一次使用与最近一次移除的时间，两者较新者决定记录是否可见（移除即墓碑），因此事件按任意顺序、重复上报结果都相同，其他设备的旧缓存合并上传时也不会把已移除的条目加回来；晚于服务端当前时间的时间戳按当前时间截断。每个账号只保留最近 40 条可见记录，墓碑保留 90 天内最近 200 条。响应为 `{"version": 1, "account": "<账号标识>", "max": 40, "server_time": 毫秒, "items": [{"id", "used_at", ...}]}`，按使用时间倒序。
+「最近使用」同步（`/api/sync/recent`）：同一账号的所有设备共享一份列表，重新登录或换设备后不丢失。`POST` 请求体为 `{"used": [{"id": "12:345", "used_at": 毫秒}], "removed": [{"id": "native:<key>", "removed_at": 毫秒}]}`，`id` 为 `packId:itemId`（StickerHub 贴纸）或 `native:<飞书图片 key>`（飞书原生贴纸，可附 `width`、`height` 与预览：png / jpeg / webp 的 base64 缩略图最长 16 KB，或最长 2048 的 `http(s)` / `blob:` 地址，其他内容一律丢弃）；单次最多 50 条使用、100 条移除，请求体受 64 KB 上限约束（侧边栏按字节分批上传）。后端对每条记录分别保留最近一次使用与最近一次移除的时间，两者较新者决定记录是否可见（移除即墓碑），因此事件按任意顺序、重复上报结果都相同，其他设备的旧缓存合并上传时也不会把已移除的条目加回来；晚于服务端当前时间的时间戳按当前时间截断。每个账号只保留最近 40 条可见记录，墓碑保留 90 天内最近 200 条。响应为 `{"version": 1, "account": "<账号标识>", "max": 40, "server_time": 毫秒, "items": [{"id", "used_at", ...}]}`，按使用时间倒序。
 
 `GET /api/sync/packs` 的响应带 `lark_sidebar.version`（后端内置的补丁版本，未内置时为 `null`），侧边栏据此提示更新。侧边栏补丁包接口不需要登录：补丁包内容与本仓库 `lark_sidebar/` 源码一致，不含后端地址、令牌等任何实例配置（后端地址由安装命令参数传入），匿名可下载才能用终端一行命令安装；这些接口按 IP 限流（热更新接口单独计数），不开放跨域。
 

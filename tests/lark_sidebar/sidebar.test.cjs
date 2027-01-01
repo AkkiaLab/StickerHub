@@ -1390,9 +1390,9 @@ test('recordRecentOp keeps timestamps strictly increasing and does not mutate in
   // 待上传操作数量有上限，只保留最新的
   let big = SHL.migrateRecentStore(null);
   for (let i = 0; i < 130; i++) big = SHL.recordRecentOp(big, { op: 'remove', id: '9:' + i }, RS, RFP, 1000);
-  assert.equal(big.pending.length, 100);
-  assert.equal(big.pending[0].id, '9:30');
-  assert.equal(SHL.recordRecentOp(big, { op: 'remove', id: '../x' }, RS, RFP, 1).pending.length, 100);
+  assert.equal(big.pending.length, 60);
+  assert.equal(big.pending[0].id, '9:70');
+  assert.equal(SHL.recordRecentOp(big, { op: 'remove', id: '../x' }, RS, RFP, 1).pending.length, 60);
 });
 
 test('resolveRecent restores native entries alongside synced stickers and skips missing ones', () => {
@@ -1528,6 +1528,22 @@ test('recentOpsToSend batches oldest operations first', () => {
   assert.equal(batch[0].id, '1:0');
   assert.deepEqual(SHL.recentOpsToSend(store, 'https://b.example.test', RFP), []);
   assert.deepEqual(SHL.recentOpsToSend(null, RS, RFP), []);
+});
+
+test('recentOpsToSend keeps each request within the byte budget for native thumbnails', () => {
+  const thumb = 'data:image/webp;base64,' + 'A'.repeat(16384 - 23);
+  assert.equal(SHL.nativeRecent({ key: 'img_v3_t', preview: thumb }).preview, thumb);
+  let store = SHL.migrateRecentStore(null);
+  for (let i = 0; i < 8; i++) store = SHL.recordRecentOp(store, { op: 'use', entry: { key: 'img_v3_t' + i, preview: thumb } }, RS, RFP, 1000 + i);
+  store = SHL.recordRecentOp(store, { op: 'remove', id: '1:1' }, RS, RFP, 2000);
+  const batch = SHL.recentOpsToSend(store, RS, RFP);
+  assert.equal(batch.length, 3);
+  const bytes = Buffer.byteLength(JSON.stringify(SHL.recentRequestBody(batch)));
+  assert.ok(bytes <= SHL.RECENT_SYNC_BYTES && bytes < 64 * 1024, String(bytes));
+  // 待上传操作数量有上限（本机存储空间有限）
+  let big = SHL.migrateRecentStore(null);
+  for (let i = 0; i < 80; i++) big = SHL.recordRecentOp(big, { op: 'use', entry: '2:' + i }, RS, RFP, 1000 + i);
+  assert.equal(big.pending.length, 60);
 });
 
 function recentSyncHarness(responses) {
@@ -1931,8 +1947,9 @@ test('native recent keeps a small self-contained thumbnail so the preview surviv
   assert.equal(SHL.nativeRecent({ key: REAL_KEY, preview: THUMB }).preview, THUMB);
   assert.equal(SHL.nativeRecent({ key: REAL_KEY, preview: 'data:image/gif;base64,AAAA' }).preview, '');
   // 新记录覆盖同 key 的旧记录（旧的 blob: 预览被刷新）
-  const list = SHL.pushRecentEntry([{ kind: 'native', key: REAL_KEY, width: 0, height: 0, preview: 'blob:file:///old' }], entry);
-  assert.deepEqual(list.map((e) => e.preview), [THUMB]);
+  let store = SHL.recordRecentOp(SHL.migrateRecentStore(null), { op: 'use', entry: { kind: 'native', key: REAL_KEY, width: 0, height: 0, preview: 'blob:file:///old' } }, RS, RFP, 1000);
+  store = SHL.recordRecentOp(store, { op: 'use', entry }, RS, RFP, 2000);
+  assert.deepEqual(SHL.recentView(store, RS, RFP).map((e) => e.preview), [THUMB]);
 });
 
 test('nativeThumbnail scales the loaded cell image down and rejects tainted or unloaded images', () => {

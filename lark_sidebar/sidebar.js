@@ -548,8 +548,10 @@ var SHL = (function () {
    * 其他设备的旧缓存合并上传时不会把已移除的条目加回来。后端不可达时照常读写本机缓存，恢复后再补传。
    */
   var RECENT_STORE_VERSION = 2;
-  var RECENT_SYNC_BATCH = 20; // 单次请求的操作数：原生贴纸带预览地址，保证请求体远小于后端 64 KB 上限
-  var RECENT_PENDING_MAX = 100;
+  var RECENT_SYNC_BATCH = 20; // 单次请求最多的操作数
+  // 单次请求体的字节预算：原生贴纸可能带最长 16 KB 的缩略图，按字节分批，保证不超过后端 64 KB 的请求体上限
+  var RECENT_SYNC_BYTES = 56 * 1024;
+  var RECENT_PENDING_MAX = 60;
   // 旧版本（只存在本机、没有时间戳）的记录迁移时使用极早的时间戳：保持原有顺序，
   // 排在任何真实使用之后，也不会盖过其他设备已经同步的移除
   var RECENT_LEGACY_AT_BASE = 1000000;
@@ -689,14 +691,28 @@ var SHL = (function () {
     };
   }
 
-  // 本次要上传的一批操作（按时间先后，最多 RECENT_SYNC_BATCH 条）；没有时返回空数组（改为只读取）
+  function utf8Length(text) {
+    if (typeof TextEncoder === 'function') return new TextEncoder().encode(text).length;
+    return text.length * 3;
+  }
+
+  // 本次要上传的一批操作（按时间先后，最多 RECENT_SYNC_BATCH 条、请求体不超过 RECENT_SYNC_BYTES）；
+  // 没有时返回空数组（改为只读取）。第一条总会带上：单条操作远小于字节预算。
   function recentOpsToSend(store, server, fp) {
     if (!store || !fp || store.server !== server) return [];
     var owners = recentSendOwners(store, fp);
-    return store.pending
+    var sorted = store.pending
       .filter(function (x) { return owners.indexOf(x.owner) !== -1; })
-      .sort(function (a, b) { return a.at - b.at; })
-      .slice(0, RECENT_SYNC_BATCH);
+      .sort(function (a, b) { return a.at - b.at; });
+    var batch = [];
+    var bytes = 32; // {"used":[],"removed":[]}
+    for (var i = 0; i < sorted.length && batch.length < RECENT_SYNC_BATCH; i++) {
+      var size = utf8Length(JSON.stringify(recentRequestBody([sorted[i]]))) - 24;
+      if (batch.length && bytes + size > RECENT_SYNC_BYTES) break;
+      batch.push(sorted[i]);
+      bytes += size + 1;
+    }
+    return batch;
   }
 
   function recentRequestBody(ops) {
@@ -3200,6 +3216,7 @@ var SHL = (function () {
     parseRecentResponse: parseRecentResponse,
     applyRecentResponse: applyRecentResponse,
     recentSyncUrl: recentSyncUrl,
+    RECENT_SYNC_BYTES: RECENT_SYNC_BYTES,
     createRecentSync: createRecentSync,
     closeAfterSendEnabled: closeAfterSendEnabled,
     STORAGE_KEYS: STORAGE_KEYS,

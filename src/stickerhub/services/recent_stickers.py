@@ -28,13 +28,17 @@ RECENT_MAX = 40
 TOMBSTONE_MAX = 200
 TOMBSTONE_TTL_MS = 90 * 24 * 3600 * 1000
 NATIVE_PREFIX = "native:"
-PREVIEW_MAX_LENGTH = 2048
+# 与侧边栏一致：http(s) / blob: 预览地址最长 2048；原生贴纸的持久缩略图（data:image base64）最长 16 KB
+URL_PREVIEW_MAX_LENGTH = 2048
+PREVIEW_MAX_LENGTH = 16384
 DIMENSION_MAX = 10000
 
 RECENT_ENTRY_ID_PATTERN = r"^(?:[0-9]{1,18}:[0-9]{1,18}|native:[A-Za-z0-9_-]{1,128})$"
 _ENTRY_ID_RE = re.compile(RECENT_ENTRY_ID_PATTERN)
-# 与侧边栏 safePreview 一致：只保存 http(s) / blob: 预览地址
-_PREVIEW_RE = re.compile(r"^(?:https?:|blob:)", re.IGNORECASE)
+# 与侧边栏 nativePreview（safeThumb || safePreview）一致：只保存 png / jpeg / webp 的 base64 缩略图，
+# 或 http(s) / blob: 地址；svg 等可含脚本的 data: 内容一律不保存
+_URL_PREVIEW_RE = re.compile(r"^(?:https?:|blob:)", re.IGNORECASE)
+_THUMB_PREVIEW_RE = re.compile(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$")
 
 
 def is_valid_entry_id(entry_id: str) -> bool:
@@ -42,10 +46,12 @@ def is_valid_entry_id(entry_id: str) -> bool:
 
 
 def _safe_preview(url: str) -> str:
+    if len(url) <= PREVIEW_MAX_LENGTH and _THUMB_PREVIEW_RE.fullmatch(url):
+        return url
     value = url.strip()
-    if len(value) > PREVIEW_MAX_LENGTH or not _PREVIEW_RE.match(value):
-        return ""
-    return value
+    if len(value) <= URL_PREVIEW_MAX_LENGTH and _URL_PREVIEW_RE.match(value):
+        return value
+    return ""
 
 
 def _dimension(value: int) -> int:

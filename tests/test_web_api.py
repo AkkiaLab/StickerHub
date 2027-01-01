@@ -1124,7 +1124,7 @@ def test_recent_sync_requires_sync_token(tmp_path: Path) -> None:
         {"used": [{"id": "native:bad key", "used_at": 1}]},
         {"used": [{"id": "1:10", "used_at": 0}]},
         {"used": [{"id": "1:10", "used_at": 2**53}]},
-        {"used": [{"id": "native:k", "used_at": 1, "preview": "x" * 2049}]},
+        {"used": [{"id": "native:k", "used_at": 1, "preview": "x" * 16385}]},
         {"used": [{"id": "native:k", "used_at": 1, "width": -1}]},
         {"removed": [{"id": "1:10", "removed_at": -5}]},
         {"used": [{"id": f"1:{i}", "used_at": 1} for i in range(51)]},
@@ -1138,6 +1138,24 @@ def test_recent_sync_rejects_invalid_body(tmp_path: Path, body: dict[str, object
     resp = sidebar.post("/api/sync/recent", json=body, headers=headers)
     assert resp.status_code == 422
     assert sidebar.get("/api/sync/recent", headers=headers).json()["items"] == []
+
+
+def test_recent_sync_accepts_native_thumbnail_within_body_limit(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    _register(env.client)
+    sidebar, headers = _sidebar(env, _sync_token(env))
+    now = env.recents.now_ms()
+    # 侧边栏按字节分批：3 条最长 16 KB 的缩略图仍在 64 KB 请求体上限之内
+    thumb = "data:image/webp;base64," + "A" * (16384 - 23)
+    used = [
+        {"id": f"native:img_v3_fake_{i}", "used_at": now - i, "preview": thumb} for i in range(3)
+    ]
+    resp = sidebar.post("/api/sync/recent", json={"used": used}, headers=headers)
+    assert resp.status_code == 200, resp.text
+    assert [i["preview"] for i in resp.json()["items"]] == [thumb] * 3
+    # 超出请求体上限时整体拒绝
+    used.append({"id": "native:img_v3_fake_9", "used_at": now, "preview": thumb})
+    assert sidebar.post("/api/sync/recent", json={"used": used}, headers=headers).status_code == 413
 
 
 def test_recent_sync_rate_limited_by_sync_token(tmp_path: Path) -> None:

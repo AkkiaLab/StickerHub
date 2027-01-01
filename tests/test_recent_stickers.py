@@ -159,6 +159,27 @@ def test_native_fields_kept_and_sanitized(tmp_path: Path) -> None:
     assert result[0].preview == "https://cdn.example.test/fake.png" and result[0].width == 240
 
 
+def test_native_thumbnail_preview_rules(tmp_path: Path) -> None:
+    service, alice, _ = _service(tmp_path)
+    thumb = "data:image/webp;base64,UklGRg=="
+    cases = {
+        "native:img_v3_a": (thumb, thumb),
+        "native:img_v3_b": ("data:image/png;base64," + "A" * (16384 - 22), None),
+        "native:img_v3_c": ("data:image/png;base64," + "A" * 16384, ""),
+        "native:img_v3_d": ("data:image/svg+xml;base64,PHN2Zz4=", ""),
+        "native:img_v3_e": ("data:text/html;base64,AAAA", ""),
+        "native:img_v3_f": ("data:image/png,<svg>", ""),
+        "native:img_v3_g": ("https://cdn.example.test/" + "a" * 2100, ""),
+    }
+    uses = [
+        _use(entry_id, NOW_MS - i, preview=preview)
+        for i, (entry_id, (preview, _)) in enumerate(cases.items())
+    ]
+    result = {e.entry_id: e.preview for e in _merge(service, alice, uses)}
+    for entry_id, (preview, expected) in cases.items():
+        assert result[entry_id] == (preview if expected is None else expected), entry_id
+
+
 def test_invalid_entry_ids_are_ignored(tmp_path: Path) -> None:
     service, alice, _ = _service(tmp_path)
     result = _merge(
