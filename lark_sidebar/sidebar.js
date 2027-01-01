@@ -659,7 +659,8 @@ var SHL = (function () {
    * 借用原生格子图片地址的协议放行规则。飞书渲染层用自己的图片协议显示贴纸（1.8.6 实机诊断：协议归类为 other，
    * 借用一次都没成功），协议名随客户端版本可能变化，因此不写死：只在飞书自己的贴纸 <img> 已用某个协议加载成功时，
    * 才在本次会话内放行这个协议（learnImageScheme）。放行结果只存在内存：借来的地址只给我们的 <img> 显示、
-   * 经登记器读取字节写入本机原图缓存，不写进最近使用记录、不同步到后端、不进诊断（诊断只报协议名）。
+   * 经登记器读取字节写入本机原图缓存，不写进最近使用记录、不随最近使用同步到后端。诊断另行原样记录格子与聊天贴纸
+   * 的图片地址（含未放行的协议，见 gifProbe / seenSrc），只上传到自己的后端。
    * 脚本类、本地文件、浏览器内部页与非图片协议一律不放行，即使飞书页面里出现。
    */
   var IMAGE_SCHEME_RE = /^([a-z][a-z0-9+.-]{0,31}):/i;
@@ -1809,8 +1810,8 @@ var SHL = (function () {
   }
 
   /*
-   * 诊断：统一面板读到的原生数据概况（只有数量与图片来源分布，不含 key、地址与包名），
-   * 用于确认 ❤️ 收藏 / 原生包是否读到、显示图来自原图还是退回了缩略图或 smallUrl。
+   * 诊断：统一面板读到的原生数据概况（数量与图片来源分布），用于确认 ❤️ 收藏 / 原生包是否读到、
+   * 显示图来自原图还是退回了缩略图或 smallUrl。extra.gif 一节原样带图片地址与 key（见 gifDataProbe）。
    */
   function summarizePanelData(favRaw, setsRaw, nativeTabs, panelTab, extra) {
     // original：有原图地址；small：只有低清 smallUrl（不使用，显示兜底或占位）；none：都没有
@@ -1847,9 +1848,6 @@ var SHL = (function () {
     return out;
   }
 
-  /*
-   * 诊断：找动图来源用的数据形态（不含 key、地址与令牌）：前几个 ❤️ 收藏的 smallUrl 形态与图片字段名。
-   */
   // 诊断：前几个收藏的原始数据（smallUrl 全文、image / origin / thumbnail 的全部字段值，含 key、crypto、type）
   function gifDataProbe(favRaw) {
     var list = Array.isArray(favRaw) ? favRaw.slice(0, 3) : [];
@@ -7627,9 +7625,9 @@ function stickerhubLarkBoot(win, doc, config) {
     box.appendChild(el('div', {
       class: 'shl-hint',
       text: '采集飞书界面结构（元素类名、位置、样式、工具栏图标、表情面板外层容器与主题色），用于适配新版飞书。只读，' +
-        '不含聊天内容、昵称、会话名、后端地址、Token 或图片地址。需要采集原生贴纸页时请用「3 秒后采集」，' +
-        '点击后立即切到飞书原生贴纸 Tab。另含渲染层能力探测（CSP、本地存储容量、外链相关接口名）与原生贴纸的' +
-        '组件结构摘要（只有字段名与长度，不含贴纸 key 与图片地址）；原生贴纸没有记进「最近」时，先在原生面板点一次贴纸再采集。',
+        '不含聊天内容、昵称、会话名、后端地址或 Token；贴纸的图片地址与图片 key 按排查需要原样采集。需要采集原生贴纸页时请用' +
+        '「3 秒后采集」，点击后立即切到飞书原生贴纸 Tab。另含渲染层能力探测（CSP、本地存储容量、外链相关接口名）与原生贴纸的' +
+        '组件结构摘要；原生贴纸没有记进「最近」时，先在原生面板点一次贴纸再采集。',
     }));
     var delayBtn = el('button', { class: 'shl-primary', onclick: function () { runDiagnostics(3); } });
     var nowBtn = el('button', { text: '立即采集并复制', onclick: function () { runDiagnostics(0); } });
@@ -7945,7 +7943,7 @@ function stickerhubLarkBoot(win, doc, config) {
         harvest: {
           cells: harvest.cells, captured: harvest.captured, borrowed: Object.keys(harvest.srcByKey).length,
           icons: Object.keys(harvest.icons).length,
-          // 只报协议名与计数，不报地址与 key
+          // harvest 只汇总协议名与计数；图片地址与 key 原样记录在 gif 一节
           schemes: harvest.schemes.slice(), borrowedAnim: Object.keys(harvest.srcByKey).filter(function (k) {
             return harvest.srcByKey[k].anim;
           }).length,
