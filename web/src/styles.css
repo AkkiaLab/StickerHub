@@ -640,3 +640,36 @@ a.btn {
 .page > p {
   margin: 0;
 }
+
+/* ---- 浏览器一键登录确认页与设备列表 ---- */
+.user-code {
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: 0.12em;
+}
+
+.card-warn-text {
+  margin: 16px 0;
+  padding: 10px 12px;
+  border-radius: 6px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn);
+}
+
+.device-list {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.device-list th,
+.device-list td {
+  padding: 8px 6px;
+  text-align: left;
+  border-bottom: 1px solid var(--border);
+  vertical-align: middle;
+}
+
+.device-list th {
+  color: var(--muted);
+  font-weight: normal;
+}

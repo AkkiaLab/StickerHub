@@ -207,11 +207,15 @@ def test_login_rate_limited(tmp_path: Path) -> None:
 def test_cross_site_writes_are_rejected(tmp_path: Path) -> None:
     env = _build(tmp_path)
     _register(env.client)
-    evil = env.client.post("/api/sync-token", headers={"Origin": "https://evil.example.test"})
+    evil = env.client.post(
+        "/api/sync-tokens", json={}, headers={"Origin": "https://evil.example.test"}
+    )
     assert evil.status_code == 403
-    fetch_meta = env.client.post("/api/sync-token", headers={"Sec-Fetch-Site": "cross-site"})
+    fetch_meta = env.client.post(
+        "/api/sync-tokens", json={}, headers={"Sec-Fetch-Site": "cross-site"}
+    )
     assert fetch_meta.status_code == 403
-    same = env.client.post("/api/sync-token", headers={"Origin": BASE_URL})
+    same = env.client.post("/api/sync-tokens", json={}, headers={"Origin": BASE_URL})
     assert same.status_code == 201
 
 
@@ -231,8 +235,12 @@ def test_management_requires_session(tmp_path: Path) -> None:
         ("get", "/api/packs"),
         ("get", "/api/packs/1"),
         ("post", "/api/telegram/bind-code"),
-        ("get", "/api/sync-token"),
-        ("post", "/api/sync-token"),
+        ("get", "/api/sync-tokens"),
+        ("post", "/api/sync-tokens"),
+        ("delete", "/api/sync-tokens/1"),
+        ("post", "/api/auth/device/lookup"),
+        ("post", "/api/auth/device/approve"),
+        ("post", "/api/auth/device/deny"),
     ]:
         assert getattr(env.client, method)(path).status_code == 401, path
 
@@ -296,10 +304,11 @@ def test_sync_token_and_sidebar_sync(tmp_path: Path) -> None:
     env.client.patch(f"/api/packs/{disabled}", json={"is_enabled": False})
     env.client.patch(f"/api/packs/{enabled}/items/{items[0]}", json={"is_disabled": True})
 
-    assert env.client.get("/api/sync-token").json() == {"token": None}
-    issued = env.client.post("/api/sync-token").json()
+    assert env.client.get("/api/sync-tokens").json() == {"tokens": [], "max": 20}
+    issued = env.client.post("/api/sync-tokens", json={"label": "办公室 Mac"}).json()
     token = issued["plaintext"]
-    assert token not in str(env.client.get("/api/sync-token").json())
+    assert issued["token"]["label"] == "办公室 Mac" and issued["token"]["source"] == "manual"
+    assert token not in str(env.client.get("/api/sync-tokens").json())
 
     sync = TestClient(env.client.app, base_url=BASE_URL)
     assert sync.get("/api/sync/packs").status_code == 401
@@ -325,11 +334,19 @@ def test_sync_token_and_sidebar_sync(tmp_path: Path) -> None:
     # Sync Token 不能访问管理接口
     assert sync.get("/api/packs", headers={"Authorization": f"Bearer {token}"}).status_code == 401
 
-    env.client.post("/api/sync-token")  # 轮换
-    rotated = sync.get("/api/sync/packs", headers={"Authorization": f"Bearer {token}"})
-    assert rotated.status_code == 401
-    env.client.delete("/api/sync-token")
-    assert env.client.delete("/api/sync-token").status_code == 404
+    # 再签发一台设备不影响已有设备；按设备吊销只影响被吊销的那台
+    second = env.client.post("/api/sync-tokens", json={}).json()
+    assert sync.get("/api/sync/packs", headers={"Authorization": f"Bearer {token}"}).is_success
+    listed = env.client.get("/api/sync-tokens").json()["tokens"]
+    assert [t["id"] for t in listed] == [second["token"]["id"], issued["token"]["id"]]
+    assert listed[1]["last_used_at"] is not None
+    first_id = issued["token"]["id"]
+    assert env.client.delete(f"/api/sync-tokens/{first_id}").status_code == 204
+    revoked = sync.get("/api/sync/packs", headers={"Authorization": f"Bearer {token}"})
+    assert revoked.status_code == 401
+    still = sync.get("/api/sync/packs", headers={"Authorization": f"Bearer {second['plaintext']}"})
+    assert still.status_code == 200
+    assert env.client.delete(f"/api/sync-tokens/{first_id}").status_code == 404
 
 
 def test_cors_only_for_allowed_origin_on_sync_paths(tmp_path: Path) -> None:
@@ -646,7 +663,7 @@ def test_sync_packs_reports_bundled_sidebar_version(tmp_path: Path) -> None:
     bundle = _bundle(tmp_path)
     env = _build(tmp_path, lark_sidebar=bundle)
     _register(env.client)
-    token = env.client.post("/api/sync-token").json()["plaintext"]
+    token = _sync_token(env)
     body = env.client.get("/api/sync/packs", headers={"Authorization": f"Bearer {token}"}).json()
     assert body["lark_sidebar"] == {"version": bundle.version}
 
@@ -710,7 +727,7 @@ def test_lark_sidebar_download_rate_limited(tmp_path: Path) -> None:
 
 
 def _sync_token(env: Env) -> str:
-    return str(env.client.post("/api/sync-token").json()["plaintext"])
+    return str(env.client.post("/api/sync-tokens", json={}).json()["plaintext"])
 
 
 def _item_key(env: Env, item_id: int) -> str | None:
@@ -832,3 +849,160 @@ def test_oversized_bearer_sync_write_still_rejected(tmp_path: Path) -> None:
         headers={"Authorization": "Bearer fake", "Content-Type": "application/json"},
     )
     assert resp.status_code == 413
+
+
+# ---- 浏览器一键登录（Device Flow） ----
+
+
+def _device_start(sidebar: TestClient, label: str = "飞书侧边栏 · macOS") -> dict[str, object]:
+    # 模拟飞书 file:// 页面：Origin 为 null，不带 Cookie
+    resp = sidebar.post(
+        "/api/auth/device/start", json={"client_label": label}, headers={"Origin": "null"}
+    )
+    assert resp.status_code == 200, resp.text
+    return dict(resp.json())
+
+
+def _device_poll(sidebar: TestClient, device_code: object) -> dict[str, object]:
+    resp = sidebar.post(
+        "/api/auth/device/poll", json={"device_code": device_code}, headers={"Origin": "null"}
+    )
+    assert resp.status_code == 200, resp.text
+    return dict(resp.json())
+
+
+def _fast_poll_env(tmp_path: Path, limits: RateLimits | None = None) -> Env:
+    env = _build(tmp_path, limits=limits)
+    env.auth._device_poll_interval = 0  # pylint: disable=protected-access
+    return env
+
+
+def test_device_flow_end_to_end(tmp_path: Path) -> None:
+    env = _fast_poll_env(tmp_path)
+    _register(env.client)
+    sidebar = TestClient(env.client.app, base_url=BASE_URL)
+
+    started = _device_start(sidebar)
+    user_code = str(started["user_code"])
+    assert started["verification_uri"] == f"{BASE_URL}/#/device"
+    assert started["verification_uri_complete"] == f"{BASE_URL}/#/device?code={user_code}"
+    assert started["expires_in"] == 300 and started["interval"] == 0
+    # 高熵设备码不进入任何 URL
+    assert str(started["device_code"]) not in str(started["verification_uri_complete"])
+    assert _device_poll(sidebar, started["device_code"]) == {"status": "pending"}
+
+    lookup = env.client.post("/api/auth/device/lookup", json={"user_code": user_code.lower()})
+    assert lookup.json() == {"client_label": "飞书侧边栏 · macOS"}
+    approve = env.client.post(
+        "/api/auth/device/approve",
+        json={"user_code": user_code, "label": "办公室 Mac"},
+        headers={"Origin": BASE_URL},
+    )
+    assert approve.status_code == 200 and approve.json() == {"status": "approved"}
+
+    done = _device_poll(sidebar, started["device_code"])
+    assert done["status"] == "approved"
+    token = str(done["sync_token"])
+    device = dict(done["device"])  # type: ignore[call-overload]
+    assert device["label"] == "办公室 Mac" and device["source"] == "device"
+    assert token not in str(device)
+    assert _device_poll(sidebar, started["device_code"]) == {"status": "expired"}
+
+    headers = {"Authorization": f"Bearer {token}"}
+    assert sidebar.get("/api/sync/packs", headers=headers).status_code == 200
+    me = sidebar.get("/api/sync/me", headers=headers).json()
+    assert me["user"] == {"username": "alice"} and me["device"]["id"] == device["id"]
+    listed = env.client.get("/api/sync-tokens").json()["tokens"]
+    assert [t["label"] for t in listed] == ["办公室 Mac"]
+
+    # 侧边栏「退出登录」只吊销自己
+    other = _sync_token(env)
+    assert sidebar.delete("/api/sync/token", headers=headers).status_code == 204
+    assert sidebar.get("/api/sync/packs", headers=headers).status_code == 401
+    other_headers = {"Authorization": f"Bearer {other}"}
+    assert sidebar.get("/api/sync/packs", headers=other_headers).status_code == 200
+
+
+def test_device_flow_deny_and_invalid_codes(tmp_path: Path) -> None:
+    env = _fast_poll_env(tmp_path)
+    _register(env.client)
+    sidebar = TestClient(env.client.app, base_url=BASE_URL)
+    started = _device_start(sidebar)
+
+    for path in ("/api/auth/device/lookup", "/api/auth/device/approve", "/api/auth/device/deny"):
+        resp = env.client.post(path, json={"user_code": "ABCD-EFGH"})
+        assert resp.status_code == 404, path
+    deny = env.client.post("/api/auth/device/deny", json={"user_code": started["user_code"]})
+    assert deny.json() == {"status": "denied"}
+    assert _device_poll(sidebar, started["device_code"]) == {"status": "denied"}
+    assert _device_poll(sidebar, "unknown") == {"status": "expired"}
+    bad = sidebar.post("/api/auth/device/poll", json={"device_code": ""})
+    assert bad.status_code == 422
+
+
+def test_device_flow_browser_side_requires_session_and_origin(tmp_path: Path) -> None:
+    env = _fast_poll_env(tmp_path)
+    sidebar = TestClient(env.client.app, base_url=BASE_URL)
+    started = _device_start(sidebar)
+    body = {"user_code": started["user_code"]}
+
+    # 未登录不能批准（与 test_management_requires_session 互补：这里带了合法确认码）
+    assert sidebar.post("/api/auth/device/approve", json=body).status_code == 401
+    _register(env.client)
+    # 登录后仍校验 Origin：跨站页面不能替用户批准
+    evil = env.client.post(
+        "/api/auth/device/approve", json=body, headers={"Origin": "https://evil.example.test"}
+    )
+    assert evil.status_code == 403
+    nulled = env.client.post("/api/auth/device/approve", json=body, headers={"Origin": "null"})
+    assert nulled.status_code == 403
+    assert _device_poll(sidebar, started["device_code"]) == {"status": "pending"}
+
+
+def test_device_client_endpoints_never_use_session_cookie(tmp_path: Path) -> None:
+    env = _fast_poll_env(tmp_path)
+    _register(env.client)
+    # 已登录浏览器被跨站页面诱导调用 start / poll：只能拿到一个新的待批准请求，无法得到令牌
+    started = env.client.post(
+        "/api/auth/device/start", json={}, headers={"Origin": "https://evil.example.test"}
+    ).json()
+    polled = env.client.post(
+        "/api/auth/device/poll",
+        json={"device_code": started["device_code"]},
+        headers={"Origin": "https://evil.example.test"},
+    ).json()
+    assert polled == {"status": "pending"}
+    assert env.client.get("/api/sync-tokens").json()["tokens"] == []
+
+
+def test_device_flow_rate_limits(tmp_path: Path) -> None:
+    limits = RateLimits(
+        device_start_ip=SlidingWindowRateLimiter(2, 600),
+        device_verify_user=SlidingWindowRateLimiter(3, 600),
+    )
+    env = _fast_poll_env(tmp_path, limits=limits)
+    _register(env.client)
+    sidebar = TestClient(env.client.app, base_url=BASE_URL)
+    _device_start(sidebar)
+    _device_start(sidebar)
+    assert sidebar.post("/api/auth/device/start", json={}).status_code == 429
+
+    for _ in range(3):
+        env.client.post("/api/auth/device/lookup", json={"user_code": "ABCD-EFGH"})
+    resp = env.client.post("/api/auth/device/approve", json={"user_code": "ABCD-EFGH"})
+    assert resp.status_code == 429
+
+
+def test_device_client_endpoints_cors(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    preflight = env.client.options(
+        "/api/auth/device/start",
+        headers={"Origin": SIDEBAR_ORIGIN, "Access-Control-Request-Method": "POST"},
+    )
+    assert preflight.status_code == 204
+    assert "POST" in preflight.headers["access-control-allow-methods"]
+    approve = env.client.options(
+        "/api/auth/device/approve",
+        headers={"Origin": SIDEBAR_ORIGIN, "Access-Control-Request-Method": "POST"},
+    )
+    assert "access-control-allow-origin" not in approve.headers

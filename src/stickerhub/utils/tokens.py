@@ -4,7 +4,7 @@ import hashlib
 import secrets
 
 # 去掉易混淆字符（0/O、1/I/L）的大写字母数字表，便于手工输入
-_HUMAN_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+HUMAN_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 
 
 def hash_token(value: str) -> str:
@@ -16,4 +16,4 @@ def new_url_token(nbytes: int = 32) -> str:
 
 
 def new_human_code(length: int) -> str:
-    return "".join(secrets.choice(_HUMAN_ALPHABET) for _ in range(length))
+    return "".join(secrets.choice(HUMAN_ALPHABET) for _ in range(length))

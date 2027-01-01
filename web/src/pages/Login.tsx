@@ -6,9 +6,12 @@ import { errorMessage } from "../components/common";
 export function LoginPage({
   registrationEnabled,
   onLoggedIn,
+  notice,
 }: {
   registrationEnabled: boolean;
   onLoggedIn: (user: User) => void;
+  /** 登录前的提示，例如从飞书侧边栏一键登录跳转而来。 */
+  notice?: string;
 }) {
   const [mode, setMode] = useState<"login" | "register">("login");
   const [username, setUsername] = useState("");
@@ -46,6 +49,7 @@ export function LoginPage({
       <form className="card auth-card" onSubmit={submit} aria-label={isRegister ? "注册" : "登录"}>
         <h1>StickerHub</h1>
         <p className="muted">{isRegister ? "创建控制台账号" : "登录以管理你的贴纸包"}</p>
+        {notice && <p className="hint">{notice}</p>}
 
         <label className="field">
           <span>用户名</span>

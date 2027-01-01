@@ -147,3 +147,25 @@ export const PACK_KIND_LABELS: Record<PackKind, string> = {
   mixed: "动静混合",
   empty: "无贴纸",
 };
+
+/** 从 hash 路由（如 /device?code=ABCD-EFGH）中读取查询参数。 */
+export function routeQuery(route: string, key: string): string {
+  const index = route.indexOf("?");
+  if (index < 0) return "";
+  return new URLSearchParams(route.slice(index + 1)).get(key) ?? "";
+}
+
+export function routePath(route: string): string {
+  const index = route.indexOf("?");
+  return index < 0 ? route : route.slice(0, index);
+}
+
+/** 确认码统一显示为 XXXX-XXXX；只做展示与输入整理，合法性由后端判断。 */
+export function formatUserCode(raw: string): string {
+  const compact = raw.replace(/[\s-]/g, "").toUpperCase().slice(0, 8);
+  return compact.length > 4 ? `${compact.slice(0, 4)}-${compact.slice(4)}` : compact;
+}
+
+export function isCompleteUserCode(raw: string): boolean {
+  return /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(formatUserCode(raw));
+}

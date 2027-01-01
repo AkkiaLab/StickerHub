@@ -71,9 +71,19 @@ export interface BindCode {
 }
 
 export interface SyncTokenInfo {
+  id: number;
+  /** 设备名；手动签发时可为空。 */
+  label: string;
+  /** manual：控制台手动签发；device：飞书侧边栏浏览器一键登录。 */
+  source: "manual" | "device" | string;
   hint: string;
   created_at: number;
   last_used_at: number | null;
+}
+
+export interface SyncTokenList {
+  tokens: SyncTokenInfo[];
+  max: number;
 }
 
 export interface LarkSidebarBundle {
@@ -192,11 +202,30 @@ export const api = {
       body: { is_disabled: isDisabled },
     }),
 
-  getSyncToken: () =>
-    request<{ token: SyncTokenInfo | null }>("/api/sync-token").then((r) => r.token),
-  issueSyncToken: () =>
-    request<{ token: SyncTokenInfo; plaintext: string }>("/api/sync-token", { method: "POST" }),
-  revokeSyncToken: () => request<void>("/api/sync-token", { method: "DELETE" }),
+  listSyncTokens: () => request<SyncTokenList>("/api/sync-tokens"),
+  issueSyncToken: (label: string) =>
+    request<{ token: SyncTokenInfo; plaintext: string }>("/api/sync-tokens", {
+      method: "POST",
+      body: { label },
+    }),
+  revokeSyncToken: (id: number) => request<void>(`/api/sync-tokens/${id}`, { method: "DELETE" }),
+
+  // 浏览器一键登录：确认页核对、批准或拒绝飞书侧边栏发起的授权请求
+  lookupDevice: (userCode: string) =>
+    request<{ client_label: string }>("/api/auth/device/lookup", {
+      method: "POST",
+      body: { user_code: userCode },
+    }),
+  approveDevice: (userCode: string, label: string) =>
+    request<{ status: string }>("/api/auth/device/approve", {
+      method: "POST",
+      body: { user_code: userCode, label },
+    }),
+  denyDevice: (userCode: string) =>
+    request<{ status: string }>("/api/auth/device/deny", {
+      method: "POST",
+      body: { user_code: userCode },
+    }),
 
   /** 内置的飞书侧边栏补丁包；未内置时返回 null。 */
   larkSidebar: () =>

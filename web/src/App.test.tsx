@@ -9,8 +9,12 @@ import {
   buildManualSidebarCommands,
   buildSidebarCommands,
   buildSidebarConfig,
+  formatUserCode,
+  isCompleteUserCode,
   moveItem,
   packKind,
+  routePath,
+  routeQuery,
 } from "./util";
 
 // 以下账号、贴纸包与令牌均为虚构测试数据
@@ -73,6 +77,16 @@ describe("util", () => {
     expect(packKind([{ is_animated: false }])).toBe("static");
     expect(packKind([{ is_animated: true }])).toBe("animated");
     expect(packKind([{ is_animated: true }, { is_animated: false }])).toBe("mixed");
+  });
+
+  it("hash 路由查询参数与确认码格式化", () => {
+    expect(routePath("/device?code=ABCD-EFGH")).toBe("/device");
+    expect(routeQuery("/device?code=ABCD-EFGH", "code")).toBe("ABCD-EFGH");
+    expect(routeQuery("/device", "code")).toBe("");
+    expect(formatUserCode(" abcd efgh ")).toBe("ABCD-EFGH");
+    expect(formatUserCode("abcdefghijk")).toBe("ABCD-EFGH");
+    expect(isCompleteUserCode("abcd")).toBe(false);
+    expect(isCompleteUserCode("abcdefgh")).toBe(true);
   });
 
   it("配置片段使用传入的访问地址", () => {
@@ -229,31 +243,244 @@ describe("贴纸包管理", () => {
   });
 });
 
-describe("Sync Token", () => {
-  it("签发后一次性展示明文与配置片段，隐藏后不再显示", async () => {
-    fakeServer({
+describe("飞书设备", () => {
+  const device = {
+    id: 7,
+    label: "办公室 Mac",
+    source: "device",
+    hint: "shst_abcd…wxyz",
+    created_at: 1_700_000_000,
+    last_used_at: null,
+  };
+
+  it("列出多台设备并按设备吊销", async () => {
+    let tokens = [device, { ...device, id: 8, label: "", source: "manual", hint: "shst_efgh…stuv" }];
+    const { calls } = fakeServer({
       ...loggedIn,
-      "GET /api/sync-token": () => ({ json: { token: null } }),
-      "POST /api/sync-token": () => ({
-        status: 201,
-        json: {
-          token: { hint: "sht_abcd…wxyz", created_at: 1_700_000_000, last_used_at: null },
-          plaintext: "sht_abcd_fake_token_wxyz",
-        },
-      }),
+      "GET /api/sync-tokens": () => ({ json: { tokens, max: 20 } }),
+      "DELETE /api/sync-tokens/7": () => {
+        tokens = tokens.filter((t) => t.id !== 7);
+        return undefined;
+      },
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    window.location.hash = "#/token";
+    render(<App />);
+    const user = userEvent.setup();
+
+    const rows = await screen.findAllByTestId("device-row");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("办公室 Mac");
+    expect(rows[0]).toHaveTextContent("一键登录");
+    expect(rows[1]).toHaveTextContent("未命名设备");
+    expect(screen.getByText("已授权设备（2/20）")).toBeInTheDocument();
+
+    await user.click(within(rows[0]).getByRole("button", { name: "吊销" }));
+    await waitFor(() => expect(screen.getAllByTestId("device-row")).toHaveLength(1));
+    expect(calls.some((c) => c.method === "DELETE" && c.path === "/api/sync-tokens/7")).toBe(true);
+  });
+
+  it("手动签发后一次性展示明文与配置片段，隐藏后不再显示", async () => {
+    let tokens: (typeof device)[] = [];
+    const { calls } = fakeServer({
+      ...loggedIn,
+      "GET /api/sync-tokens": () => ({ json: { tokens, max: 20 } }),
+      "POST /api/sync-tokens": () => {
+        tokens = [{ ...device, source: "manual", label: "家里 iMac" }];
+        return {
+          status: 201,
+          json: { token: tokens[0], plaintext: "shst_abcd_fake_token_wxyz" },
+        };
+      },
     });
     window.location.hash = "#/token";
     render(<App />);
     const user = userEvent.setup();
-    await user.click(await screen.findByRole("button", { name: "签发 Sync Token" }));
+    expect(await screen.findByText("还没有授权任何设备。")).toBeInTheDocument();
+    await user.click(screen.getByText("高级：手动签发 Sync Token"));
+    await user.type(screen.getByLabelText("设备名称（可选）"), "家里 iMac");
+    await user.click(screen.getByRole("button", { name: "签发 Sync Token" }));
 
     const box = await screen.findByTestId("token-plaintext");
-    expect(box).toHaveTextContent("sht_abcd_fake_token_wxyz");
-    expect(screen.getByText(/"syncToken": "sht_abcd_fake_token_wxyz"/)).toBeInTheDocument();
-    expect(screen.getByText("sht_abcd…wxyz")).toBeInTheDocument();
+    expect(box).toHaveTextContent("shst_abcd_fake_token_wxyz");
+    expect(screen.getByText(/"syncToken": "shst_abcd_fake_token_wxyz"/)).toBeInTheDocument();
+    expect(await screen.findByText("家里 iMac")).toBeInTheDocument();
+    expect(calls.find((c) => c.method === "POST")?.body).toEqual({ label: "家里 iMac" });
 
     await user.click(screen.getByRole("button", { name: "我已保存，隐藏明文" }));
-    expect(screen.queryByText(/sht_abcd_fake_token_wxyz/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/shst_abcd_fake_token_wxyz/)).not.toBeInTheDocument();
+  });
+});
+
+describe("浏览器一键登录确认页", () => {
+  it("未登录时先登录，登录后预填确认码但不自动授权，手动授权后提示回到飞书", async () => {
+    let authed = false;
+    const { calls } = fakeServer({
+      "GET /api/meta": () => ({
+        json: { registration_enabled: false, telegram_resync_available: true },
+      }),
+      "GET /api/me": () =>
+        authed
+          ? { json: { user: USER, telegram: { bound: true, user_id: "1001" } } }
+          : { status: 401, json: { detail: "未登录或会话已过期" } },
+      "POST /api/auth/login": () => {
+        authed = true;
+        return { json: { user: USER } };
+      },
+      "POST /api/auth/device/lookup": () => ({ json: { client_label: "飞书侧边栏 · macOS" } }),
+      "POST /api/auth/device/approve": () => ({ json: { status: "approved" } }),
+    });
+    window.location.hash = "#/device?code=abcd-efgh";
+    render(<App />);
+    const user = userEvent.setup();
+
+    expect(await screen.findByText(/飞书侧边栏正在请求登录/)).toBeInTheDocument();
+    await user.type(screen.getByLabelText("用户名"), "alice");
+    await user.type(screen.getByLabelText("密码"), "fake-password");
+    await user.click(screen.getByRole("button", { name: "登录" }));
+
+    const confirm = await screen.findByTestId("device-confirm");
+    expect(confirm).toHaveTextContent("ABCD-EFGH");
+    expect(confirm).toHaveTextContent("飞书侧边栏 · macOS");
+    expect(window.location.hash).toBe("#/device?code=abcd-efgh");
+    // 只做了查询，没有自动批准
+    expect(calls.some((c) => c.path === "/api/auth/device/approve")).toBe(false);
+
+    const name = screen.getByLabelText(/设备名称/);
+    await user.clear(name);
+    await user.type(name, "办公室 Mac");
+    await user.click(screen.getByRole("button", { name: "授权" }));
+    expect(await screen.findByTestId("device-result")).toHaveTextContent("授权成功");
+    expect(calls.find((c) => c.path === "/api/auth/device/approve")?.body).toEqual({
+      user_code: "ABCD-EFGH",
+      label: "办公室 Mac",
+    });
+  });
+
+  it("手动输入确认码；确认码无效时提示，拒绝后不再授权", async () => {
+    const { calls } = fakeServer({
+      ...loggedIn,
+      "POST /api/auth/device/lookup": (body) =>
+        (body as { user_code: string }).user_code === "WXYZ-2345"
+          ? { json: { client_label: "飞书侧边栏" } }
+          : { status: 404, json: { detail: "确认码无效、已过期或已处理，请回到飞书重新发起登录" } },
+      "POST /api/auth/device/deny": () => ({ json: { status: "denied" } }),
+    });
+    window.location.hash = "#/device";
+    render(<App />);
+    const user = userEvent.setup();
+
+    const input = await screen.findByLabelText("确认码");
+    await user.type(input, "abcd");
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("8 位确认码");
+
+    await user.type(input, "efgh");
+    expect(input).toHaveValue("ABCD-EFGH");
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("确认码无效");
+
+    await user.clear(input);
+    await user.type(input, "wxyz2345");
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    await screen.findByTestId("device-confirm");
+    await user.click(screen.getByRole("button", { name: "拒绝" }));
+    expect(await screen.findByTestId("device-result")).toHaveTextContent("已拒绝");
+    expect(calls.some((c) => c.path === "/api/auth/device/approve")).toBe(false);
+  });
+});
+
+describe("一键登录与设备管理的竞态", () => {
+  it("查询中改码会丢弃旧结果，确认与提交都用同一次查询的码", async () => {
+    let releaseA: (() => void) | null = null;
+    const labels: Record<string, string> = { "AAAA-AAAA": "设备 A", "BBBB-BBBB": "设备 B" };
+    const { calls } = fakeServer({
+      ...loggedIn,
+      "POST /api/auth/device/lookup": (body) => {
+        const code = (body as { user_code: string }).user_code;
+        const result = { json: { client_label: labels[code] } };
+        if (code !== "AAAA-AAAA") return result;
+        return new Promise((resolve) => {
+          releaseA = () => resolve(result);
+        });
+      },
+      "POST /api/auth/device/approve": () => ({ json: { status: "approved" } }),
+    });
+    window.location.hash = "#/device?code=AAAA-AAAA";
+    render(<App />);
+    const user = userEvent.setup();
+
+    const input = await screen.findByLabelText("确认码");
+    await waitFor(() => expect(releaseA).not.toBeNull());
+    await user.clear(input);
+    await user.type(input, "bbbbbbbb");
+    releaseA!();
+    // A 的迟到结果不会进入确认界面
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId("device-confirm")).not.toBeInTheDocument();
+    expect(input).toHaveValue("BBBB-BBBB");
+
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    const confirm = await screen.findByTestId("device-confirm");
+    expect(confirm).toHaveTextContent("BBBB-BBBB");
+    expect(confirm).toHaveTextContent("设备 B");
+    await user.click(screen.getByRole("button", { name: "授权" }));
+    await screen.findByTestId("device-result");
+    expect(calls.find((c) => c.path === "/api/auth/device/approve")?.body).toEqual({
+      user_code: "BBBB-BBBB",
+      label: "设备 B",
+    });
+  });
+
+  it("同页切换到另一个确认码链接时重新查询并重置确认界面", async () => {
+    fakeServer({
+      ...loggedIn,
+      "POST /api/auth/device/lookup": (body) => ({
+        json: {
+          client_label: (body as { user_code: string }).user_code === "AAAA-AAAA" ? "设备 A" : "设备 B",
+        },
+      }),
+    });
+    window.location.hash = "#/device?code=AAAA-AAAA";
+    render(<App />);
+    expect(await screen.findByTestId("device-confirm")).toHaveTextContent("设备 A");
+
+    window.location.hash = "#/device?code=BBBB-BBBB";
+    await waitFor(() => expect(screen.getByTestId("device-confirm")).toHaveTextContent("BBBB-BBBB"));
+    expect(screen.getByTestId("device-confirm")).toHaveTextContent("设备 B");
+    expect(screen.getByLabelText(/设备名称/)).toHaveValue("设备 B");
+  });
+
+  it("吊销刚手动签发的设备时一并清除页面上的明文与配置片段", async () => {
+    let tokens: { id: number; label: string; source: string; hint: string; created_at: number; last_used_at: null }[] = [];
+    fakeServer({
+      ...loggedIn,
+      "GET /api/sync-tokens": () => ({ json: { tokens, max: 20 } }),
+      "POST /api/sync-tokens": () => {
+        tokens = [
+          { id: 9, label: "", source: "manual", hint: "shst_abcd…wxyz", created_at: 1_700_000_000, last_used_at: null },
+        ];
+        return { status: 201, json: { token: tokens[0], plaintext: "shst_revoked_fake_token" } };
+      },
+      "DELETE /api/sync-tokens/9": () => {
+        tokens = [];
+        return undefined;
+      },
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    window.location.hash = "#/token";
+    render(<App />);
+    const user = userEvent.setup();
+    await screen.findByText("还没有授权任何设备。");
+    await user.click(screen.getByText("高级：手动签发 Sync Token"));
+    await user.click(screen.getByRole("button", { name: "签发 Sync Token" }));
+    await screen.findByTestId("token-plaintext");
+
+    const [row] = await screen.findAllByTestId("device-row");
+    await user.click(within(row).getByRole("button", { name: "吊销" }));
+    await screen.findByText("还没有授权任何设备。");
+    expect(screen.queryByTestId("token-plaintext")).not.toBeInTheDocument();
+    expect(screen.queryByText(/shst_revoked_fake_token/)).not.toBeInTheDocument();
   });
 });
 

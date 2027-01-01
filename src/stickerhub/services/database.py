@@ -7,8 +7,13 @@ schema 版本记录在 ``PRAGMA user_version``：
   以及贴纸包 ``packs`` 与贴纸条目 ``pack_items`` 表。
 - 版本 2：新增 Web 会话 ``web_sessions``、个人同步令牌 ``sync_tokens``、
   Web 账号绑定 Telegram 的一次性绑定码 ``web_bind_codes`` 与服务端密钥 ``app_secrets``。
+- 版本 3：``sync_tokens`` 改为每台设备一条（独立主键 ``id``、设备名 ``label``、来源 ``source``），
+  同一账号可同时持有多个 Sync Token 并按条吊销；新增浏览器一键登录（Device Flow）的
+  授权请求表 ``device_auth_requests``（只存设备码与确认码的哈希，不存任何令牌明文）。
 
-迁移只增不删：旧表与旧列保持原样，已有绑定数据在迁移中补齐 ``user_id``。
+迁移只增不删：旧表与旧列保持原样，已有绑定数据在迁移中补齐 ``user_id``。唯一例外是 v3 的
+``sync_tokens``：SQLite 不能修改主键，只能在同一事务内重建该表并原样搬迁已有令牌（哈希、脱敏提示、
+签发与最近使用时间不变，已连接的侧边栏无需重新登录）。从已有数据的旧版本迁移前会先在库文件旁做一份备份。
 """
 
 import logging
@@ -19,7 +24,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS platform_bindings (
@@ -137,6 +142,35 @@ CREATE TABLE IF NOT EXISTS app_secrets (
 );
 """
 
+# v3 的 sync_tokens：每台设备一条，source 为 manual（Web 控制台手动签发）或 device（浏览器一键登录）
+_V3_SYNC_TOKENS = """
+CREATE TABLE sync_tokens_v3 (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_hint TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'manual',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+)
+"""
+
+# 状态：pending → approved → consumed（侧边栏轮询拿到令牌）或 pending → denied；过期行在后续请求中清理
+_V3_DEVICE_AUTH = """
+CREATE TABLE IF NOT EXISTS device_auth_requests (
+    device_code_hash TEXT PRIMARY KEY,
+    user_code_hash TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'pending',
+    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+    client_label TEXT NOT NULL DEFAULT '',
+    expires_at INTEGER NOT NULL,
+    last_polled_at INTEGER,
+    failed_attempts INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+)
+"""
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30.0)
@@ -158,7 +192,7 @@ def initialize_database(db_path: Path) -> None:
             raise RuntimeError(
                 f"数据库 schema 版本 {version} 高于当前程序支持的 {SCHEMA_VERSION}，请升级程序"
             )
-        if version < 1 and _has_legacy_data(conn):
+        if version < SCHEMA_VERSION and _needs_backup(conn, version):
             _backup_before_migration(conn, db_path, version)
 
         conn.executescript(_BASE_SCHEMA)
@@ -166,6 +200,8 @@ def initialize_database(db_path: Path) -> None:
             _migrate_to_v1(conn)
         if version < 2:
             _migrate_to_v2(conn)
+        if version < 3:
+            _migrate_to_v3(conn)
         conn.commit()
 
 
@@ -186,6 +222,11 @@ def ensure_user_for_hub(conn: sqlite3.Connection, hub_id: str, now: int | None =
 
 def new_hub_id() -> str:
     return uuid.uuid4().hex
+
+
+def _needs_backup(conn: sqlite3.Connection, version: int) -> bool:
+    """v0 只在已有绑定数据时备份；v1 及以上的库一律视为有数据（含账号、贴纸包与签名密钥）。"""
+    return version >= 1 or _has_legacy_data(conn)
 
 
 def _has_legacy_data(conn: sqlite3.Connection) -> bool:
@@ -247,3 +288,37 @@ def _migrate_to_v2(conn: sqlite3.Connection) -> None:
     conn.executescript(_V2_TABLES)
     conn.execute("PRAGMA user_version = 2")
     logger.info("数据库已迁移到 schema v2")
+
+
+def _migrate_to_v3(conn: sqlite3.Connection) -> None:
+    """重建 sync_tokens 为多设备结构并新增 device_auth_requests，整体在一个事务内完成。"""
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        conn.execute(_V3_SYNC_TOKENS)
+        conn.execute(
+            """
+            INSERT INTO sync_tokens_v3 (
+                user_id, token_hash, token_hint, label, source, created_at, last_used_at
+            )
+            SELECT user_id, token_hash, token_hint, '', 'manual', created_at, last_used_at
+            FROM sync_tokens
+            ORDER BY created_at, user_id
+            """
+        )
+        migrated = conn.execute("SELECT COUNT(*) FROM sync_tokens_v3").fetchone()[0]
+        conn.execute("DROP TABLE sync_tokens")
+        conn.execute("ALTER TABLE sync_tokens_v3 RENAME TO sync_tokens")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_sync_tokens_user ON sync_tokens (user_id)")
+        conn.execute(_V3_DEVICE_AUTH)
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_device_auth_expires "
+            "ON device_auth_requests (expires_at)"
+        )
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    logger.info("数据库已迁移到 schema v3: migrated_sync_tokens=%s", migrated)

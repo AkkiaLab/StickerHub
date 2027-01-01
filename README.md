@@ -44,8 +44,9 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 - **账号**：账号密码注册/登录/登出（密码使用 Argon2id 哈希，会话为 HttpOnly Cookie）；注册默认关闭，可通过 `WEB_ADMIN_USERNAME` / `WEB_ADMIN_PASSWORD` 在启动时创建初始管理员
 - **Telegram 绑定**：在 Web 端生成一次性绑定码，在 Telegram 机器人发送 `/bind <绑定码>` 完成关联；Telegram 账号原有的飞书绑定与已登记的表情包会一起并入 Web 账号
 - **贴纸包管理**：查看已登记的包与贴纸、启用/隐藏包、屏蔽/恢复单张贴纸、修改分组名、调整排序、删除包、触发重新同步
-- **Sync Token**：签发/轮换/吊销个人 Sync Token（明文只在签发时返回一次），专供飞书桌面端侧边栏拉取贴纸并上报客户端上传得到的 `image_key`，不能访问管理接口
-- **安全基线**：所有接口按账号隔离；登录、注册、同步与素材接口带限流；会话写操作校验请求来源（Origin）；`/api/sync/` 下的写请求只认 Sync Token、不读会话 Cookie，因此不做来源校验；跨域响应头只对同步与素材接口、且仅对 `WEB_CORS_ALLOWED_ORIGINS` 中列出的来源返回
+- **浏览器一键登录（Device Flow）**：飞书侧边栏发起登录后唤起系统浏览器，用户在已登录的 Web 控制台核对确认码并点「授权」，侧边栏轮询拿到本设备专属的 Sync Token 自动保存，用户无需手动复制令牌。确认码 5 分钟内有效、只能使用一次；库中只保存设备码与确认码的哈希，令牌明文只在授权后的第一次轮询中返回
+- **多设备 Sync Token**：每台设备一个独立的 Sync Token（一键登录自动签发，也可在控制台手动签发，明文只在签发时返回一次），可按设备查看最近使用时间并单独吊销，吊销一台不影响其他设备；每个账号最多 20 台。Sync Token 专供飞书桌面端侧边栏拉取贴纸并上报客户端上传得到的 `image_key`，不能访问管理接口
+- **安全基线**：所有接口按账号隔离；登录、注册、一键登录、同步与素材接口带限流；会话写操作（含一键登录的核对、批准与拒绝）校验请求来源（Origin）；`/api/sync/` 下的写请求只认 Sync Token、一键登录的发起与轮询只凭设备码，两者都不读会话 Cookie，因此不做来源校验；跨域响应头只对同步、素材与一键登录发起/轮询接口、且仅对 `WEB_CORS_ALLOWED_ORIGINS` 中列出的来源返回
 
 主要接口（JSON）：
 
@@ -59,7 +60,11 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 | `PUT /api/packs/order` | 会话 | 按给定顺序重排全部包（`{"pack_ids": [...]}`） |
 | `POST /api/packs/{id}/resync` | 会话 | 后台重新同步（返回 202，可轮询包的 `last_sync_status`） |
 | `PATCH /api/packs/{id}/items/{item_id}` | 会话 | 屏蔽/恢复单张贴纸（`{"is_disabled": true}`） |
-| `GET`/`POST`/`DELETE /api/sync-token` | 会话 | 查看脱敏信息、签发或轮换、吊销 Sync Token |
+| `GET`/`POST /api/sync-tokens`、`DELETE /api/sync-tokens/{id}` | 会话 | 列出各设备的令牌（脱敏）、手动签发一台新设备的令牌（`{"label": "设备名"}`）、按设备吊销 |
+| `POST /api/auth/device/start` | 无（按 IP 限流） | 侧边栏发起一键登录：返回 `device_code`、`user_code`（`XXXX-XXXX`）、授权页地址 `verification_uri_complete`（`<WEB_BASE_URL>/#/device?code=...`，只含确认码）、`expires_in`、`interval` |
+| `POST /api/auth/device/poll` | 无（凭 `device_code`） | 侧边栏轮询（`{"device_code": "..."}`）：`status` 为 `pending` / `slow_down`（轮询过快）/ `denied` / `expired` / `approved`；`approved` 时一次性返回 `sync_token` 与设备信息 |
+| `POST /api/auth/device/lookup`、`/approve`、`/deny` | 会话 | 授权页核对确认码对应的设备名、批准（可改设备名）或拒绝 |
+| `GET /api/sync/me`、`DELETE /api/sync/token` | `Authorization: Bearer <Sync Token>` | 侧边栏查看当前账号与本设备信息；「退出登录」时吊销本设备的令牌 |
 | `GET /api/sync/packs` | `Authorization: Bearer <Sync Token>` | 侧边栏同步：启用的包与可用贴纸（宽高、动/静态、`feishu_image_key`、素材 URL） |
 | `PUT /api/sync/items/{item_id}/feishu-key` | `Authorization: Bearer <Sync Token>` | 侧边栏上报经飞书客户端上传得到的 key（`{"image_key": "..."}`，仅字母、数字、`_`、`-`，最长 128）；只能写自己启用包内未屏蔽的贴纸，其他情况一律 404 |
 | `GET /api/media/{item_id}` | 签名 URL / Sync Token / 会话 | 读取素材原图；同步接口返回的 URL 自带短期签名，可直接用于 `<img>` |
@@ -75,7 +80,8 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 - **登录**：账号密码登录/登出；后端开放注册时显示注册入口
 - **Telegram 绑定**：生成绑定码并复制 `/bind <绑定码>` 命令，在机器人中发送后页面自动刷新为已绑定
 - **贴纸包**：封面、贴纸数量、动/静标识与同步状态；开关是否同步到飞书侧边栏、修改 Tab 显示名、拖拽或 ↑ ↓ 调整顺序、重新同步、删除；包详情页预览贴纸并屏蔽/恢复单张
-- **Sync Token**：查看脱敏信息，签发/轮换后明文只显示一次并可复制，吊销；复制供侧边栏注入工具使用的配置片段（服务地址取自当前访问地址）
+- **授权飞书侧边栏登录**（`/#/device`）：飞书侧边栏一键登录跳转到这里，未登录时先登录；页面预填确认码并显示请求来源，核对与侧边栏一致后手动点「授权」（可填设备名）或「拒绝」，不会自动授权
+- **飞书设备**：列出已授权的设备（设备名、一键登录/手动签发、令牌脱敏提示、授权与最近使用时间），按设备吊销；「高级」中可手动签发 Sync Token（明文只显示一次并可复制）并复制供侧边栏注入工具使用的配置片段（服务地址取自当前访问地址）
 - **飞书侧边栏**：查看后端内置的补丁版本与 SHA-256，下载补丁包，复制 macOS 一行安装/更新命令以及重注、还原、查看状态命令（命令中的地址取自当前访问地址）
 
 控制台使用 hash 路由（如 `/#/packs`），不依赖后端 SPA 回退；所有请求走同源会话 Cookie，写请求由浏览器携带 `Origin`，需与 `WEB_BASE_URL` 一致（请通过 `WEB_BASE_URL` 对应的地址访问控制台）。
@@ -116,7 +122,7 @@ npm run typecheck && npm test && npm run build
 
 **前提**
 
-- 后端已启用 `WEB_ENABLED`，并在 Web 控制台签发了 Sync Token；不需要飞书开放平台应用，也不需要配置 `WEB_CORS_ALLOWED_ORIGINS`（飞书桌面端聊天页以 `file://` 加载，不做跨域拦截，请求也不带可匹配的 Origin）
+- 后端已启用 `WEB_ENABLED`，并有可登录的 Web 控制台账号（侧边栏通过浏览器一键登录获取本设备的 Sync Token，无需事先签发）；不需要飞书开放平台应用，也不需要配置 `WEB_CORS_ALLOWED_ORIGINS`（飞书桌面端聊天页以 `file://` 加载，不做跨域拦截，请求也不带可匹配的 Origin）
 - 运行命令的终端已在「系统设置 → 隐私与安全性 → App 管理」中获得授权（修改 `/Applications` 下的 App 需要此权限）；请在 Mac 本机终端执行，不要通过 SSH
 
 **安装**
@@ -145,8 +151,10 @@ python3 stickerhub_lark.py install --server https://sticker.example.com
 - `--server` 只填协议和主机（可带端口），作为侧边栏的默认后端地址；也可以不填，之后在侧边栏设置页里填写
 - 首次安装会把原版 `lark-api.asar` 按字节备份到 `~/.stickerhub-lark/backup/<飞书版本>/`，同时生成不依赖 Python 的 `restore.sh`
 - 安装记录（`~/.stickerhub-lark/state.json`）保存所装的飞书 App 路径与所用的注入工具版本和路径；之后不带 `--app` 的 `install`、`reinject`、`status`、`restore` 都沿用该 App，不会改写另一份飞书；记录的 App 不存在时会报错并提示用 `--app` 指定。`status` 的 `lastToolPath` 显示上次安装所用的脚本，混用两种方式时，用旧版脚本执行 `reinject` 会被拒绝并提示改用该脚本
-- 安装后飞书会自动重启。打开任一聊天，点输入框工具栏的表情按钮，在表情面板底部 StickerHub 栏点「⚙」，填入后端地址与 Sync Token，点「保存并同步」
-- Sync Token 只保存在本机飞书渲染层的 `localStorage` 中，不会写进 App 包或 `~/.stickerhub-lark/`
+- 安装后飞书会自动重启。打开任一聊天，点输入框工具栏的表情按钮，在表情面板底部 StickerHub 栏点「⚙」，确认后端地址（安装时传了 `--server` 会自动填好），点「浏览器一键登录」：系统默认浏览器会打开授权页，登录 Web 控制台后核对确认码与侧边栏显示一致，点「授权」，几秒内侧边栏自动完成登录并开始同步。浏览器没有自动打开时，用设置页的「在浏览器中打开授权页」或「复制链接」
+- 无法使用一键登录时，可在 Web 控制台「飞书设备」页手动签发 Sync Token，填进设置页「高级：手动填写 Sync Token」后点「保存并同步」
+- 设置页「退出登录」会吊销本设备的令牌并清除本机登录状态；「重新登录」成功后会吊销本设备之前的令牌。不再使用的设备也可以在 Web 控制台「飞书设备」页单独吊销
+- 登录凭据（本设备的 Sync Token）只保存在本机飞书渲染层的 `localStorage` 中，不会写进 App 包或 `~/.stickerhub-lark/`
 
 **更新侧边栏**
 
@@ -197,7 +205,7 @@ python3 ~/.stickerhub-lark/app/stickerhub_lark.py watch uninstall   # 关闭并�
 **说明与限制**
 
 - 发送走飞书聊天输入框组件自带的贴纸发送入口，只发到最近聚焦的输入框所在会话。首次使用若提示「未找到发送入口」，先在该会话点开一次飞书原生表情面板（😊）再点贴纸；同时开着主会话与话题等多个输入框时，若提示「无法确认要发送到哪个会话」，先点一下目标输入框再点贴纸
-- 修改后端地址或 Sync Token 后，旧配置的贴纸缓存与最近使用记录会被清除，不会混用
+- 修改后端地址、重新登录或退出登录后，旧配置的贴纸缓存与最近使用记录会被清除，不会混用
 - 侧边栏不修改飞书的「我的表情」收藏，也不会写入飞书的内部接口对象；上传使用飞书客户端自带的 SDK 命令 `UPLOAD_SECURE_IMAGE`，图片上传到当前登录的飞书账号所在租户
 - 依赖飞书客户端的内部页面结构与 SDK 命令，飞书大版本更新后可能需要升级本工具；原生贴纸发送在 macOS 飞书 8.12 上验证过，客户端上传后直发在飞书 8.13（147.0.7727.149）上验证过
 - `image_key` 按 StickerHub 账号缓存一份：在多个飞书租户之间切换使用时，另一租户的 key 可能发送失败，侧边栏会自动重新上传并覆盖；若聊天里显示发送失败而侧边栏未察觉，可 Alt+点击强制重新上传，或 Shift+点击改为复制图片发送
@@ -335,10 +343,11 @@ docker compose -f docker-compose.local.yml logs -f stickerhub
 ## 数据存储与升级
 
 - 绑定关系、多账号身份与已登记的表情包均保存在 `BINDING_DB_PATH` 指向的 SQLite 库中（默认 `data/stickerhub.db`），素材文件保存在同级 `stickers/` 目录。
-- 程序启动时自动升级库结构（版本记录在 SQLite `user_version`）。旧库首次升级前会在同目录生成 `stickerhub.db.bak-v0-<时间戳>` 备份，原有绑定会自动关联到新的账号记录，升级后可确认运行正常再自行删除备份。
+- 程序启动时自动升级库结构（版本记录在 SQLite `user_version`）。已有数据的库升级前会在同目录生成 `stickerhub.db.bak-v<旧版本>-<时间戳>` 备份（如 `bak-v0-…`、`bak-v2-…`），原有绑定会自动关联到新的账号记录，升级后可确认运行正常再自行删除备份。
+- schema v3 把 `sync_tokens` 从每个账号一个令牌改为每台设备一个（同一事务内重建该表），已签发的令牌原样保留，已连接的侧边栏无需重新登录；同时新增一键登录的授权请求表 `device_auth_requests`。v3 库无法被旧版本程序打开，回退旧版本需要恢复升级前的备份。
 - 降级到旧版本前请先恢复升级前的备份；新版本程序拒绝打开高于自身支持版本的库。
 - 使用 Docker Compose 时，`./data` 已挂载到容器内 `/app/data`，库与素材都会持久化。
-- 启用 Web 后，会话、Sync Token 与绑定码在库中只保存哈希；素材签名 URL 的密钥在首次启动时随机生成并保存在库中，更换库会使已签发的素材链接失效。
+- 启用 Web 后，会话、Sync Token、绑定码以及一键登录的设备码与确认码在库中只保存哈希；素材签名 URL 的密钥在首次启动时随机生成并保存在库中，更换库会使已签发的素材链接失效。
 
 ## 已知限制
 

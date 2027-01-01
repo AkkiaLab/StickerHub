@@ -5,6 +5,11 @@
 - 飞书侧边栏同步接口（`/api/sync/`）：`Authorization: Bearer <Sync Token>`，读取启用的贴纸包，
   并可上报飞书客户端上传得到的 key；不能访问管理接口，不读会话 Cookie，因此写请求不做 Origin 校验。
 
+浏览器一键登录（类 OAuth 2.0 Device Flow）分两侧：
+- 侧边栏侧 `POST /api/auth/device/start`、`/poll`：匿名、按 IP 限流，只凭高熵设备码换取令牌，
+  不读会话 Cookie，因此与同步接口一样豁免 Origin 校验（飞书 file:// 页面不带可校验的 Origin）。
+- 浏览器侧 `/api/auth/device/lookup`、`/approve`、`/deny`：必须是已登录会话，且照常校验 Origin。
+
 侧边栏补丁包（`/api/lark-sidebar*`）无需登录：内容与公开仓库源码一致，不含任何实例配置，
 匿名可下载才能支持终端一行命令安装；后端地址由安装命令参数传入，不写进补丁包。
 已安装的侧边栏经 `/api/lark-sidebar/hot` 与 `/api/lark-sidebar/sidebar.js` 热更新渲染层脚本，
@@ -31,7 +36,12 @@ from stickerhub.adapters.lark_sidebar_bundle import LarkSidebarBundle
 from stickerhub.core.errors import PackBusyError, UserFacingError
 from stickerhub.core.models import PackDetail, PackItemView, PackSummary, SyncTokenInfo, WebUser
 from stickerhub.core.ports import RemotePackSource
-from stickerhub.services.auth import PASSWORD_MAX_LENGTH, AuthService
+from stickerhub.services.auth import (
+    DEVICE_LABEL_MAX_LENGTH,
+    MAX_SYNC_TOKENS_PER_USER,
+    PASSWORD_MAX_LENGTH,
+    AuthService,
+)
 from stickerhub.services.binding import BindingService
 from stickerhub.services.pack_library import PackLibraryService
 from stickerhub.utils.media_signing import media_expiry, sign_media, verify_media_signature
@@ -46,7 +56,9 @@ DISPLAY_NAME_MAX_LENGTH = 64
 SYNC_API_VERSION = 1
 # 跨域只开放给侧边栏使用的只读接口
 _SYNC_PATH_PREFIX = "/api/sync/"
-_CORS_PATH_PREFIXES = (_SYNC_PATH_PREFIX, "/api/media/")
+# 侧边栏发起与轮询一键登录的两个匿名端点（精确匹配，不含浏览器侧的批准接口）
+_DEVICE_CLIENT_PATHS = ("/api/auth/device/start", "/api/auth/device/poll")
+_CORS_PATH_PREFIXES = (_SYNC_PATH_PREFIX, "/api/media/", *_DEVICE_CLIENT_PATHS)
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 _IMAGE_MIME_TYPES = {"image/png", "image/gif", "image/webp", "image/jpeg"}
 
@@ -87,6 +99,19 @@ class RateLimits:
     sidebar_hot_ip: SlidingWindowRateLimiter = field(
         default_factory=lambda: SlidingWindowRateLimiter(60, 600)
     )
+    device_start_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(10, 600)
+    )
+    device_poll_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(120, 60)
+    )
+    # 浏览器侧核对 / 批准 / 拒绝确认码：按账号与 IP 双重限流，防止爆破确认码
+    device_verify_user: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(20, 600)
+    )
+    device_verify_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(30, 600)
+    )
 
 
 # ---- 请求/响应模型 ----
@@ -108,6 +133,26 @@ class PackOrderIn(BaseModel):
 
 class ItemUpdateIn(BaseModel):
     is_disabled: bool
+
+
+class TokenLabelIn(BaseModel):
+    label: str = Field(default="", max_length=DEVICE_LABEL_MAX_LENGTH)
+
+
+class DeviceStartIn(BaseModel):
+    client_label: str = Field(default="", max_length=DEVICE_LABEL_MAX_LENGTH)
+
+
+class DevicePollIn(BaseModel):
+    device_code: str = Field(min_length=1, max_length=128)
+
+
+class DeviceCodeIn(BaseModel):
+    user_code: str = Field(min_length=1, max_length=32)
+
+
+class DeviceApproveIn(DeviceCodeIn):
+    label: str = Field(default="", max_length=DEVICE_LABEL_MAX_LENGTH)
 
 
 class FeishuKeyIn(BaseModel):
@@ -163,7 +208,7 @@ def create_web_app(
 
             if cors_allowed and origin:
                 response.headers["Access-Control-Allow-Origin"] = origin
-                response.headers["Access-Control-Allow-Methods"] = "GET, PUT, OPTIONS"
+                response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
                 response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type"
                 response.headers["Access-Control-Max-Age"] = "600"
             if request.url.path.startswith(_CORS_PATH_PREFIXES):
@@ -186,22 +231,37 @@ def create_web_app(
             raise HTTPException(status_code=401, detail="未登录或会话已过期")
         return user
 
-    async def sync_user(request: Request) -> WebUser:
+    async def sync_session(request: Request) -> tuple[WebUser, SyncTokenInfo]:
         ip = _client_ip(request)
         _enforce(limits.sync_ip, ip)
         token = _bearer_token(request)
-        user = await auth.get_sync_token_user(token) if token else None
-        if user is None:
+        session = await auth.get_sync_token_session(token) if token else None
+        if session is None:
             raise HTTPException(
                 status_code=401,
                 detail="Sync Token 无效或已吊销",
                 headers={"WWW-Authenticate": "Bearer"},
             )
-        _enforce(limits.sync_token, str(user.user_id))
-        return user
+        _enforce(limits.sync_token, str(session[0].user_id))
+        return session
+
+    async def sync_user(
+        session: Annotated[tuple[WebUser, SyncTokenInfo], Depends(sync_session)],
+    ) -> WebUser:
+        return session[0]
 
     UserDep = Annotated[WebUser, Depends(current_user)]
     SyncUserDep = Annotated[WebUser, Depends(sync_user)]
+    SyncSessionDep = Annotated[tuple[WebUser, SyncTokenInfo], Depends(sync_session)]
+
+    def verification_uri(request: Request) -> str:
+        # Web 控制台使用 hash 路由；未配置 WEB_BASE_URL 时用本次请求的访问地址
+        base = config.base_url.rstrip("/") or _origin_of(str(request.base_url))
+        return f"{base}/#/device"
+
+    def enforce_device_verify(request: Request, user: WebUser) -> None:
+        _enforce(limits.device_verify_ip, _client_ip(request))
+        _enforce(limits.device_verify_user, str(user.user_id))
 
     def media_url(user_id: int, item_id: int) -> str:
         expires_at = media_expiry(int(clock()), MEDIA_URL_TTL_SECONDS)
@@ -385,26 +445,90 @@ def create_web_app(
             raise HTTPException(status_code=404, detail="贴纸不存在或不属于当前账号")
         return Response(status_code=204)
 
-    # ---- Sync Token 管理 ----
+    # ---- 浏览器一键登录：侧边栏侧（匿名，凭设备码） ----
 
-    @app.get("/api/sync-token")
-    async def get_sync_token(user: UserDep) -> dict[str, Any]:
-        info = await auth.get_sync_token_info(user.user_id)
-        return {"token": _token_info_json(info) if info else None}
+    @app.post("/api/auth/device/start")
+    async def device_start(body: DeviceStartIn, request: Request) -> dict[str, Any]:
+        _enforce(limits.device_start_ip, _client_ip(request))
+        started = await auth.start_device_auth(body.client_label)
+        uri = verification_uri(request)
+        return {
+            "device_code": started.device_code,
+            "user_code": started.user_code,
+            "verification_uri": uri,
+            "verification_uri_complete": f"{uri}?code={started.user_code}",
+            "expires_in": started.expires_in,
+            "interval": started.interval,
+        }
 
-    @app.post("/api/sync-token", status_code=201)
-    async def issue_sync_token(user: UserDep) -> dict[str, Any]:
+    @app.post("/api/auth/device/poll")
+    async def device_poll(body: DevicePollIn, request: Request) -> dict[str, Any]:
+        _enforce(limits.device_poll_ip, _client_ip(request))
+        result = await auth.poll_device_auth(body.device_code)
+        data: dict[str, Any] = {"status": result.status}
+        if result.token and result.info:
+            data["sync_token"] = result.token
+            data["device"] = _token_info_json(result.info)
+        return data
+
+    # ---- 浏览器一键登录：浏览器侧（会话 Cookie + Origin 校验） ----
+
+    @app.post("/api/auth/device/lookup")
+    async def device_lookup(body: DeviceCodeIn, request: Request, user: UserDep) -> dict[str, Any]:
+        enforce_device_verify(request, user)
+        label = await auth.lookup_device_auth(body.user_code)
+        if label is None:
+            raise _device_code_not_found()
+        return {"client_label": label}
+
+    @app.post("/api/auth/device/approve")
+    async def device_approve(
+        body: DeviceApproveIn, request: Request, user: UserDep
+    ) -> dict[str, Any]:
+        enforce_device_verify(request, user)
+        if not await auth.approve_device_auth(user.user_id, body.user_code, body.label):
+            raise _device_code_not_found()
+        return {"status": "approved"}
+
+    @app.post("/api/auth/device/deny")
+    async def device_deny(body: DeviceCodeIn, request: Request, user: UserDep) -> dict[str, Any]:
+        enforce_device_verify(request, user)
+        if not await auth.deny_device_auth(body.user_code):
+            raise _device_code_not_found()
+        return {"status": "denied"}
+
+    # ---- Sync Token 管理（每台设备一条） ----
+
+    @app.get("/api/sync-tokens")
+    async def list_sync_tokens(user: UserDep) -> dict[str, Any]:
+        tokens = await auth.list_sync_tokens(user.user_id)
+        return {"tokens": [_token_info_json(t) for t in tokens], "max": MAX_SYNC_TOKENS_PER_USER}
+
+    @app.post("/api/sync-tokens", status_code=201)
+    async def issue_sync_token(body: TokenLabelIn, user: UserDep) -> dict[str, Any]:
         _enforce(limits.sensitive_user, f"token:{user.user_id}")
-        token, info = await auth.issue_sync_token(user.user_id)
+        token, info = await auth.issue_sync_token(user.user_id, body.label)
         return {"token": _token_info_json(info), "plaintext": token}
 
-    @app.delete("/api/sync-token", status_code=204)
-    async def revoke_sync_token(user: UserDep) -> Response:
-        if not await auth.revoke_sync_token(user.user_id):
-            raise HTTPException(status_code=404, detail="当前账号没有 Sync Token")
+    @app.delete("/api/sync-tokens/{token_id}", status_code=204)
+    async def revoke_sync_token(token_id: int, user: UserDep) -> Response:
+        if not await auth.revoke_sync_token(user.user_id, token_id):
+            raise HTTPException(status_code=404, detail="设备令牌不存在或已吊销")
         return Response(status_code=204)
 
     # ---- 飞书侧边栏只读同步 ----
+
+    @app.get("/api/sync/me")
+    async def sync_me(session: SyncSessionDep) -> dict[str, Any]:
+        user, info = session
+        return {"user": {"username": user.username}, "device": _token_info_json(info)}
+
+    @app.delete("/api/sync/token", status_code=204)
+    async def sync_logout(request: Request, session: SyncSessionDep) -> Response:
+        """侧边栏「退出登录」：吊销当前设备自己的令牌，不影响其他设备。"""
+        del session
+        await auth.revoke_sync_token_by_value(_bearer_token(request))
+        return Response(status_code=204)
 
     @app.get("/api/sync/packs")
     async def sync_packs(user: SyncUserDep) -> dict[str, Any]:
@@ -557,6 +681,9 @@ def _reject_unsafe_request(request: Request, trusted_origin: str | None) -> Resp
         # 侧边栏同步接口只认 Authorization: Bearer <Sync Token>、不读会话 Cookie，没有 CSRF 面；
         # 飞书桌面端 file:// 页面发出的写请求不带可校验的 Origin，因此不做来源校验
         return None
+    if request.url.path in _DEVICE_CLIENT_PATHS:
+        # 一键登录的发起与轮询同样不读会话 Cookie，只凭设备码，跨站伪造请求拿不到任何东西
+        return None
     origin = request.headers.get("origin")
     if origin is not None:
         expected = trusted_origin or _origin_of(f"{request.url.scheme}://{request.url.netloc}")
@@ -602,6 +729,12 @@ def _enforce(limiter: SlidingWindowRateLimiter, key: str) -> None:
         )
 
 
+def _device_code_not_found() -> HTTPException:
+    return HTTPException(
+        status_code=404, detail="确认码无效、已过期或已处理，请回到飞书重新发起登录"
+    )
+
+
 def _pack_not_found() -> HTTPException:
     return HTTPException(status_code=404, detail="贴纸包不存在或不属于当前账号")
 
@@ -612,6 +745,9 @@ def _user_json(user: WebUser) -> dict[str, Any]:
 
 def _token_info_json(info: SyncTokenInfo) -> dict[str, Any]:
     return {
+        "id": info.token_id,
+        "label": info.label,
+        "source": info.source,
         "hint": info.token_hint,
         "created_at": info.created_at,
         "last_used_at": info.last_used_at,

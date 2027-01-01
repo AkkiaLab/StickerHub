@@ -95,9 +95,31 @@ class WebUser:
 
 @dataclass(slots=True)
 class SyncTokenInfo:
+    token_id: int
     token_hint: str
+    label: str
+    source: str
     created_at: int
     last_used_at: int | None
+
+
+@dataclass(slots=True)
+class DeviceAuthStart:
+    """浏览器一键登录发起结果；device_code 与 user_code 明文只在此返回一次。"""
+
+    device_code: str
+    user_code: str
+    expires_in: int
+    interval: int
+
+
+@dataclass(slots=True)
+class DevicePollResult:
+    """status：pending / slow_down / denied / expired / approved（仅 approved 带令牌）。"""
+
+    status: str
+    token: str | None = None
+    info: SyncTokenInfo | None = None
 
 
 @dataclass(slots=True)
