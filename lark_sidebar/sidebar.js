@@ -1752,7 +1752,10 @@ var SHL = (function () {
       var result = CELL_RESULTS.indexOf(c.result) === -1 ? 'pending' : c.result;
       var k = c.section + '.' + source + '.' + result;
       totals[k] = (totals[k] || 0) + 1;
-      if (rows.length < CELL_RESULTS_MAX) rows.push({ section: c.section, index: toInt(c.index, 0), source: source, result: result });
+      if (rows.length >= CELL_RESULTS_MAX) return;
+      var row = { section: c.section, index: toInt(c.index, 0), source: source, result: result };
+      if (typeof c.set === 'number' && c.set >= 0) row.set = Math.floor(c.set);
+      rows.push(row);
     });
     return { totals: totals, rows: rows };
   }
@@ -5417,7 +5420,9 @@ function stickerhubLarkBoot(win, doc, config) {
     state.usageSnapshot = packUsage();
     state.sentThisOpen = false;
     refreshNativeData();
+    cancelPrime();
     harvest.sig = '';
+    harvest.host = null;
     harvest.primed = false;
     cellLog = {};
     resetScroll();
@@ -5440,6 +5445,7 @@ function stickerhubLarkBoot(win, doc, config) {
   }
 
   function dropAttachment() {
+    cancelPrime();
     closeMenu();
     SHL.detachFromPanel(root.att);
     root.att = null;
@@ -5473,6 +5479,7 @@ function stickerhubLarkBoot(win, doc, config) {
   }
 
   function setOverlay(open) {
+    if (!open) cancelPrime();
     state.overlayOpen = open;
     closeMenu();
     render();
@@ -5486,6 +5493,7 @@ function stickerhubLarkBoot(win, doc, config) {
     state.panelTab = SHL.panelTabOf(tab);
     save(LS_PANEL_TAB, state.panelTab);
     harvest.primed = true; // 用户自己切换后不再自动切原生页签
+    cancelPrime();
     if (state.panelTab === 'emoji') {
       setOverlay(false);
       clickNativeTab(SHL.NATIVE_TAB_EMOJI);
@@ -5541,18 +5549,20 @@ function stickerhubLarkBoot(win, doc, config) {
    * 在我们的节点里加载不了（1.8.4 实机诊断）。因此从当前已渲染的原生格子收集图片：先直接借用格子里已加载的地址
    * 显示，同时经 AKKIA-794 的原图缓存写入本机，之后重开面板直接用缓存。
    */
-  var harvest = { sig: '', srcByKey: {}, captured: 0, cells: 0, icons: {}, primed: false };
+  var harvest = { sig: '', host: null, srcByKey: {}, captured: 0, cells: 0, icons: {}, primed: false, prime: null };
 
   function harvestNativeImages() {
     var att = root.att;
     if (!att || !state.nativeHost || fx.isDisposed()) return;
     var imgs;
     try { imgs = att.root.querySelectorAll(SHL.NATIVE_STICKER_SEL + ' img, ' + NATIVE_TOOLBAR_IMG_SEL); } catch (e) { return; }
+    // 按实际地址与当前提交树识别变化：换页后格子数量、地址长度都可能不变，但地址或格子归属（宿主 Fiber 重新提交）会变
     var sig = imgs.length + '|' + Array.prototype.map.call(imgs, function (i) {
-      return (i.complete && i.naturalWidth ? 1 : 0) + ':' + String(i.currentSrc || i.src || '').length;
-    }).join(',');
-    if (sig === harvest.sig) return;
+      return (i.complete && i.naturalWidth ? 1 : 0) + ':' + String(i.currentSrc || i.src || '');
+    }).join('\n');
+    if (sig === harvest.sig && state.nativeHost === harvest.host) return;
     harvest.sig = sig;
+    harvest.host = state.nativeHost;
     var cells = [];
     try { cells = SHL.nativeCellKeys(state.nativeHost); } catch (e) { cells = []; }
     harvest.cells = cells.length;
@@ -5606,13 +5616,27 @@ function stickerhubLarkBoot(win, doc, config) {
     (state.native.sets || []).forEach(function (set) { if (needsImages(set.entries)) queue.push({ setId: set.setId }); });
     if (!queue.length) return;
     queue.push(SHL.NATIVE_TAB_EMOJI);
+    // 队列只属于这一次打开：面板关闭 / 重新挂载、切到 Emoji 或用户自己切换页签时取消（cancelPrime），旧计时器不再点击
+    var job = { att: root.att, timer: null };
+    harvest.prime = job;
     var step = function () {
-      if (!queue.length || !root.att || !state.overlayOpen || fx.isDisposed()) return;
+      job.timer = null;
+      if (harvest.prime !== job || root.att !== job.att || !state.overlayOpen || fx.isDisposed() || !queue.length) {
+        if (harvest.prime === job) harvest.prime = null;
+        return;
+      }
       clickNativeTab(queue.shift());
-      fx.timeout(step, PRIME_STEP_MS);
+      job.timer = fx.timeout(step, PRIME_STEP_MS);
     };
     step();
   }
+
+  function cancelPrime() {
+    var job = harvest.prime;
+    harvest.prime = null;
+    if (job && job.timer) fx.clear(job.timer);
+  }
+
 
 
   // 从原生面板读取 ❤️ 收藏与原生贴纸包；有变化时返回 true
@@ -6384,9 +6408,15 @@ function stickerhubLarkBoot(win, doc, config) {
   function nativeStickerImg(sticker, meta) {
     var m = meta || {};
     var makePh = typeof m.placeholder === 'function' ? m.placeholder : nativePlaceholder;
-    var logKey = m.section ? m.section + ':' + toIntUi(m.index) : '';
+    // 同一分区类别下按包序号（set，原生包在列表中的位置，不是包标识）与格子序号区分
+    var setNo = typeof m.set === 'number' && m.set >= 0 ? Math.floor(m.set) : -1;
+    var logKey = m.section ? m.section + ':' + setNo + ':' + toIntUi(m.index) : '';
+    var lastFailed = ''; // 最后一个加载失败的来源：所有来源都失败时记为「该来源 / error」，与从未有来源区分
     var log = function (source, result) {
-      if (logKey) cellLog[logKey] = { section: m.section, index: toIntUi(m.index), source: source, result: result };
+      if (!logKey) return;
+      var row = { section: m.section, index: toIntUi(m.index), source: source, result: result };
+      if (setNo >= 0) row.set = setNo;
+      cellLog[logKey] = row;
     };
     var src = SHL.nativeImageSources(sticker);
     if (!src) { log('none', 'no_source'); return makePh(); }
@@ -6402,7 +6432,8 @@ function stickerhubLarkBoot(win, doc, config) {
       onload: function () { log(kindOf(chain.current()), 'ok'); },
       onerror: function () {
         var cur = chain.current();
-        log(kindOf(cur), 'error');
+        lastFailed = kindOf(cur);
+        log(lastFailed, 'error');
         if (cur.kind === 'cache') {
           if (live && cur.url === live) { live = ''; delete harvest.srcByKey[src.key]; } else nativeImageBroken(src.key);
         }
@@ -6418,6 +6449,8 @@ function stickerhubLarkBoot(win, doc, config) {
       if (cur.kind !== 'none') {
         node.src = cur.kind === 'cache' ? cur.url : thumbSrc(cur.url);
         log(kindOf(cur), 'pending');
+      } else if (lastFailed) {
+        log(lastFailed, 'error'); // 所有来源都加载失败：保留最后失败的来源
       } else {
         log('none', 'no_source');
       }
@@ -6772,7 +6805,9 @@ function stickerhubLarkBoot(win, doc, config) {
       class: 'shl-cell', title: cellTitle(e),
       onclick: function (ev) { sendEntry(section, e, ev.shiftKey, ev.altKey); },
       oncontextmenu: function (ev) { openMenu(ev, section, e); },
-    }, [e.native ? nativeStickerImg(SHL.nativeImageInput(e.item), { section: cellSection(section), index: section.entries.indexOf(e) }) :
+    }, [e.native ? nativeStickerImg(SHL.nativeImageInput(e.item), {
+      section: cellSection(section), index: section.entries.indexOf(e), set: setOrdinal(section),
+    }) :
       img(e.item.thumbUrl, e.item.emoji)]);
   }
 
@@ -6789,6 +6824,14 @@ function stickerhubLarkBoot(win, doc, config) {
     return (s.kind === 'lark' ? '飞书贴纸包 · ' : 'StickerHub · ') + s.title + '（' + s.count + '）';
   }
 
+  // 原生包在读到的包列表里的位置（诊断用，不输出包标识）；不是原生包时为 -1
+  function setOrdinal(section) {
+    if (!section || section.kind !== 'lark') return -1;
+    var sets = state.native.sets || [];
+    for (var i = 0; i < sets.length; i++) if (sets[i].setId === section.setId) return i;
+    return -1;
+  }
+
   // 诊断里的分区类别：原生格子只会出现在 ❤️、原生包与最近使用（搜索只搜 StickerHub 贴纸）
   function cellSection(section) {
     return section.kind === 'favorites' ? 'favorites' : section.kind === 'lark' ? 'lark' : 'recent';
@@ -6800,11 +6843,28 @@ function stickerhubLarkBoot(win, doc, config) {
    */
   function larkCover(s) {
     var text = function () { return el('span', { text: s.title.slice(0, 2) }); };
+    var fromSticker = function () {
+      if (s.entries[0]) {
+        return nativeStickerImg(SHL.nativeImageInput(s.entries[0].item), { section: 'nav', index: 0, set: setOrdinal(s), placeholder: text });
+      }
+      return text();
+    };
     var live = harvest.icons[s.setId];
-    if (live) return coverImg(live, s.title, false);
-    if (s.entries[0]) return nativeStickerImg(SHL.nativeImageInput(s.entries[0].item), { section: 'nav', index: 0, placeholder: text });
+    if (live) {
+      var node = el('img', {
+        alt: s.title, decoding: 'async', referrerpolicy: 'no-referrer',
+        onerror: function () {
+          if (harvest.icons[s.setId] === live) delete harvest.icons[s.setId];
+          if (node.parentNode) node.parentNode.replaceChild(fromSticker(), node);
+        },
+      });
+      node.src = live;
+      return node;
+    }
+    if (s.entries[0]) return fromSticker();
     return s.cover ? coverImg(s.cover, s.title, false) : text();
   }
+
 
   function renderNav(sections) {
     var update = pendingUpdate();

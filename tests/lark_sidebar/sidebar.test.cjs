@@ -2463,17 +2463,17 @@ test('nativeStickerImg borrows the address of a rendered native cell and drops o
   const out = fn(SHL.nativeImageInput(fav.item), { section: 'favorites', index: 0 });
   cell.children.push(out); out.parentNode = cell;
   assert.equal(out.src, 'https://cdn.example.test/small/img_v3_fav_a.png');
-  assert.deepEqual(log['favorites:0'], { section: 'favorites', index: 0, source: 'small', result: 'pending' });
-  out.attrs.onerror(); // smallUrl 加载失败 → 占位
+  assert.deepEqual(log['favorites:-1:0'], { section: 'favorites', index: 0, source: 'small', result: 'pending' });
+  out.attrs.onerror(); // smallUrl 加载失败 → 占位，诊断保留最后失败的来源（不是「从未有图」）
   assert.equal(cell.children[0].tag, 'span');
-  assert.deepEqual(log['favorites:0'], { section: 'favorites', index: 0, source: 'none', result: 'no_source' });
+  assert.deepEqual(log['favorites:-1:0'], { section: 'favorites', index: 0, source: 'small', result: 'error' });
   // 原生格子渲染出来后借用它的地址
   harvest.srcByKey['img_v3_fav_a'] = 'blob:file:///native-cell';
   cell.children[0].shlNativeView.useLive('blob:file:///native-cell');
   assert.equal(cell.children[0].tag, 'img');
   assert.equal(cell.children[0].src, 'blob:file:///native-cell');
   cell.children[0].attrs.onload();
-  assert.deepEqual(log['favorites:0'], { section: 'favorites', index: 0, source: 'live', result: 'ok' });
+  assert.deepEqual(log['favorites:-1:0'], { section: 'favorites', index: 0, source: 'live', result: 'ok' });
   // 借来的地址失效：撤掉借用，不当作原图缓存损坏
   cell.children[0].attrs.onerror();
   assert.deepEqual(broken, []);
@@ -2481,7 +2481,13 @@ test('nativeStickerImg borrows the address of a rendered native cell and drops o
   // 新渲染的格子直接用已借到的地址
   harvest.srcByKey['img_v3_fav_a'] = 'blob:file:///native-cell-2';
   assert.equal(fn(SHL.nativeImageInput(fav.item), { section: 'favorites', index: 1 }).src, 'blob:file:///native-cell-2');
-  assert.equal(log['favorites:1'].source, 'live');
+  assert.equal(log['favorites:-1:1'].source, 'live');
+  // 不同原生包的同序号格子分开记录（包序号，不含包标识）；从未有来源记为 none / no_source
+  fn({ kind: 'native', key: 'img_v3_s0' }, { section: 'lark', index: 0, set: 0 });
+  fn({ kind: 'native', key: 'img_v3_s1' }, { section: 'lark', index: 0, set: 1 });
+  assert.deepEqual(log['lark:0:0'], { section: 'lark', index: 0, source: 'none', result: 'no_source', set: 0 });
+  assert.deepEqual(log['lark:1:0'], { section: 'lark', index: 0, source: 'none', result: 'no_source', set: 1 });
+  assert.ok(!JSON.stringify(log).includes('img_v3'));
   // 没有任何来源：自定义占位
   const text = mk('span', { class: 'text' });
   assert.equal(fn({ kind: 'native', key: '' }, { section: 'nav', index: 0, placeholder: () => text }), text);
@@ -4665,11 +4671,12 @@ test('per-cell image results are summarized without keys or addresses', () => {
   const out = SHL.summarizeCellResults([
     { section: 'favorites', index: 0, source: 'small', result: 'error', key: 'img_v3_secret' },
     { section: 'favorites', index: 1, source: 'live', result: 'ok' },
-    { section: 'lark', index: 0, source: 'none', result: 'no_source' },
+    { section: 'lark', index: 0, source: 'none', result: 'no_source', set: 1 },
     { section: 'evil', index: 0, source: 'x', result: 'y' },
   ]);
   assert.deepEqual(out.totals, { 'favorites.small.error': 1, 'favorites.live.ok': 1, 'lark.none.no_source': 1 });
   assert.equal(out.rows.length, 3);
+  assert.equal(out.rows[2].set, 1);
   assert.ok(!JSON.stringify(out).includes('img_v3'));
   const full = SHL.summarizePanelData([], [], 0, 'stickers', {
     tabs: { method: 'set_count', emoji: 1, favorites: 2 }, harvest: { cells: 3 }, cells: [{ section: 'recent', index: 2, source: 'cache', result: 'ok' }],

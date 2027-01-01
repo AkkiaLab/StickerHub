@@ -841,7 +841,24 @@ function withQuery(node) {
   });
 }
 
-test('native images are borrowed from rendered native cells and native tabs are recognised by structure (＋ first)', () => {
+// 在设置页点「立即采集并复制」，从剪贴板拿到诊断 JSON 的 stickerPanel 分区（假环境里没有的运行时探测会按失败结算）
+async function collectStickerPanel(env, panelRoot) {
+  let copied = '';
+  env.win.navigator.clipboard.writeText = (text) => { copied = text; return Promise.resolve(); };
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  fire(byClass(overlay, 'shl-nav')[0].children[0], 'click'); // ⚙
+  const btn = findAll(overlay, (n) => n.tagName === 'BUTTON' && textOf(n) === '立即采集并复制')[0];
+  fire(btn, 'click');
+  for (let i = 0; i < 20 && !copied; i++) {
+    await flush();
+    for (const [id, t] of [...env.timers]) if (t.kind === 'timeout' && t.ms <= 3000) { env.timers.delete(id); t.fn(); }
+  }
+  assert.ok(copied, '诊断已复制');
+  return JSON.parse(copied).stickerPanel;
+}
+
+// 实机结构的模拟原生面板：底栏 ＋、😀、❤️、原生包（没有 .toolbar-item），内容区有一个飞书已加载完成的收藏格子
+function nativeFixture() {
   const { env, panelRoot } = panelEnv();
   const doc = env.doc;
   const mk = (tag, cls, children) => {
@@ -879,6 +896,16 @@ test('native images are borrowed from rendered native cells and native tabs are 
   const kids = tabFibers.concat([cellFiber]);
   kids.forEach((c, i) => { c.return = host; if (i === 0) host.child = c; if (kids[i + 1]) c.sibling = kids[i + 1]; });
 
+  const tick = () => {
+    for (const [, t] of [...env.timers]) if (t.kind === 'interval' && t.ms === 400) { t.fn(); break; }
+    env.runFrames();
+  };
+  const fireTimeout = (ms) => env.fire(ms);
+  return { env, panelRoot, tabs, clicks, cell, cellImg, cellFiber, host, tick, fireTimeout };
+}
+
+test('native images are borrowed from rendered native cells and native tabs are recognised by structure (＋ first)', async () => {
+  const { env, panelRoot, clicks, cellImg, cellFiber, tick } = nativeFixture();
   const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
   const inst = exp.boot(env.win, env.doc, {});
   env.runFrames();
@@ -887,10 +914,27 @@ test('native images are borrowed from rendered native cells and native tabs are 
   // 首次渲染：只有原生数据里的地址（实机在我们的节点里加载不了）
   assert.equal(favImg().src, 'https://cdn.example.test/o/img_v3_fav_a.gif');
   // 下一轮 tick 从已渲染的原生格子借到原图；之后渲染的格子直接使用
-  for (const [, t] of [...env.timers]) if (t.kind === 'interval' && t.ms === 400) { t.fn(); break; }
-  env.runFrames();
+  tick();
   fire(byClass(panelRoot, 'shl-bar')[0].children[1], 'click'); // 重画
   assert.equal(favImg().src, 'blob:file:///native-fav-a');
+  // 换页：同一个格子换成另一张贴纸（key 与等长的地址都变了，格子数量与加载状态不变）也要收到
+  cellFiber.memoizedProps = { imageSource: { source: { key: 'img_v3_fav_b' } } };
+  cellImg.currentSrc = 'blob:file:///native-fav-b';
+  tick();
+  fire(byClass(panelRoot, 'shl-bar')[0].children[1], 'click');
+  const favB = findAll(overlay, (n) => n.tagName === 'IMG' && n.attrs['data-shl-native-key'] === 'img_v3_fav_b')[0];
+  assert.equal(favB.src, 'blob:file:///native-fav-b');
+  // 借来的地址失效、也没有其他来源：诊断记录最后失败的来源，而不是「从未有图」
+  favB.listeners.filter((l) => l.type === 'error').forEach((l) => l.fn({}));
+  favB.listeners.filter((l) => l.type === 'error').forEach((l) => l.fn({}));
+  const panel = await collectStickerPanel(env, panelRoot);
+  const rowB = panel.cells.rows.find((r) => r.section === 'favorites' && r.index === 1);
+  assert.deepEqual(rowB, { section: 'favorites', index: 1, source: 'original', result: 'error' });
+  assert.equal(panel.tabs.emoji, 1);
+  assert.equal(panel.tabs.favorites, 2);
+  assert.equal(panel.harvest.captured, 2);
+  assert.ok(!JSON.stringify(panel).includes('img_v3') && !JSON.stringify(panel).includes('blob:'));
+  fire(byClass(overlay, 'shl-back')[0], 'click');
   // 原生包底栏封面用原生页签上的图标
   const navImgs = findAll(byClass(overlay, 'shl-nav-tabs')[0], (n) => n.tagName === 'IMG');
   assert.ok(navImgs.some((n) => n.src === 'blob:file:///set-icon'));
@@ -907,6 +951,66 @@ test('native images are borrowed from rendered native cells and native tabs are 
   fire(byClass(overlay, 'shl-menu')[0].children[2], 'click');
   assert.deepEqual(clicks, [2]);
 
+  inst.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('the automatic native tab tour is bound to one opening: user takeover or reopening cancels it', () => {
+  const { env, panelRoot, clicks, fireTimeout, tick } = nativeFixture();
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  // 打开后自动切到 ❤️（收藏格子还没有原图），700ms 后才会点下一个
+  fireTimeout(800);
+  assert.deepEqual(clicks, [2]);
+  // 用户切到 Emoji 再切回表情：旧队列取消，旧计时器不再点击
+  fire(byClass(bar, 'shl-mode')[0], 'click');
+  fire(byClass(bar, 'shl-mode')[1], 'click');
+  clicks.length = 0;
+  fireTimeout(700);
+  fireTimeout(700);
+  assert.deepEqual(clicks, []);
+
+  // 关闭后重新打开：上一次打开的队列也不会点到新面板上
+  const panels = env.doc.__testPanels;
+  const exp2 = inst; // 同一实例
+  exp2.dispose();
+  const inst2 = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc).boot(env.win, env.doc, {});
+  env.runFrames();
+  fireTimeout(800);
+  assert.deepEqual(clicks, [2]);
+  env.doc.__testPanels = [];
+  tick(); // 面板关闭
+  env.doc.__testPanels = panels;
+  tick(); // 重新打开（新挂载）
+  clicks.length = 0;
+  fireTimeout(700);
+  assert.deepEqual(clicks, []);
+  inst2.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('a broken borrowed pack icon falls back to the first sticker, then to text', () => {
+  const { env, panelRoot, tick } = nativeFixture();
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  tick(); // 收集原生页签图标
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const navTabs = () => byClass(overlay, 'shl-nav-tabs')[0];
+  const icon = findAll(navTabs(), (n) => n.tagName === 'IMG' && n.src === 'blob:file:///set-icon')[0];
+  assert.ok(icon);
+  icon.listeners.filter((l) => l.type === 'error').forEach((l) => l.fn({}));
+  // 换成包里第一张贴纸（走原生贴纸图片来源），不是文字
+  const btn = navTabs().children.at(-1);
+  const sticker = findAll(btn, (n) => n.tagName === 'IMG')[0];
+  assert.equal(sticker.attrs['data-shl-native-key'], 'img_v3_set_a');
+  // 第一张贴纸也加载失败：最后才显示包名前两个字
+  sticker.listeners.filter((l) => l.type === 'error').forEach((l) => l.fn({}));
+  assert.equal(textOf(btn), '飞书');
   inst.dispose();
   env.body.removeChild(panelRoot);
   assert.deepEqual(env.counts(), ZERO);
