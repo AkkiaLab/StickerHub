@@ -10,6 +10,8 @@ schema 版本记录在 ``PRAGMA user_version``：
 - 版本 3：``sync_tokens`` 改为每台设备一条（独立主键 ``id``、设备名 ``label``、来源 ``source``），
   同一账号可同时持有多个 Sync Token 并按条吊销；新增浏览器一键登录（Device Flow）的
   授权请求表 ``device_auth_requests``（只存设备码与确认码的哈希，不存任何令牌明文）。
+- 版本 4：新增飞书侧边栏「最近使用」按账号同步表 ``recent_stickers``：每个账号每条记录一行，
+  分别记录最近一次使用与最近一次移除的时间（毫秒），两者取较新者决定记录是否可见（移除即墓碑）。
 
 迁移只增不删：旧表与旧列保持原样，已有绑定数据在迁移中补齐 ``user_id``。唯一例外是 v3 的
 ``sync_tokens``：SQLite 不能修改主键，只能在同一事务内重建该表并原样搬迁已有令牌（哈希、脱敏提示、
@@ -24,7 +26,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS platform_bindings (
@@ -171,6 +173,26 @@ CREATE TABLE IF NOT EXISTS device_auth_requests (
 )
 """
 
+# v4：entry_key 为 'packId:itemId'（StickerHub 贴纸）或 'native:<key>'（飞书原生贴纸）；
+# used_at / removed_at 为客户端上报的毫秒时间戳（不晚于服务端当前时间），
+# used_at > removed_at（或未移除）时记录可见，否则为墓碑，用于阻止其他设备的旧缓存把已移除的条目加回来
+_V4_RECENT_STICKERS = """
+CREATE TABLE IF NOT EXISTS recent_stickers (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    entry_key TEXT NOT NULL,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    preview TEXT NOT NULL DEFAULT '',
+    used_at INTEGER NOT NULL DEFAULT 0,
+    removed_at INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, entry_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_recent_stickers_user_used
+ON recent_stickers (user_id, used_at);
+"""
+
 
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30.0)
@@ -202,6 +224,8 @@ def initialize_database(db_path: Path) -> None:
             _migrate_to_v2(conn)
         if version < 3:
             _migrate_to_v3(conn)
+        if version < 4:
+            _migrate_to_v4(conn)
         conn.commit()
 
 
@@ -322,3 +346,10 @@ def _migrate_to_v3(conn: sqlite3.Connection) -> None:
         conn.rollback()
         raise
     logger.info("数据库已迁移到 schema v3: migrated_sync_tokens=%s", migrated)
+
+
+def _migrate_to_v4(conn: sqlite3.Connection) -> None:
+    """只新增 recent_stickers 表，不改动已有表与数据。"""
+    conn.executescript(_V4_RECENT_STICKERS)
+    conn.execute("PRAGMA user_version = 4")
+    logger.info("数据库已迁移到 schema v4")

@@ -265,19 +265,21 @@ def test_v1_database_upgrades_to_v2(tmp_path: Path) -> None:
             "web_bind_codes",
             "app_secrets",
             "device_auth_requests",
+            "recent_stickers",
         ):
             conn.execute(f"DROP TABLE {table}")
         conn.execute("PRAGMA user_version = 1")
 
     initialize_database(db_path)
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
         assert {
             "web_sessions",
             "sync_tokens",
             "web_bind_codes",
             "app_secrets",
             "device_auth_requests",
+            "recent_stickers",
         } <= _tables(conn)
         assert conn.execute("SELECT COUNT(*) FROM platform_bindings").fetchone()[0] == 3
 
@@ -321,7 +323,7 @@ def test_v2_database_upgrades_to_v3_and_keeps_sync_tokens(tmp_path: Path) -> Non
 
     with sqlite3.connect(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert "device_auth_requests" in _tables(conn)
         assert "sync_tokens_v3" not in _tables(conn)
         rows = [
@@ -379,3 +381,51 @@ def test_v3_migration_failure_rolls_back(tmp_path: Path, monkeypatch: pytest.Mon
         columns = {row[1] for row in conn.execute("PRAGMA table_info(sync_tokens)")}
         assert "label" not in columns
         assert conn.execute("SELECT COUNT(*) FROM sync_tokens").fetchone()[0] == 2
+
+
+def _create_v3_db(path: Path) -> None:
+    """停留在 schema v3 的库：已有账号与设备令牌，没有 recent_stickers。"""
+    initialize_database(path)
+    with sqlite3.connect(path) as conn:
+        conn.executescript(
+            """
+            DROP TABLE recent_stickers;
+            INSERT INTO users (id, hub_id, username, created_at, updated_at)
+            VALUES (201, 'hub_v3_a', 'alice', 1, 1);
+            INSERT INTO sync_tokens (user_id, token_hash, token_hint, label, source, created_at)
+            VALUES (201, 'hash_fake_v3', 'shst_aaaa…zzzz', '办公室 Mac', 'device', 1000);
+            PRAGMA user_version = 3;
+            """
+        )
+
+
+def test_v3_database_upgrades_to_v4_and_keeps_data(tmp_path: Path) -> None:
+    db_path = tmp_path / "stickerhub.db"
+    _create_v3_db(db_path)
+
+    initialize_database(db_path)
+
+    backups = list(tmp_path.glob("stickerhub.db.bak-v3-*"))
+    assert len(backups) == 1
+    with sqlite3.connect(backups[0]) as backup_conn:
+        assert backup_conn.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert "recent_stickers" not in _tables(backup_conn)
+
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+        assert "recent_stickers" in _tables(conn)
+        token = conn.execute("SELECT user_id, label, source FROM sync_tokens").fetchall()
+        assert token == [(201, "办公室 Mac", "device")]
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(recent_stickers)")}
+        assert {"user_id", "entry_key", "used_at", "removed_at", "preview"} <= columns
+        # 删除账号时级联删除其最近使用记录
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "INSERT INTO recent_stickers (user_id, entry_key, used_at, updated_at) "
+            "VALUES (201, '1:2', 5, 5)"
+        )
+        conn.execute("DELETE FROM users WHERE id = 201")
+        assert conn.execute("SELECT COUNT(*) FROM recent_stickers").fetchone()[0] == 0
+
+    initialize_database(db_path)
+    assert len(list(tmp_path.glob("stickerhub.db.bak-*"))) == 1

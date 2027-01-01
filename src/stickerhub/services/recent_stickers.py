@@ -1,0 +1,201 @@
+"""飞书侧边栏「最近使用」按账号同步。
+
+同步语义（多设备、可离线）：
+
+- 每个账号每条记录（``entry_id``）一行，分别保存最近一次使用时间 ``used_at`` 与最近一次移除时间
+  ``removed_at``（毫秒，客户端上报）。合并时两者各自取较大值，因此同一批事件按任意顺序、
+  重复上报多少次，结果都相同。
+- ``used_at > removed_at`` 时记录可见；否则视为已移除（墓碑）。其他设备带着旧的本地缓存合并上传时，
+  旧的使用时间比不过墓碑，已移除的条目不会被加回来。
+- 客户端时间戳不得晚于服务端当前时间（超出的按当前时间截断），
+  避免时钟超前的设备让某条记录永远置顶或永远无法移除。
+- 可见记录只保留最近 ``RECENT_MAX`` 条；墓碑保留 ``TOMBSTONE_TTL_MS`` 内最近的 ``TOMBSTONE_MAX`` 条，
+  每个账号的行数因此有固定上限。
+"""
+
+import asyncio
+import re
+import sqlite3
+import time
+from collections.abc import Callable, Iterable
+from pathlib import Path
+
+from stickerhub.core.models import RecentRemoval, RecentSticker
+from stickerhub.services.database import connect, initialize_database
+
+# 与侧边栏 sidebar.js 的 RECENT_MAX 保持一致
+RECENT_MAX = 40
+TOMBSTONE_MAX = 200
+TOMBSTONE_TTL_MS = 90 * 24 * 3600 * 1000
+NATIVE_PREFIX = "native:"
+PREVIEW_MAX_LENGTH = 2048
+DIMENSION_MAX = 10000
+
+RECENT_ENTRY_ID_PATTERN = r"^(?:[0-9]{1,18}:[0-9]{1,18}|native:[A-Za-z0-9_-]{1,128})$"
+_ENTRY_ID_RE = re.compile(RECENT_ENTRY_ID_PATTERN)
+# 与侧边栏 safePreview 一致：只保存 http(s) / blob: 预览地址
+_PREVIEW_RE = re.compile(r"^(?:https?:|blob:)", re.IGNORECASE)
+
+
+def is_valid_entry_id(entry_id: str) -> bool:
+    return bool(_ENTRY_ID_RE.fullmatch(entry_id))
+
+
+def _safe_preview(url: str) -> str:
+    value = url.strip()
+    if len(value) > PREVIEW_MAX_LENGTH or not _PREVIEW_RE.match(value):
+        return ""
+    return value
+
+
+def _dimension(value: int) -> int:
+    return value if 0 < value <= DIMENSION_MAX else 0
+
+
+class RecentStickerService:
+    def __init__(
+        self,
+        db_path: str,
+        clock: Callable[[], float] = time.time,
+        max_entries: int = RECENT_MAX,
+    ) -> None:
+        self._db_path = Path(db_path)
+        self._clock = clock
+        self._max_entries = max_entries
+        self._lock = asyncio.Lock()
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries
+
+    def now_ms(self) -> int:
+        return int(self._clock() * 1000)
+
+    async def initialize(self) -> None:
+        async with self._lock:
+            initialize_database(self._db_path)
+
+    async def list_recent(self, user_id: int) -> list[RecentSticker]:
+        async with self._lock:
+            with connect(self._db_path) as conn:
+                return self._select(conn, user_id)
+
+    async def merge(
+        self,
+        user_id: int,
+        uses: Iterable[RecentSticker],
+        removals: Iterable[RecentRemoval],
+    ) -> list[RecentSticker]:
+        """合并一批使用 / 移除事件并返回合并后的可见列表（按使用时间倒序）。
+
+        调用方负责校验 entry_id 格式；不合法的 entry_id 在这里被忽略，不会写入。
+        """
+        now_ms = self.now_ms()
+        async with self._lock:
+            with connect(self._db_path) as conn:
+                for use in uses:
+                    if not is_valid_entry_id(use.entry_id):
+                        continue
+                    self._upsert_use(conn, user_id, use, now_ms)
+                for removal in removals:
+                    if not is_valid_entry_id(removal.entry_id):
+                        continue
+                    self._upsert_removal(conn, user_id, removal, now_ms)
+                self._prune(conn, user_id, now_ms)
+                conn.commit()
+                return self._select(conn, user_id)
+
+    @staticmethod
+    def _upsert_use(
+        conn: sqlite3.Connection, user_id: int, use: RecentSticker, now_ms: int
+    ) -> None:
+        used_at = max(0, min(use.used_at, now_ms))
+        native = use.entry_id.startswith(NATIVE_PREFIX)
+        width = _dimension(use.width) if native else 0
+        height = _dimension(use.height) if native else 0
+        preview = _safe_preview(use.preview) if native else ""
+        # ON CONFLICT 的 SET 右侧引用的是更新前的旧值：尺寸与预览只在本次使用更新、且有值时覆盖
+        conn.execute(
+            """
+            INSERT INTO recent_stickers (
+                user_id, entry_key, width, height, preview, used_at, removed_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
+            ON CONFLICT(user_id, entry_key) DO UPDATE SET
+                width = CASE WHEN excluded.used_at > used_at AND excluded.width > 0
+                    THEN excluded.width ELSE width END,
+                height = CASE WHEN excluded.used_at > used_at AND excluded.height > 0
+                    THEN excluded.height ELSE height END,
+                preview = CASE WHEN excluded.used_at > used_at AND excluded.preview != ''
+                    THEN excluded.preview ELSE preview END,
+                used_at = MAX(used_at, excluded.used_at),
+                updated_at = excluded.updated_at
+            """,
+            (user_id, use.entry_id, width, height, preview, used_at, now_ms),
+        )
+
+    @staticmethod
+    def _upsert_removal(
+        conn: sqlite3.Connection, user_id: int, removal: RecentRemoval, now_ms: int
+    ) -> None:
+        removed_at = max(0, min(removal.removed_at, now_ms))
+        conn.execute(
+            """
+            INSERT INTO recent_stickers (user_id, entry_key, used_at, removed_at, updated_at)
+            VALUES (?, ?, 0, ?, ?)
+            ON CONFLICT(user_id, entry_key) DO UPDATE SET
+                removed_at = MAX(removed_at, excluded.removed_at),
+                updated_at = excluded.updated_at
+            """,
+            (user_id, removal.entry_id, removed_at, now_ms),
+        )
+
+    def _prune(self, conn: sqlite3.Connection, user_id: int, now_ms: int) -> None:
+        # 超出上限的旧可见记录直接删除：即使旧缓存再次上报，它也排不进前 RECENT_MAX 条
+        conn.execute(
+            """
+            DELETE FROM recent_stickers
+            WHERE user_id = ? AND used_at > removed_at AND entry_key NOT IN (
+                SELECT entry_key FROM recent_stickers
+                WHERE user_id = ? AND used_at > removed_at
+                ORDER BY used_at DESC, entry_key
+                LIMIT ?
+            )
+            """,
+            (user_id, user_id, self._max_entries),
+        )
+        conn.execute(
+            """
+            DELETE FROM recent_stickers
+            WHERE user_id = ? AND used_at <= removed_at AND (
+                removed_at < ? OR entry_key NOT IN (
+                    SELECT entry_key FROM recent_stickers
+                    WHERE user_id = ? AND used_at <= removed_at
+                    ORDER BY removed_at DESC, entry_key
+                    LIMIT ?
+                )
+            )
+            """,
+            (user_id, now_ms - TOMBSTONE_TTL_MS, user_id, TOMBSTONE_MAX),
+        )
+
+    def _select(self, conn: sqlite3.Connection, user_id: int) -> list[RecentSticker]:
+        rows = conn.execute(
+            """
+            SELECT entry_key, used_at, width, height, preview FROM recent_stickers
+            WHERE user_id = ? AND used_at > removed_at
+            ORDER BY used_at DESC, entry_key
+            LIMIT ?
+            """,
+            (user_id, self._max_entries),
+        ).fetchall()
+        return [
+            RecentSticker(
+                entry_id=str(row["entry_key"]),
+                used_at=int(row["used_at"]),
+                width=int(row["width"]),
+                height=int(row["height"]),
+                preview=str(row["preview"]),
+            )
+            for row in rows
+        ]

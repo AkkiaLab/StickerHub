@@ -20,6 +20,7 @@ from stickerhub.services.auth import AuthService
 from stickerhub.services.binding import BindingService, BindingStore
 from stickerhub.services.pack_library import PackLibraryService, default_sticker_storage_dir
 from stickerhub.services.pack_store import PackItemRecord, PackStore
+from stickerhub.services.recent_stickers import RecentStickerService
 from stickerhub.utils.rate_limit import SlidingWindowRateLimiter
 
 # 以下域名、账号、贴纸包与 image_key 均为虚构测试数据
@@ -70,6 +71,7 @@ class Env:
     library: PackLibraryService
     source: FakePackSource
     storage: Path
+    recents: RecentStickerService
 
 
 async def _add_pack(
@@ -128,11 +130,13 @@ def _build(
         batch_size=batch_size,
     )
     source = FakePackSource()
+    recents = RecentStickerService(str(db_path))
 
     async def _init() -> bytes:
         await auth.initialize()
         await binding.initialize()
         await library.initialize()
+        await recents.initialize()
         return await auth.get_media_signing_key()
 
     key = asyncio.run(_init())
@@ -145,9 +149,10 @@ def _build(
         pack_source=source,
         rate_limits=limits,
         lark_sidebar=lark_sidebar,
+        recents=recents,
     )
     client = TestClient(app, base_url=BASE_URL)
-    return Env(client, db_path, auth, library, source, storage)
+    return Env(client, db_path, auth, library, source, storage, recents)
 
 
 def _register(client: TestClient, username: str = "alice") -> int:
@@ -1006,3 +1011,156 @@ def test_device_client_endpoints_cors(tmp_path: Path) -> None:
         headers={"Origin": SIDEBAR_ORIGIN, "Access-Control-Request-Method": "POST"},
     )
     assert "access-control-allow-origin" not in approve.headers
+
+
+# ---- 飞书侧边栏「最近使用」同步 ----
+
+
+def _sidebar(env: Env, token: str) -> tuple[TestClient, dict[str, str]]:
+    # 侧边栏请求：独立客户端、无会话 Cookie，飞书 file:// 页面的写请求带不可校验的来源
+    client = TestClient(env.client.app, base_url=BASE_URL)
+    return client, {"Authorization": f"Bearer {token}", "Sec-Fetch-Site": "cross-site"}
+
+
+def test_recent_sync_shared_across_devices(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    user_id = _register(env.client)
+    device_a, headers_a = _sidebar(env, _sync_token(env))
+    device_b, headers_b = _sidebar(env, _sync_token(env))
+    now = env.recents.now_ms()
+
+    empty = device_a.get("/api/sync/recent", headers=headers_a)
+    assert empty.status_code == 200
+    body = empty.json()
+    assert body["items"] == [] and body["account"] == str(user_id) and body["max"] == 40
+    assert body["version"] == 1 and isinstance(body["server_time"], int)
+    assert empty.headers["cache-control"] == "no-store"
+
+    resp = device_a.post(
+        "/api/sync/recent",
+        json={
+            "used": [
+                {"id": "1:10", "used_at": now - 300},
+                {
+                    "id": "native:img_v3_fake",
+                    "used_at": now - 200,
+                    "width": 240,
+                    "height": 200,
+                    "preview": "https://cdn.example.test/fake.png",
+                },
+            ]
+        },
+        headers=headers_a,
+    )
+    assert resp.status_code == 200, resp.text
+    assert [i["id"] for i in resp.json()["items"]] == ["native:img_v3_fake", "1:10"]
+
+    # 设备 B（同账号的另一枚 Sync Token）看到同一份列表
+    items = device_b.get("/api/sync/recent", headers=headers_b).json()["items"]
+    assert items == [
+        {
+            "id": "native:img_v3_fake",
+            "used_at": now - 200,
+            "key": "img_v3_fake",
+            "width": 240,
+            "height": 200,
+            "preview": "https://cdn.example.test/fake.png",
+        },
+        {"id": "1:10", "used_at": now - 300},
+    ]
+
+    # 设备 B 移除一条，设备 A 的旧缓存再合并上传也不会加回来
+    device_b.post(
+        "/api/sync/recent",
+        json={"removed": [{"id": "1:10", "removed_at": now - 100}]},
+        headers=headers_b,
+    )
+    stale = device_a.post(
+        "/api/sync/recent", json={"used": [{"id": "1:10", "used_at": now - 300}]}, headers=headers_a
+    )
+    assert [i["id"] for i in stale.json()["items"]] == ["native:img_v3_fake"]
+
+
+def test_recent_sync_isolated_between_accounts(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    _register(env.client, "alice")
+    alice, alice_headers = _sidebar(env, _sync_token(env))
+    env.client.post("/api/auth/logout")
+    bob_id = _register(env.client, "bob")
+    bob, bob_headers = _sidebar(env, _sync_token(env))
+    now = env.recents.now_ms()
+
+    alice.post(
+        "/api/sync/recent", json={"used": [{"id": "1:10", "used_at": now}]}, headers=alice_headers
+    )
+    body = bob.get("/api/sync/recent", headers=bob_headers).json()
+    assert body["items"] == [] and body["account"] == str(bob_id)
+    # bob 的移除不影响 alice
+    bob.post(
+        "/api/sync/recent",
+        json={"removed": [{"id": "1:10", "removed_at": now}]},
+        headers=bob_headers,
+    )
+    assert alice.get("/api/sync/recent", headers=alice_headers).json()["items"][0]["id"] == "1:10"
+
+
+def test_recent_sync_requires_sync_token(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    _register(env.client)
+    # 会话 Cookie 不能访问同步接口
+    assert env.client.get("/api/sync/recent").status_code == 401
+    assert env.client.post("/api/sync/recent", json={}).status_code == 401
+    anon = TestClient(env.client.app, base_url=BASE_URL)
+    bad = {"Authorization": "Bearer shst_fake_invalid"}
+    assert anon.get("/api/sync/recent", headers=bad).status_code == 401
+    assert anon.post("/api/sync/recent", json={}, headers=bad).status_code == 401
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"used": [{"id": "1:10"}]},
+        {"used": [{"id": "../etc", "used_at": 1}]},
+        {"used": [{"id": "native:bad key", "used_at": 1}]},
+        {"used": [{"id": "1:10", "used_at": 0}]},
+        {"used": [{"id": "1:10", "used_at": 2**53}]},
+        {"used": [{"id": "native:k", "used_at": 1, "preview": "x" * 2049}]},
+        {"used": [{"id": "native:k", "used_at": 1, "width": -1}]},
+        {"removed": [{"id": "1:10", "removed_at": -5}]},
+        {"used": [{"id": f"1:{i}", "used_at": 1} for i in range(51)]},
+        {"removed": [{"id": f"1:{i}", "removed_at": 1} for i in range(101)]},
+    ],
+)
+def test_recent_sync_rejects_invalid_body(tmp_path: Path, body: dict[str, object]) -> None:
+    env = _build(tmp_path)
+    _register(env.client)
+    sidebar, headers = _sidebar(env, _sync_token(env))
+    resp = sidebar.post("/api/sync/recent", json=body, headers=headers)
+    assert resp.status_code == 422
+    assert sidebar.get("/api/sync/recent", headers=headers).json()["items"] == []
+
+
+def test_recent_sync_rate_limited_by_sync_token(tmp_path: Path) -> None:
+    limits = RateLimits(sync_token=SlidingWindowRateLimiter(2, 60))
+    env = _build(tmp_path, limits=limits)
+    _register(env.client)
+    sidebar, headers = _sidebar(env, _sync_token(env))
+    assert sidebar.get("/api/sync/recent", headers=headers).status_code == 200
+    assert sidebar.post("/api/sync/recent", json={}, headers=headers).status_code == 200
+    assert sidebar.get("/api/sync/recent", headers=headers).status_code == 429
+
+
+def test_recent_sync_disabled_without_service(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    _register(env.client)
+    token = _sync_token(env)
+    app = create_web_app(
+        auth=env.auth,
+        binding=BindingService(store=BindingStore(str(env.db_path))),
+        packs=env.library,
+        media_signing_key=b"k" * 32,
+        config=WebConfig(base_url=BASE_URL),
+    )
+    client = TestClient(app, base_url=BASE_URL)
+    headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/sync/recent", headers=headers).status_code == 404

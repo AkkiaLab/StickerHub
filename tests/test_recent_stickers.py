@@ -1,0 +1,178 @@
+import asyncio
+import sqlite3
+from pathlib import Path
+
+from stickerhub.core.models import RecentRemoval, RecentSticker
+from stickerhub.services.database import connect, ensure_user_for_hub
+from stickerhub.services.recent_stickers import (
+    TOMBSTONE_MAX,
+    TOMBSTONE_TTL_MS,
+    RecentStickerService,
+)
+
+# 以下贴纸 ID、飞书 key 与预览地址均为虚构测试数据
+NOW_S = 1_800_000_000.0
+NOW_MS = int(NOW_S * 1000)
+
+
+class Clock:
+    def __init__(self, now: float = NOW_S) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def _service(tmp_path: Path, clock: Clock | None = None, max_entries: int = 40):
+    db_path = tmp_path / "stickerhub.db"
+    service = RecentStickerService(str(db_path), clock=clock or Clock(), max_entries=max_entries)
+    asyncio.run(service.initialize())
+    with connect(db_path) as conn:
+        alice = ensure_user_for_hub(conn, "hub_alice")
+        bob = ensure_user_for_hub(conn, "hub_bob")
+        conn.commit()
+    return service, alice, bob
+
+
+def _ids(entries: list[RecentSticker]) -> list[str]:
+    return [e.entry_id for e in entries]
+
+
+def _merge(service, user_id, uses=(), removals=()) -> list[RecentSticker]:
+    return asyncio.run(service.merge(user_id, list(uses), list(removals)))
+
+
+def _use(entry_id: str, at: int, **kw) -> RecentSticker:
+    return RecentSticker(entry_id=entry_id, used_at=at, **kw)
+
+
+def test_merge_orders_by_used_at_and_dedups(tmp_path: Path) -> None:
+    service, alice, _ = _service(tmp_path)
+    _merge(service, alice, [_use("1:10", NOW_MS - 300), _use("1:11", NOW_MS - 200)])
+    result = _merge(service, alice, [_use("1:10", NOW_MS - 100)])
+    assert _ids(result) == ["1:10", "1:11"]
+    assert result[0].used_at == NOW_MS - 100
+    # 旧时间戳重复上报不会把记录排回后面
+    result = _merge(service, alice, [_use("1:10", NOW_MS - 999)])
+    assert _ids(result) == ["1:10", "1:11"] and result[0].used_at == NOW_MS - 100
+    assert _ids(asyncio.run(service.list_recent(alice))) == ["1:10", "1:11"]
+
+
+def test_removal_tombstone_blocks_stale_cache(tmp_path: Path) -> None:
+    service, alice, _ = _service(tmp_path)
+    _merge(service, alice, [_use("1:10", NOW_MS - 300), _use("native:img_v3_fake", NOW_MS - 200)])
+    result = _merge(service, alice, removals=[RecentRemoval("1:10", NOW_MS - 100)])
+    assert _ids(result) == ["native:img_v3_fake"]
+    # 另一台设备的旧缓存带着更早的使用时间合并上传：不会把已移除的条目加回来
+    result = _merge(service, alice, [_use("1:10", NOW_MS - 300)])
+    assert _ids(result) == ["native:img_v3_fake"]
+    # 移除之后再次使用：重新出现在最前
+    result = _merge(service, alice, [_use("1:10", NOW_MS - 50)])
+    assert _ids(result) == ["1:10", "native:img_v3_fake"]
+
+
+def test_removal_and_use_at_same_time_counts_as_removed(tmp_path: Path) -> None:
+    service, alice, _ = _service(tmp_path)
+    result = _merge(
+        service, alice, [_use("1:10", NOW_MS - 10)], [RecentRemoval("1:10", NOW_MS - 10)]
+    )
+    assert result == []
+
+
+def test_merge_is_order_independent(tmp_path: Path) -> None:
+    uses = [_use("1:10", NOW_MS - 300), _use("1:10", NOW_MS - 100)]
+    removals = [RecentRemoval("1:10", NOW_MS - 200)]
+    service_a, alice_a, _ = _service(tmp_path / "a")
+    service_b, alice_b, _ = _service(tmp_path / "b")
+    _merge(service_a, alice_a, uses, removals)
+    _merge(service_b, alice_b, removals=removals)
+    _merge(service_b, alice_b, list(reversed(uses)))
+    assert _ids(asyncio.run(service_a.list_recent(alice_a))) == ["1:10"]
+    assert _ids(asyncio.run(service_b.list_recent(alice_b))) == ["1:10"]
+
+
+def test_future_timestamps_are_clamped_to_server_time(tmp_path: Path) -> None:
+    clock = Clock()
+    service, alice, _ = _service(tmp_path, clock)
+    result = _merge(service, alice, [_use("1:10", NOW_MS + 10**9)])
+    assert result[0].used_at == NOW_MS
+    # 时钟超前的设备也不会让记录无法移除
+    clock.now += 1
+    assert _merge(service, alice, removals=[RecentRemoval("1:10", NOW_MS + 500)]) == []
+
+
+def test_cap_keeps_newest_entries(tmp_path: Path) -> None:
+    service, alice, _ = _service(tmp_path, max_entries=3)
+    uses = [_use(f"1:{i}", NOW_MS - 1000 + i) for i in range(5)]
+    result = _merge(service, alice, uses)
+    assert _ids(result) == ["1:4", "1:3", "1:2"]
+    with sqlite3.connect(tmp_path / "stickerhub.db") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM recent_stickers").fetchone()[0] == 3
+
+
+def test_tombstones_are_bounded(tmp_path: Path) -> None:
+    service, alice, _ = _service(tmp_path)
+    old = [RecentRemoval("1:1", NOW_MS - TOMBSTONE_TTL_MS - 1)]
+    many = [RecentRemoval(f"2:{i}", NOW_MS - 10_000 + i) for i in range(TOMBSTONE_MAX + 5)]
+    _merge(service, alice, removals=old + many)
+    with sqlite3.connect(tmp_path / "stickerhub.db") as conn:
+        keys = {row[0] for row in conn.execute("SELECT entry_key FROM recent_stickers")}
+    assert len(keys) == TOMBSTONE_MAX
+    assert "1:1" not in keys and "2:0" not in keys and f"2:{TOMBSTONE_MAX + 4}" in keys
+
+
+def test_native_fields_kept_and_sanitized(tmp_path: Path) -> None:
+    service, alice, _ = _service(tmp_path)
+    result = _merge(
+        service,
+        alice,
+        [
+            _use(
+                "native:img_v3_fake",
+                NOW_MS - 100,
+                width=240,
+                height=200,
+                preview="https://cdn.example.test/fake.png",
+            ),
+            _use("1:10", NOW_MS - 200, width=99, height=99, preview="https://x.example.test/a"),
+            _use("native:img_v3_bad", NOW_MS - 300, preview="javascript:alert(1)"),
+        ],
+    )
+    native, hub, bad = result
+    assert (native.width, native.height, native.preview) == (
+        240,
+        200,
+        "https://cdn.example.test/fake.png",
+    )
+    # StickerHub 贴纸只按 ID 记录，不保存尺寸与预览
+    assert (hub.width, hub.height, hub.preview) == (0, 0, "")
+    assert bad.preview == ""
+    # 更早的上报不覆盖预览；更新的上报没有预览时保留原值
+    result = _merge(
+        service,
+        alice,
+        [
+            _use("native:img_v3_fake", NOW_MS - 150, preview="https://cdn.example.test/old.png"),
+            _use("native:img_v3_fake", NOW_MS - 50),
+        ],
+    )
+    assert result[0].preview == "https://cdn.example.test/fake.png" and result[0].width == 240
+
+
+def test_invalid_entry_ids_are_ignored(tmp_path: Path) -> None:
+    service, alice, _ = _service(tmp_path)
+    result = _merge(
+        service,
+        alice,
+        [_use("1:10", NOW_MS - 1), _use("../x", NOW_MS - 1), _use("native:", NOW_MS - 1)],
+        [RecentRemoval("bad id", NOW_MS - 1)],
+    )
+    assert _ids(result) == ["1:10"]
+
+
+def test_users_are_isolated(tmp_path: Path) -> None:
+    service, alice, bob = _service(tmp_path)
+    _merge(service, alice, [_use("1:10", NOW_MS - 100)])
+    assert asyncio.run(service.list_recent(bob)) == []
+    _merge(service, bob, removals=[RecentRemoval("1:10", NOW_MS - 10)])
+    assert _ids(asyncio.run(service.list_recent(alice))) == ["1:10"]

@@ -19,6 +19,7 @@ from stickerhub.services.binding import BindingService, BindingStore
 from stickerhub.services.media_converter import FfmpegMediaNormalizer
 from stickerhub.services.pack_library import PackLibraryService, default_sticker_storage_dir
 from stickerhub.services.pack_store import PackStore
+from stickerhub.services.recent_stickers import RecentStickerService
 from stickerhub.services.relay import RelayStickerUseCase
 from stickerhub.utils.logging import setup_logging
 
@@ -178,6 +179,9 @@ async def _build_web_server(
     elif settings.web_admin_username or settings.web_admin_password:
         logger.warning("WEB_ADMIN_USERNAME 与 WEB_ADMIN_PASSWORD 需同时配置，已跳过初始管理员创建")
 
+    recents = RecentStickerService(settings.binding_db_path)
+    await recents.initialize()
+
     app = create_web_app(
         auth=auth_service,
         binding=binding_service,
@@ -190,6 +194,7 @@ async def _build_web_server(
         ),
         pack_source=pack_source,
         lark_sidebar=load_lark_sidebar_bundle(settings.web_lark_sidebar_dir),
+        recents=recents,
     )
     logger.info(
         "Web 控制台与同步 API 已启用: registration=%s cors_origins=%s",
