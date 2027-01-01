@@ -1030,6 +1030,40 @@ test('the ＋ cell opens Feishu\'s own add-sticker picker under the panel, and f
   assert.deepEqual(env.counts(), ZERO);
 });
 
+test('switching to Emoji while waiting for the native ＋ cancels the add: no late ❤️ click, fallback or toast', async () => {
+  const { env, panelRoot, clicks } = nativeFixture();
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const sidebar = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const plus = () => byClass(overlay, 'shl-add')[0];
+  // 没有原生 ＋：点统一面板 ＋ 后先切到 ❤️ 等待，用户随即点顶栏 Emoji
+  fire(plus(), 'click');
+  assert.deepEqual(clicks, ['t-fav']);
+  fire(byClass(bar, 'shl-mode')[0], 'click');
+  const toastBefore = toastText(env);
+  await drainTimeouts(env, 200, 25);
+  assert.deepEqual(clicks, ['t-fav', 't-emoji']); // 最后停在 Emoji，没有迟到的 ❤️
+  assert.doesNotMatch(overlay.className, /\bopen\b/);
+  assert.equal(toastText(env), toastBefore); // 没有退路提示
+  assert.equal(JSON.parse(env.win.localStorage.getItem('stickerhub_lark_panel_tab')), 'emoji');
+
+  // 回到「表情」后还能发起新的添加；一直停在原面板时照常超时并走退路
+  fire(byClass(bar, 'shl-mode')[1], 'click');
+  clicks.length = 0;
+  fire(plus(), 'click');
+  assert.deepEqual(clicks, ['t-fav']);
+  await drainTimeouts(env, 200, 25);
+  assert.deepEqual(clicks, ['t-fav', 't-fav']);
+  assert.doesNotMatch(overlay.className, /\bopen\b/);
+  assert.match(toastText(env), /＋ 添加表情/);
+
+  sidebar.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
 test('the delete confirmation shows the favorite with the same image chain as its cell', async () => {
   const { env, panelRoot } = panelEnv();
   const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
