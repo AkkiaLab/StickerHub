@@ -813,3 +813,101 @@ test('status hints sit above the scroll area so jump offsets start at the list',
   env.body.removeChild(panelRoot);
   assert.deepEqual(env.counts(), ZERO);
 });
+
+// 简易选择器：只支持 .类名 / 标签名、后代组合（空格）与逗号，足够覆盖原生面板的查询
+function matchSimple(n, sel) {
+  if (sel.startsWith('.')) return String(n.attrs.class || '').split(/\s+/).includes(sel.slice(1));
+  return n.tagName === sel.toUpperCase();
+}
+function queryAll(rootNode, selector) {
+  const out = [];
+  selector.split(',').map((x) => x.trim().split(/\s+/)).forEach((parts) => {
+    findAll(rootNode, (n) => n !== rootNode && matchSimple(n, parts[parts.length - 1])).forEach((n) => {
+      let ok = true;
+      let cur = n.parentNode;
+      for (let i = parts.length - 2; i >= 0 && ok; i--) {
+        while (cur && cur !== rootNode.parentNode && !matchSimple(cur, parts[i])) cur = cur.parentNode;
+        if (!cur || cur === rootNode.parentNode) ok = false; else cur = cur.parentNode;
+      }
+      if (ok && !out.includes(n)) out.push(n);
+    });
+  });
+  return out;
+}
+function withQuery(node) {
+  findAll(node, () => true).forEach((n) => {
+    n.querySelectorAll = (sel) => queryAll(n, sel);
+    n.querySelector = (sel) => queryAll(n, sel)[0] || null;
+  });
+}
+
+test('native images are borrowed from rendered native cells and native tabs are recognised by structure (＋ first)', () => {
+  const { env, panelRoot } = panelEnv();
+  const doc = env.doc;
+  const mk = (tag, cls, children) => {
+    const n = doc.createElement(tag);
+    if (cls) n.className = cls;
+    (children || []).forEach((c) => n.appendChild(c));
+    return n;
+  };
+  // 原生底栏：＋、😀、❤️、原生包（没有 .toolbar-item，实机结构）
+  const tabs = ['t-plus', 't-emoji', 't-fav', 't-set'].map((c) => mk('div', 'tab ' + c));
+  const clicks = [];
+  tabs.forEach((t, i) => { t.click = () => clicks.push(i); });
+  const icon = mk('img');
+  Object.assign(icon, { complete: true, naturalWidth: 24, currentSrc: 'blob:file:///set-icon' });
+  tabs[3].appendChild(icon);
+  const nativeBar = panelRoot.children[1];
+  nativeBar.appendChild(mk('div', 'scroller', [mk('div', 'list', tabs)]));
+  // 已渲染的原生收藏格子：图片由飞书加载完成
+  const cellImg = mk('img');
+  Object.assign(cellImg, { complete: true, naturalWidth: 100, currentSrc: 'blob:file:///native-fav-a' });
+  const cell = mk('div', 'base-image sticker-img-wrapper', [cellImg]);
+  panelRoot.children[0].appendChild(cell);
+  withQuery(panelRoot);
+  // 当前提交树：面板宿主 Fiber 下挂着页签（原生包页签的组件 props 带 stickerSetId）与格子（组件 props 带图片 key）
+  const host = panelRoot['__reactFiber$test'];
+  const fiber = (props, tag, stateNode, children) => {
+    const f = { tag, memoizedProps: props, memoizedState: null, stateNode, child: null, sibling: null, return: null };
+    (children || []).forEach((c, i, arr) => { c.return = f; if (i === 0) f.child = c; if (arr[i + 1]) c.sibling = arr[i + 1]; });
+    return f;
+  };
+  const tabFibers = tabs.map((t, i) => fiber(i === 3 ? { stickerSet: { stickerSetId: '9001' } } : {}, 0, null,
+    [fiber({ className: t.className }, 5, t, [])]));
+  const cellFiber = fiber({ imageSource: { source: { key: 'img_v3_fav_a' } } }, 11, null,
+    [fiber({ className: 'base-image sticker-img-wrapper' }, 5, cell, [])]);
+  const kids = tabFibers.concat([cellFiber]);
+  kids.forEach((c, i) => { c.return = host; if (i === 0) host.child = c; if (kids[i + 1]) c.sibling = kids[i + 1]; });
+
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const favImg = () => findAll(overlay, (n) => n.tagName === 'IMG' && n.attrs['data-shl-native-key'] === 'img_v3_fav_a')[0];
+  // 首次渲染：只有原生数据里的地址（实机在我们的节点里加载不了）
+  assert.equal(favImg().src, 'https://cdn.example.test/o/img_v3_fav_a.gif');
+  // 下一轮 tick 从已渲染的原生格子借到原图；之后渲染的格子直接使用
+  for (const [, t] of [...env.timers]) if (t.kind === 'interval' && t.ms === 400) { t.fn(); break; }
+  env.runFrames();
+  fire(byClass(panelRoot, 'shl-bar')[0].children[1], 'click'); // 重画
+  assert.equal(favImg().src, 'blob:file:///native-fav-a');
+  // 原生包底栏封面用原生页签上的图标
+  const navImgs = findAll(byClass(overlay, 'shl-nav-tabs')[0], (n) => n.tagName === 'IMG');
+  assert.ok(navImgs.some((n) => n.src === 'blob:file:///set-icon'));
+  // Emoji 页签点的是 😀（第 2 个），不是最左边的 ＋ 或 ❤️
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  clicks.length = 0;
+  fire(byClass(bar, 'shl-mode')[0], 'click');
+  assert.deepEqual(clicks, [1]);
+  // 右键删除收藏的退路切到 ❤️（第 3 个）
+  fire(byClass(bar, 'shl-mode')[1], 'click');
+  const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
+  clicks.length = 0;
+  fire(favRow.children[1], 'contextmenu');
+  fire(byClass(overlay, 'shl-menu')[0].children[2], 'click');
+  assert.deepEqual(clicks, [2]);
+
+  inst.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});

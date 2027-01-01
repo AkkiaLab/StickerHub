@@ -40,7 +40,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.4';
+var STICKERHUB_LARK_VERSION = '1.8.5';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -1368,6 +1368,130 @@ var SHL = (function () {
     });
   }
 
+  /*
+   * 在原生面板宿主 Fiber（当前提交树）的子树里找出已渲染的原生贴纸格（.sticker-img-wrapper）及其图片 key：
+   * 与 nativeStickerLookup 同样的归属规则——从格子的宿主 Fiber 沿路径向上，遇到外层宿主节点即停止，
+   * 最多 NATIVE_FIBER_DEPTH 层，同一层出现多个不同 key 时不认。返回 [{ node: 格子 DOM, key }]。
+   * 飞书原生格子经自己的图片加载链路（imageSource）显示原图，统一面板从这些格子收集原图缓存到本机。
+   */
+  var NATIVE_CELL_CLASS_RE = /(^|\s)sticker-img-wrapper(\s|$)/;
+  var NATIVE_CELLS_SCAN = 6000;
+
+  function nativeCellKeys(hostFiber, options) {
+    var out = [];
+    if (!hostFiber) return out;
+    var limit = (options && options.limit) || NATIVE_CELLS_SCAN;
+    var max = (options && options.max) || 200;
+    var path = [hostFiber];
+    var node = hostFiber.child;
+    if (!node) return out;
+    path.push(node);
+    var visited = 0;
+    while (node && visited < limit && out.length < max) {
+      visited++;
+      var mp = node.memoizedProps;
+      if (node.tag === 5 && mp && typeof mp.className === 'string' && NATIVE_CELL_CLASS_RE.test(mp.className)) {
+        for (var i = path.length - 1, d = 0; i >= 0 && d < NATIVE_FIBER_DEPTH; i--, d++) {
+          var f = path[i];
+          if (f.tag === 5 && f !== node) break;
+          var found = stickerInProps(f.memoizedProps, plainProp);
+          if (found === 'ambiguous') break;
+          if (found) { out.push({ node: node.stateNode, key: found.key }); break; }
+        }
+      }
+      if (node.child) {
+        node = node.child;
+        path.push(node);
+        continue;
+      }
+      node = null;
+      while (path.length > 1) {
+        var cur = path.pop();
+        if (cur.sibling) {
+          node = cur.sibling;
+          path.push(node);
+          break;
+        }
+      }
+    }
+    return out;
+  }
+
+  // 形如原生贴纸包的对象上的包标识（stickerSetId）；props 里直接带，或某个 props 值上带
+  function setIdInProps(mp) {
+    if (!mp || typeof mp !== 'object') return '';
+    var direct = mp.stickerSetId;
+    if ((typeof direct === 'string' || typeof direct === 'number') && NATIVE_SET_ID_RE.test(String(direct))) {
+      // 贴纸本身也带 stickerSetId：有图片 key 的是贴纸，不是包
+      return stickerImageOf(mp) ? '' : String(direct);
+    }
+    var keys;
+    try { keys = Object.keys(mp); } catch (e) { return ''; }
+    for (var i = 0; i < keys.length; i++) {
+      if (keys[i] === 'children') continue;
+      var v = mp[keys[i]];
+      if (!v || typeof v !== 'object' || Array.isArray(v)) continue;
+      var id = v.stickerSetId;
+      if ((typeof id === 'string' || typeof id === 'number') && NATIVE_SET_ID_RE.test(String(id)) && !stickerImageOf(v)) {
+        return String(id);
+      }
+    }
+    return '';
+  }
+
+  /*
+   * 原生底栏页签（nativeToolbarItems 的 DOM 节点）对应的包标识：在当前提交树里找到每个页签的宿主 Fiber，
+   * 看它上方直到外层宿主节点的组件 props 与它的子树 props。找不到的为空串。返回与 items 等长的数组。
+   */
+  function toolbarItemSetIds(hostFiber, items, options) {
+    var ids = (items || []).map(function () { return ''; });
+    if (!hostFiber || !items || !items.length) return ids;
+    var limit = (options && options.limit) || NATIVE_CELLS_SCAN;
+    var path = [hostFiber];
+    var node = hostFiber.child;
+    if (!node) return ids;
+    path.push(node);
+    var visited = 0;
+    var subtreeId = function (f) {
+      var stack = f.child ? [f.child] : [];
+      for (var n = 0; stack.length && n < 200; n++) {
+        var x = stack.pop();
+        var id = setIdInProps(x.memoizedProps);
+        if (id) return id;
+        if (x.sibling) stack.push(x.sibling);
+        if (x.child) stack.push(x.child);
+      }
+      return '';
+    };
+    while (node && visited < limit) {
+      visited++;
+      var idx = node.tag === 5 ? items.indexOf(node.stateNode) : -1;
+      if (idx !== -1 && !ids[idx]) {
+        var id = '';
+        for (var i = path.length - 2, d = 0; i >= 0 && d < NATIVE_FIBER_DEPTH && !id; i--, d++) {
+          if (path[i].tag === 5) break;
+          id = setIdInProps(path[i].memoizedProps);
+        }
+        ids[idx] = id || subtreeId(node);
+      }
+      if (node.child) {
+        node = node.child;
+        path.push(node);
+        continue;
+      }
+      node = null;
+      while (path.length > 1) {
+        var cur = path.pop();
+        if (cur.sibling) {
+          node = cur.sibling;
+          path.push(node);
+          break;
+        }
+      }
+    }
+    return ids;
+  }
+
   // 原生数据的内容指纹（条目标识与显示图、包名与封面），用于判断是否需要重画
   function nativeDataSignature(nat) {
     if (!nat) return '';
@@ -1450,13 +1574,27 @@ var SHL = (function () {
   }
 
   // 交给 nativeStickerImg 的原生贴纸：有原生贴纸对象时用它（带上记录的兜底缩略图），否则用最近使用记录
+  // 兜底顺序：记录里的持久缩略图，其次原生数据里的 smallUrl（低清静态图，但总比「预览失效」好）。
+  // 原图地址与本机原图缓存（含从已渲染的原生格子收集的原图）始终优先，见 nativeStickerImg
   function nativeImageInput(item) {
     if (!item) return null;
     if (!item.raw || typeof item.raw !== 'object') return item.native || null;
     var out = {};
     Object.keys(item.raw).forEach(function (k) { out[k] = item.raw[k]; });
-    out.preview = item.native && item.native.preview && safeThumb(item.native.preview) ? item.native.preview : '';
+    var thumb = item.native && item.native.preview && safeThumb(item.native.preview) ? item.native.preview : '';
+    out.preview = thumb || (isHttpUrl(item.raw.smallUrl) ? String(item.raw.smallUrl) : '');
     return out;
+  }
+
+  /*
+   * 一张原生贴纸当前显示的来源类别（诊断用，不含地址）：cache 本机原图缓存、original 原生数据里的原图地址、
+   * thumb 持久缩略图、small smallUrl 等其他兜底地址、none 没有任何来源（显示占位）。
+   */
+  function nativeSourceKind(src, cur) {
+    if (!cur || cur.kind === 'none') return 'none';
+    if (cur.kind === 'cache') return 'cache';
+    if (src && src.urls.indexOf(cur.url) !== -1) return 'original';
+    return safeThumb(cur.url) ? 'thumb' : 'small';
   }
 
   /*
@@ -1548,7 +1686,7 @@ var SHL = (function () {
    * 诊断：统一面板读到的原生数据概况（只有数量与图片来源分布，不含 key、地址与包名），
    * 用于确认 ❤️ 收藏 / 原生包是否读到、显示图来自原图还是退回了缩略图或 smallUrl。
    */
-  function summarizePanelData(favRaw, setsRaw, nativeTabs, panelTab) {
+  function summarizePanelData(favRaw, setsRaw, nativeTabs, panelTab, extra) {
     // original：有原图地址；small：只有低清 smallUrl（不使用，显示兜底或占位）；none：都没有
     var sources = { original: 0, small: 0, none: 0 };
     var count = function (list) {
@@ -1565,14 +1703,58 @@ var SHL = (function () {
       setStickers += list.length;
       count(list);
     });
-    return {
+    var x = extra || {};
+    var out = {
       panelTab: panelTabOf(panelTab),
       favorites: Array.isArray(favRaw) ? favRaw.length : null,
       sets: Array.isArray(setsRaw) ? setsRaw.length : null,
       setStickers: setStickers,
       imageSources: sources,
       nativeTabs: toInt(nativeTabs, 0),
+      // 原生数据里图片字段的形态（只有计数）：有没有 urls、有没有 smallUrl
+      dataShape: dataShapeOf([].concat(Array.isArray(favRaw) ? favRaw.slice(0, 200) : [])),
     };
+    if (x.tabs) out.tabs = x.tabs;
+    if (x.harvest) out.harvest = x.harvest;
+    if (Array.isArray(x.cells)) out.cells = summarizeCellResults(x.cells);
+    return out;
+  }
+
+  function dataShapeOf(list) {
+    var shape = { total: 0, originUrls: 0, thumbnailUrls: 0, smallUrl: 0, keyOnly: 0 };
+    list.forEach(function (s) {
+      var found = stickerImageOf(s);
+      if (!found) return;
+      shape.total++;
+      if (found.originalUrls.length) shape.originUrls++;
+      if (found.urls.length > found.originalUrls.length) shape.thumbnailUrls++;
+      if (isHttpUrl(s.smallUrl)) shape.smallUrl++;
+      if (!found.urls.length && !isHttpUrl(s.smallUrl)) shape.keyOnly++;
+    });
+    return shape;
+  }
+
+  /*
+   * 每个原生贴纸格的显示结果：[{ section, index, source, result }]（section 为 favorites / lark / recent，
+   * source 见 nativeSourceKind，result 为 ok / error / pending / no_source），只保留前 60 条并附汇总，不含 key 与地址。
+   */
+  var CELL_RESULTS_MAX = 60;
+  var CELL_SECTIONS = ['favorites', 'lark', 'recent', 'nav'];
+  var CELL_SOURCES = ['cache', 'live', 'original', 'thumb', 'small', 'none'];
+  var CELL_RESULTS = ['ok', 'error', 'pending', 'no_source'];
+
+  function summarizeCellResults(cells) {
+    var totals = {};
+    var rows = [];
+    cells.forEach(function (c) {
+      if (!c || CELL_SECTIONS.indexOf(c.section) === -1) return;
+      var source = CELL_SOURCES.indexOf(c.source) === -1 ? 'none' : c.source;
+      var result = CELL_RESULTS.indexOf(c.result) === -1 ? 'pending' : c.result;
+      var k = c.section + '.' + source + '.' + result;
+      totals[k] = (totals[k] || 0) + 1;
+      if (rows.length < CELL_RESULTS_MAX) rows.push({ section: c.section, index: toInt(c.index, 0), source: source, result: result });
+    });
+    return { totals: totals, rows: rows };
   }
 
   // 记住上次使用的顶栏页签：'stickers'（表情，默认）或 'emoji'（飞书原生小黄脸）
@@ -4005,21 +4187,95 @@ var SHL = (function () {
   }
 
   /*
-   * 飞书原生表情面板底栏（.sticker-set-toolbar）的页签，按显示顺序：0 小黄脸、1 ❤️ 收藏、2 起为原生贴纸包；
-   * 不含右侧「更多」按钮。找不到底栏时返回空数组。
+   * 飞书原生表情面板底栏（.sticker-set-toolbar）的页签 DOM，按显示顺序，不含右侧「更多」按钮。
+   * 实机布局（飞书 8.x）为：＋ 添加表情包、😀 小黄脸、❤️ 收藏、各原生贴纸包；不同版本最左边不一定有 ＋，
+   * 所以不按序号认页签，见 pickNativeTabs。找不到底栏时返回空数组。
    */
   var NATIVE_TOOLBAR_SEL = '.sticker-set-toolbar';
   var NATIVE_TOOLBAR_ITEM_SEL = '.toolbar-item';
-  var NATIVE_TAB_EMOJI = 0;
-  var NATIVE_TAB_FAVORITES = 1;
+  var NATIVE_TAB_EMOJI = 'emoji';
+  var NATIVE_TAB_FAVORITES = 'favorites';
+  var NATIVE_TAB_HINTS = {
+    add: /(^|[-_\s])(add|plus|upload|store|market|shop)([-_\s]|$)/i,
+    favorites: /(custom|favou?rite|collect|heart)/i,
+    emoji: /(^|[-_\s])(emoji|smile|face)([-_\s]|$)/i,
+  };
+
+  /*
+   * 识别原生底栏页签。tabs：[{ cls: 类名与子节点类名, setId: 对应的包标识（可为空） }]；setCount：读到的原生包数量。
+   * 依次尝试：① 类名提示（唯一命中才用）；② 带包标识的页签是原生包，第一个原生包前面依次是 ❤️ 收藏与小黄脸；
+   * ③ 原生包都排在末尾：非包页签数 = 总数 - 包数，其中最后一个是 ❤️、倒数第二个是小黄脸。
+   * 返回 { emoji, favorites, method }（下标，认不出为 -1）；最左边的 ＋ 不会被认成小黄脸或收藏。
+   */
+  function pickNativeTabs(tabs, setCount) {
+    var list = Array.isArray(tabs) ? tabs : [];
+    var out = { emoji: -1, favorites: -1, method: 'none' };
+    if (!list.length) return out;
+    var hit = function (re) {
+      var idx = [];
+      list.forEach(function (t, i) { if (t && !t.setId && re.test(String(t.cls || ''))) idx.push(i); });
+      return idx.length === 1 ? idx[0] : -1;
+    };
+    var fav = hit(NATIVE_TAB_HINTS.favorites);
+    var emo = hit(NATIVE_TAB_HINTS.emoji);
+    if (fav !== -1 && emo !== -1 && fav !== emo) return { emoji: emo, favorites: fav, method: 'class' };
+    var firstSet = -1;
+    list.forEach(function (t, i) { if (firstSet === -1 && t && t.setId) firstSet = i; });
+    var nonSet = -1;
+    var method = '';
+    if (firstSet !== -1) {
+      nonSet = firstSet;
+      method = 'set_fiber';
+    } else if (typeof setCount === 'number' && setCount >= 0 && setCount < list.length) {
+      nonSet = list.length - setCount;
+      method = 'set_count';
+    }
+    if (nonSet < 1) return out;
+    out.favorites = fav !== -1 && fav < nonSet ? fav : nonSet - 1;
+    var e = emo !== -1 && emo < nonSet && emo !== out.favorites ? emo : out.favorites - 1;
+    // 小黄脸前面只可能还有 ＋；认到的「小黄脸」若带 ＋ 的提示则放弃
+    out.emoji = e >= 0 && !NATIVE_TAB_HINTS.add.test(String((list[e] || {}).cls || '')) ? e : -1;
+    out.method = method;
+    return out;
+  }
 
   function nativeToolbarItems(panelRoot) {
     var bar = panelRoot && typeof panelRoot.querySelector === 'function' ? panelRoot.querySelector(NATIVE_TOOLBAR_SEL) : null;
     if (!bar) return [];
-    var list;
-    try { list = Array.prototype.slice.call(bar.querySelectorAll(NATIVE_TOOLBAR_ITEM_SEL)); } catch (e) { return []; }
-    return list.filter(function (n) { return !/(^|\s)toolbar-item-more-button(\s|$)/.test(classOf(n)); });
+    var notMore = function (n) { return !/(^|[-_\s])more([-_\s]|$)/i.test(classOf(n)); };
+    var legacy;
+    try { legacy = Array.prototype.slice.call(bar.querySelectorAll(NATIVE_TOOLBAR_ITEM_SEL)).filter(notMore); } catch (e) { legacy = []; }
+    if (legacy.length >= 2) return legacy;
+    // 实机（1.8.4 诊断）底栏里没有 .toolbar-item：按结构找，取底栏内（4 层以内）子元素最多的容器，它的子元素即页签
+    var best = bar;
+    var bestCount = elementChildren(bar).length;
+    var level = [bar];
+    for (var depth = 0; depth < 4 && level.length; depth++) {
+      var next = [];
+      level.forEach(function (n) {
+        elementChildren(n).forEach(function (c) {
+          var count = elementChildren(c).length;
+          if (count > bestCount) { best = c; bestCount = count; }
+          next.push(c);
+        });
+      });
+      level = next.slice(0, 200);
+    }
+    return elementChildren(best).filter(notMore);
   }
+
+  // 诊断：原生底栏的结构摘要（只有类名、尺寸、是否含图片 / SVG，不含文本与地址）
+  function describeNativeToolbar(panelRoot) {
+    var bar = panelRoot && typeof panelRoot.querySelector === 'function' ? panelRoot.querySelector(NATIVE_TOOLBAR_SEL) : null;
+    if (!bar) return { found: false, tabs: [] };
+    var tabs = nativeToolbarItems(panelRoot).slice(0, 30).map(function (n) {
+      var r = rectOf(n) || { w: 0, h: 0 };
+      var has = function (sel) { try { return Boolean(n.querySelector(sel)); } catch (e) { return false; } };
+      return { cls: truncate(classOf(n), 80), w: r.w, h: r.h, img: has('img'), svg: has('svg') };
+    });
+    return { found: true, children: elementChildren(bar).slice(0, 10).map(tagCls), tabs: tabs };
+  }
+
 
   // ---- 样式（全部优先引用飞书原生主题变量，带浅色 fallback）
 
@@ -4580,6 +4836,7 @@ var SHL = (function () {
     detachFromPanel: detachFromPanel,
     isAttached: isAttached,
     nativeToolbarItems: nativeToolbarItems,
+    describeNativeToolbar: describeNativeToolbar,
     NATIVE_TAB_EMOJI: NATIVE_TAB_EMOJI,
     NATIVE_TAB_FAVORITES: NATIVE_TAB_FAVORITES,
     isPanelOpen: isPanelOpen,
@@ -4693,6 +4950,7 @@ var SHL = (function () {
     nativeStickerSets: nativeStickerSets,
     findNativeStickerData: findNativeStickerData,
     nativeDataFromTree: nativeDataFromTree,
+    hostPathOf: hostPathOf,
     flowHeight: flowHeight,
     orderByUse: orderByUse,
     packTouchOf: packTouchOf,
@@ -4704,6 +4962,11 @@ var SHL = (function () {
     contextMenuItems: contextMenuItems,
     panelTabOf: panelTabOf,
     summarizePanelData: summarizePanelData,
+    summarizeCellResults: summarizeCellResults,
+    nativeSourceKind: nativeSourceKind,
+    nativeCellKeys: nativeCellKeys,
+    toolbarItemSetIds: toolbarItemSetIds,
+    pickNativeTabs: pickNativeTabs,
     nativeDataSignature: nativeDataSignature,
     STORAGE_KEYS: STORAGE_KEYS,
     hotUpdateEnabled: hotUpdateEnabled,
@@ -5154,6 +5417,9 @@ function stickerhubLarkBoot(win, doc, config) {
     state.usageSnapshot = packUsage();
     state.sentThisOpen = false;
     refreshNativeData();
+    harvest.sig = '';
+    harvest.primed = false;
+    cellLog = {};
     resetScroll();
     // 记住的页签：表情页签直接盖住原生面板（原生面板保持挂载，❤️ 收藏与原生包从它读取）
     state.overlayOpen = state.panelTab === 'stickers';
@@ -5162,6 +5428,8 @@ function stickerhubLarkBoot(win, doc, config) {
     // 飞书定位库可能在弹窗长高后重新定位，稍后再校正几次
     settleTimers.forEach(function (t) { fx.clear(t); });
     settleTimers = [50, 200, 600].map(function (ms) { return fx.timeout(settle, ms); });
+    // 等原图缓存查库结束后，再决定要不要把原生面板切过去收集原图
+    settleTimers.push(fx.timeout(primeNativeImages, 800));
     // 打开面板时自动同步（缓存未过期时不请求）
     syncPacks(false);
     maybeSyncRecent();
@@ -5198,6 +5466,7 @@ function stickerhubLarkBoot(win, doc, config) {
       settle();
       // 飞书收藏 / 原生贴纸包有变化（例如在原生面板里添加或删除了收藏）时重画滚动流
       if (refreshNativeData() && state.overlayOpen && state.view === 'grid') renderContent();
+      harvestNativeImages();
     }
     // 原生表情面板打开时预先解析一次绑定输入框的发送入口
     if (!root.senderResolved && root.att.editor) root.senderResolved = Boolean(resolveSender(root.att.editor).fn);
@@ -5216,6 +5485,7 @@ function stickerhubLarkBoot(win, doc, config) {
   function choosePanelTab(tab) {
     state.panelTab = SHL.panelTabOf(tab);
     save(LS_PANEL_TAB, state.panelTab);
+    harvest.primed = true; // 用户自己切换后不再自动切原生页签
     if (state.panelTab === 'emoji') {
       setOverlay(false);
       clickNativeTab(SHL.NATIVE_TAB_EMOJI);
@@ -5226,20 +5496,137 @@ function stickerhubLarkBoot(win, doc, config) {
   }
 
   // 点原生底栏的某个页签（0 小黄脸、1 ❤️ 收藏）；找不到时返回 false
-  function clickNativeTab(index) {
-    var target = SHL.nativeToolbarItems(root.att && root.att.root)[index];
+  // 原生底栏页签与识别结果（不按序号：见 SHL.pickNativeTabs）
+  function nativeTabs() {
+    var items = SHL.nativeToolbarItems(root.att && root.att.root);
+    var setIds = items.map(function () { return ''; });
+    try { setIds = SHL.toolbarItemSetIds(state.nativeHost, items); } catch (e) { /* 保持空 */ }
+    var tabs = items.map(function (n, i) { return { cls: tabClassText(n), setId: setIds[i] }; });
+    var setCount = Array.isArray(state.native.setsRaw) ? state.native.setsRaw.length : -1;
+    var pick = SHL.pickNativeTabs(tabs, setCount);
+    // 没有从 Fiber 读到包标识时，原生包页签按顺序排在 ❤️ 后面
+    if (pick.favorites !== -1) {
+      (state.native.sets || []).forEach(function (set, j) {
+        var i = pick.favorites + 1 + j;
+        if (setIds.indexOf(set.setId) === -1 && i < items.length && !setIds[i]) setIds[i] = set.setId;
+      });
+    }
+    return { items: items, setIds: setIds, pick: pick };
+  }
+
+  // 页签自身与前几个子节点的类名（只用于识别，不输出）
+  function tabClassText(n) {
+    var parts = [String((n && n.className && n.className.baseVal) || (n && n.className) || '')];
+    try {
+      Array.prototype.slice.call(n.querySelectorAll('*'), 0, 12).forEach(function (c) {
+        parts.push(String((c.className && c.className.baseVal) || c.className || ''));
+      });
+    } catch (e) { /* ignore */ }
+    return parts.join(' ');
+  }
+
+  // 点原生底栏的页签：'emoji' 小黄脸、'favorites' ❤️ 收藏，或 { setId } 某个原生包；认不出时返回 false
+  function clickNativeTab(which) {
+    var t = nativeTabs();
+    var idx = which === SHL.NATIVE_TAB_EMOJI ? t.pick.emoji : which === SHL.NATIVE_TAB_FAVORITES ? t.pick.favorites :
+      which && which.setId ? t.setIds.indexOf(which.setId) : -1;
+    var target = idx >= 0 ? t.items[idx] : null;
     if (!target || typeof target.click !== 'function') return false;
     try { target.click(); } catch (e) { return false; }
     return true;
   }
 
+  /*
+   * 原生贴纸的原图：飞书原生格子经自己的图片加载链路（imageSource + key）显示原图，数据里的 smallUrl 等地址
+   * 在我们的节点里加载不了（1.8.4 实机诊断）。因此从当前已渲染的原生格子收集图片：先直接借用格子里已加载的地址
+   * 显示，同时经 AKKIA-794 的原图缓存写入本机，之后重开面板直接用缓存。
+   */
+  var harvest = { sig: '', srcByKey: {}, captured: 0, cells: 0, icons: {}, primed: false };
+
+  function harvestNativeImages() {
+    var att = root.att;
+    if (!att || !state.nativeHost || fx.isDisposed()) return;
+    var imgs;
+    try { imgs = att.root.querySelectorAll(SHL.NATIVE_STICKER_SEL + ' img, ' + NATIVE_TOOLBAR_IMG_SEL); } catch (e) { return; }
+    var sig = imgs.length + '|' + Array.prototype.map.call(imgs, function (i) {
+      return (i.complete && i.naturalWidth ? 1 : 0) + ':' + String(i.currentSrc || i.src || '').length;
+    }).join(',');
+    if (sig === harvest.sig) return;
+    harvest.sig = sig;
+    var cells = [];
+    try { cells = SHL.nativeCellKeys(state.nativeHost); } catch (e) { cells = []; }
+    harvest.cells = cells.length;
+    cells.forEach(function (c) {
+      var img = c.node && typeof c.node.querySelector === 'function' ? c.node.querySelector('img') : null;
+      if (!img || !img.complete || !img.naturalWidth) return;
+      var src = SHL.nativeCaptureSrc(img.currentSrc || img.src);
+      if (!src || harvest.srcByKey[c.key] === src) return;
+      harvest.srcByKey[c.key] = src;
+      harvest.captured++;
+      if (!nativeImagePool.get(c.key)) nativeViewsFor(c.key).forEach(function (v) { v.useLive(src); });
+      captureNativeImage(c.key, src);
+    });
+    harvestToolbarIcons();
+  }
+
+  var NATIVE_TOOLBAR_IMG_SEL = '.sticker-set-toolbar img';
+
+  // 原生包页签上的图标（底栏封面用）
+  function harvestToolbarIcons() {
+    var t = nativeTabs();
+    var changed = false;
+    t.items.forEach(function (n, i) {
+      var setId = t.setIds[i];
+      if (!setId) return;
+      var img = typeof n.querySelector === 'function' ? n.querySelector('img') : null;
+      var src = img && img.complete && img.naturalWidth ? SHL.nativeCaptureSrc(img.currentSrc || img.src) : '';
+      if (src && harvest.icons[setId] !== src) { harvest.icons[setId] = src; changed = true; }
+    });
+    if (changed && state.overlayOpen && state.view === 'grid' && flow.sections) {
+      renderNav(state.query ? currentSections('') : flow.sections);
+    }
+  }
+
+  function needsImages(entries) {
+    return (entries || []).some(function (e) {
+      return e && e.item && !nativeImagePool.get(e.item.key) && !harvest.srcByKey[e.item.key];
+    });
+  }
+
+  /*
+   * 打开面板后（表情页签）把藏在下面的原生面板依次切到 ❤️ 收藏与还缺图的原生包页，让飞书渲染这些格子，
+   * 以便收集原图；每次打开面板最多一轮，最后切回小黄脸。用户看不到这些切换（被统一面板盖住）。
+   */
+  var PRIME_STEP_MS = 700;
+  function primeNativeImages() {
+    if (harvest.primed || !root.att || !state.overlayOpen || fx.isDisposed()) return;
+    harvest.primed = true;
+    var queue = [];
+    if (needsImages(state.native.favorites)) queue.push(SHL.NATIVE_TAB_FAVORITES);
+    (state.native.sets || []).forEach(function (set) { if (needsImages(set.entries)) queue.push({ setId: set.setId }); });
+    if (!queue.length) return;
+    queue.push(SHL.NATIVE_TAB_EMOJI);
+    var step = function () {
+      if (!queue.length || !root.att || !state.overlayOpen || fx.isDisposed()) return;
+      clickNativeTab(queue.shift());
+      fx.timeout(step, PRIME_STEP_MS);
+    };
+    step();
+  }
+
+
   // 从原生面板读取 ❤️ 收藏与原生贴纸包；有变化时返回 true
   function refreshNativeData() {
     var raw = { favorites: null, sets: null };
     if (root.att) {
-      try {
+      state.nativeHost = null;
+    try {
       var tree = SHL.currentRootOf(SHL.nearestFiber(root.att.root));
-      raw = SHL.nativeDataFromTree(tree, root.att.root);
+      var path = tree ? SHL.hostPathOf(tree, root.att.root) : null;
+      if (path && path.length) {
+        state.nativeHost = path[path.length - 1];
+        raw = SHL.findNativeStickerData(state.nativeHost, { path: path });
+      }
     } catch (e) { raw = { favorites: null, sets: null }; }
     }
     var nat = state.native;
@@ -5987,36 +6374,77 @@ function stickerhubLarkBoot(win, doc, config) {
    * 先同步显示贴纸数据里的原图地址或兜底缩略图，再异步查原图缓存，命中后换成原图 / 动图；
    * 当前来源加载失败时换下一个，全部失败时换成「预览失效」占位（点击照常按 key 重发）。
    */
-  function nativeStickerImg(sticker) {
+  /*
+   * 飞书原生贴纸的图片（「最近使用」、❤️ 收藏与原生包共用）：来源顺序见 SHL.nativeImageSources，
+   * 另外叠加两层：本机原图缓存，以及从已渲染的原生格子借来的地址（harvest）。
+   * 当前来源加载失败时换下一个，全部失败时换成占位（点击照常按 key 重发）。
+   * meta：{ section, index, placeholder }，section / index 用于诊断里每格的加载结果，placeholder 为自定义占位。
+   */
+  var cellLog = {};
+  function nativeStickerImg(sticker, meta) {
+    var m = meta || {};
+    var makePh = typeof m.placeholder === 'function' ? m.placeholder : nativePlaceholder;
+    var logKey = m.section ? m.section + ':' + toIntUi(m.index) : '';
+    var log = function (source, result) {
+      if (logKey) cellLog[logKey] = { section: m.section, index: toIntUi(m.index), source: source, result: result };
+    };
     var src = SHL.nativeImageSources(sticker);
-    if (!src) return nativePlaceholder();
+    if (!src) { log('none', 'no_source'); return makePh(); }
     var chain = SHL.nativeSourceChain(src);
+    var live = '';
     var visible = null; // 当前挂在格子里的节点：图片或占位
     var view = {};
+    var kindOf = function (cur) {
+      return cur.kind === 'cache' && live && cur.url === live ? 'live' : SHL.nativeSourceKind(src, cur);
+    };
     var node = el('img', {
       alt: '', decoding: 'async', referrerpolicy: 'no-referrer', 'data-shl-native-key': src.key,
+      onload: function () { log(kindOf(chain.current()), 'ok'); },
       onerror: function () {
-        if (chain.current().kind === 'cache') nativeImageBroken(src.key);
+        var cur = chain.current();
+        log(kindOf(cur), 'error');
+        if (cur.kind === 'cache') {
+          if (live && cur.url === live) { live = ''; delete harvest.srcByKey[src.key]; } else nativeImageBroken(src.key);
+        }
         show(chain.fail());
       },
     });
-    var ph = nativePlaceholder();
+    var ph = makePh();
     ph.setAttribute('data-shl-native-key', src.key);
     node.shlNativeView = view;
     ph.shlNativeView = view;
     var show = function (cur) {
       var next = cur.kind === 'none' ? ph : node;
-      if (cur.kind !== 'none') node.src = cur.kind === 'cache' ? cur.url : thumbSrc(cur.url);
+      if (cur.kind !== 'none') {
+        node.src = cur.kind === 'cache' ? cur.url : thumbSrc(cur.url);
+        log(kindOf(cur), 'pending');
+      } else {
+        log('none', 'no_source');
+      }
       if (visible && visible !== next && visible.parentNode) visible.parentNode.replaceChild(next, visible);
       visible = next;
     };
     // 原图缓存（首次渲染时查库，或记录后缓存刚写入）到达时叠加显示；加载失败由 onerror 恢复原来的来源
-    view.useCache = function (url) { if (url) show(chain.useCache(url)); };
+    view.useCache = function (url) { if (url) { live = ''; show(chain.useCache(url)); } };
+    // 从已渲染的原生格子借来的地址：只在还没有原图缓存时使用，失败时撤掉，不影响缓存
+    view.useLive = function (url) {
+      if (!url || chain.current().kind === 'cache') return;
+      live = url;
+      show(chain.useCache(url));
+    };
     var cached = nativeImagePool.get(src.key);
-    show(cached ? chain.useCache(cached) : chain.current());
+    var borrowed = harvest.srcByKey[src.key];
+    if (cached) show(chain.useCache(cached));
+    else if (borrowed) { live = borrowed; show(chain.useCache(borrowed)); } else show(chain.current());
     if (!cached) nativeImageUrl(src.key).then(view.useCache);
     return visible;
   }
+
+  function toIntUi(v) {
+    var n = Number(v);
+    return isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  }
+
 
   // ---------------------------------------------------------------- native image cache（原生贴纸原图，IndexedDB）
   /*
@@ -6344,7 +6772,8 @@ function stickerhubLarkBoot(win, doc, config) {
       class: 'shl-cell', title: cellTitle(e),
       onclick: function (ev) { sendEntry(section, e, ev.shiftKey, ev.altKey); },
       oncontextmenu: function (ev) { openMenu(ev, section, e); },
-    }, [e.native ? nativeStickerImg(SHL.nativeImageInput(e.item)) : img(e.item.thumbUrl, e.item.emoji)]);
+    }, [e.native ? nativeStickerImg(SHL.nativeImageInput(e.item), { section: cellSection(section), index: section.entries.indexOf(e) }) :
+      img(e.item.thumbUrl, e.item.emoji)]);
   }
 
   // 发送：只有在包自己的分区里发送才把该包移到组内最前（见 SHL.packTouchOf）
@@ -6360,6 +6789,23 @@ function stickerhubLarkBoot(win, doc, config) {
     return (s.kind === 'lark' ? '飞书贴纸包 · ' : 'StickerHub · ') + s.title + '（' + s.count + '）';
   }
 
+  // 诊断里的分区类别：原生格子只会出现在 ❤️、原生包与最近使用（搜索只搜 StickerHub 贴纸）
+  function cellSection(section) {
+    return section.kind === 'favorites' ? 'favorites' : section.kind === 'lark' ? 'lark' : 'recent';
+  }
+
+  /*
+   * 原生包的底栏封面：优先用原生底栏该包页签上已加载的图标；没有时用包里第一张贴纸（走原生贴纸图片来源，
+   * 可用原图缓存 / 借来的地址）；都不行时显示包名前两个字。封面数据里的地址在我们的节点里通常加载不了。
+   */
+  function larkCover(s) {
+    var text = function () { return el('span', { text: s.title.slice(0, 2) }); };
+    var live = harvest.icons[s.setId];
+    if (live) return coverImg(live, s.title, false);
+    if (s.entries[0]) return nativeStickerImg(SHL.nativeImageInput(s.entries[0].item), { section: 'nav', index: 0, placeholder: text });
+    return s.cover ? coverImg(s.cover, s.title, false) : text();
+  }
+
   function renderNav(sections) {
     var update = pendingUpdate();
     root.navSettings.className = 'shl-navbtn' + (state.view === 'settings' ? ' active' : '') + (update ? ' shl-dot' : '');
@@ -6368,7 +6814,8 @@ function stickerhubLarkBoot(win, doc, config) {
     root.navButtons = {};
     (sections || []).forEach(function (s) {
       var icon = s.icon ? el('span', { text: s.icon, style: 'font-size:16px;color:inherit' }) :
-        s.cover ? coverImg(s.cover, s.title, s.kind === 'pack') : el('span', { text: s.title.slice(0, 2) });
+        s.kind === 'lark' ? larkCover(s) :
+          s.cover ? coverImg(s.cover, s.title, s.kind === 'pack') : el('span', { text: s.title.slice(0, 2) });
       var btn = el('button', { class: 'shl-navbtn', title: navTitle(s), onclick: function () { jumpTo(s.key); } }, [icon]);
       root.navButtons[s.key] = btn;
       root.navTabs.appendChild(btn);
@@ -7093,8 +7540,18 @@ function stickerhubLarkBoot(win, doc, config) {
     }
     try {
       if (root.att) refreshNativeData();
-      report.stickerPanel = SHL.summarizePanelData(state.native.favRaw, state.native.setsRaw,
-        SHL.nativeToolbarItems(root.att && root.att.root).length, state.panelTab);
+      var tabs = root.att ? nativeTabs() : { items: [], setIds: [], pick: { emoji: -1, favorites: -1, method: 'none' } };
+      report.stickerPanel = SHL.summarizePanelData(state.native.favRaw, state.native.setsRaw, tabs.items.length, state.panelTab, {
+        tabs: {
+          method: tabs.pick.method, emoji: tabs.pick.emoji, favorites: tabs.pick.favorites,
+          setTabs: tabs.setIds.filter(Boolean).length, toolbar: SHL.describeNativeToolbar(root.att && root.att.root),
+        },
+        harvest: {
+          cells: harvest.cells, captured: harvest.captured, borrowed: Object.keys(harvest.srcByKey).length,
+          icons: Object.keys(harvest.icons).length, primed: harvest.primed,
+        },
+        cells: Object.keys(cellLog).map(function (k) { return cellLog[k]; }),
+      });
     } catch (e) { report.stickerPanel = { error: 'section_failed' }; }
     return report;
   }

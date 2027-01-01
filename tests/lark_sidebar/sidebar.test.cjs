@@ -2229,10 +2229,12 @@ test('native capture stores a thumbnail, caches the original and renders through
   const dbOpen = /function nativeImageDb\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(dbOpen.includes('fx.onDispose(') && dbOpen.includes('db.close()'));
   // 渲染：最近使用走共用的 nativeStickerImg；原图缓存优先，其次原图地址与兜底缩略图，全部失败换占位
-  assert.ok(js.includes('nativeStickerImg(SHL.nativeImageInput(e.item))'));
-  const show = /function nativeStickerImg\(sticker\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(js.includes('nativeStickerImg(SHL.nativeImageInput(e.item), {'));
+  const show = /function nativeStickerImg\(sticker, meta\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(show.includes('SHL.nativeImageSources(sticker)') && show.includes('nativeImageUrl(src.key)'));
-  assert.ok(show.includes('SHL.nativeSourceChain(src)') && show.includes('nativePlaceholder()') && show.includes('nativeImageBroken('));
+  assert.ok(show.includes('SHL.nativeSourceChain(src)') && show.includes('nativePlaceholder') && show.includes('nativeImageBroken('));
+  // 借用已渲染原生格子的地址（harvest）：失败时只撤掉借用，不删原图缓存
+  assert.ok(show.includes('harvest.srcByKey[src.key]') && show.includes('view.useLive'));
   const thumb = /function thumbSrc\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(thumb.includes('SHL.safeThumb(src)') && thumb.includes('createObjectURL') && thumb.includes('revokeObjectURL'));
   assert.ok(js.includes('nativeImagePool.close();')); // 卸载时回收原图 blob: 地址，之后不再生成
@@ -2402,7 +2404,7 @@ test('captureNativeImage does not create URLs when the write completes after dis
 test('nativeStickerImg falls back to the thumbnail when the cached original fails to decode on a cold start', async () => {
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
-  const body = /function nativeStickerImg\(sticker\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const body = /function nativeStickerImg\(sticker, meta\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   const mk = (tag, attrs = {}) => {
     const n = { tag, attrs: { ...attrs }, parentNode: null, src: '' };
     n.setAttribute = (k, v) => { n.attrs[k] = v; };
@@ -2412,9 +2414,10 @@ test('nativeStickerImg falls back to the thumbnail when the cached original fail
   const broken = [];
   let resolveCache;
   const fn = new Function('SHL', 'el', 'nativePlaceholder', 'thumbSrc', 'nativeImagePool', 'nativeImageUrl', 'nativeImageBroken',
-    'return function nativeStickerImg(sticker) {' + body + '\n};')(
+    'harvest', 'cellLog', 'toIntUi', 'return function nativeStickerImg(sticker, meta) {' + body + '\n};')(
     SHL, mk, () => mk('span', { class: 'shl-ph' }), (u) => (u.startsWith('data:') ? 'blob:file:///thumb' : u),
-    { get: () => '' }, () => new Promise((r) => { resolveCache = r; }), (k) => broken.push(k));
+    { get: () => '' }, () => new Promise((r) => { resolveCache = r; }), (k) => broken.push(k),
+    { srcByKey: {} }, {}, (v) => Number(v) || 0);
   const out = fn({ kind: 'native', key: REAL_KEY, preview: THUMB });
   cell.children.push(out); out.parentNode = cell;
   assert.equal(out.tag, 'img');
@@ -2433,6 +2436,55 @@ test('nativeStickerImg falls back to the thumbnail when the cached original fail
   cell.children[0].shlNativeView.useCache('blob:file:///new');
   assert.equal(cell.children[0].tag, 'img');
   assert.equal(cell.children[0].src, 'blob:file:///new');
+  // 已有原图缓存时不再借用原生格子的地址
+  cell.children[0].shlNativeView.useLive('blob:file:///native-cell');
+  assert.equal(cell.children[0].src, 'blob:file:///new');
+});
+
+test('nativeStickerImg borrows the address of a rendered native cell and drops only the borrow when it fails', async () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const body = /function nativeStickerImg\(sticker, meta\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const mk = (tag, attrs = {}) => {
+    const n = { tag, attrs: { ...attrs }, parentNode: null, src: '' };
+    n.setAttribute = (k, v) => { n.attrs[k] = v; };
+    return n;
+  };
+  const cell = { children: [], replaceChild(next, old) { this.children[this.children.indexOf(old)] = next; next.parentNode = this; old.parentNode = null; } };
+  const broken = [];
+  const harvest = { srcByKey: {} };
+  const log = {};
+  const fn = new Function('SHL', 'el', 'nativePlaceholder', 'thumbSrc', 'nativeImagePool', 'nativeImageUrl', 'nativeImageBroken',
+    'harvest', 'cellLog', 'toIntUi', 'return function nativeStickerImg(sticker, meta) {' + body + '\n};')(
+    SHL, mk, () => mk('span', { class: 'shl-ph' }), (u) => u, { get: () => '' }, () => Promise.resolve(''), (k) => broken.push(k),
+    harvest, log, (v) => Number(v) || 0);
+  // 实机形态：只有 smallUrl（在我们的节点里加载不了）
+  const [fav] = SHL.favoriteEntries([fakeNativeSticker('img_v3_fav_a', { origin: [], thumb: [] })]);
+  const out = fn(SHL.nativeImageInput(fav.item), { section: 'favorites', index: 0 });
+  cell.children.push(out); out.parentNode = cell;
+  assert.equal(out.src, 'https://cdn.example.test/small/img_v3_fav_a.png');
+  assert.deepEqual(log['favorites:0'], { section: 'favorites', index: 0, source: 'small', result: 'pending' });
+  out.attrs.onerror(); // smallUrl 加载失败 → 占位
+  assert.equal(cell.children[0].tag, 'span');
+  assert.deepEqual(log['favorites:0'], { section: 'favorites', index: 0, source: 'none', result: 'no_source' });
+  // 原生格子渲染出来后借用它的地址
+  harvest.srcByKey['img_v3_fav_a'] = 'blob:file:///native-cell';
+  cell.children[0].shlNativeView.useLive('blob:file:///native-cell');
+  assert.equal(cell.children[0].tag, 'img');
+  assert.equal(cell.children[0].src, 'blob:file:///native-cell');
+  cell.children[0].attrs.onload();
+  assert.deepEqual(log['favorites:0'], { section: 'favorites', index: 0, source: 'live', result: 'ok' });
+  // 借来的地址失效：撤掉借用，不当作原图缓存损坏
+  cell.children[0].attrs.onerror();
+  assert.deepEqual(broken, []);
+  assert.equal(harvest.srcByKey['img_v3_fav_a'], undefined);
+  // 新渲染的格子直接用已借到的地址
+  harvest.srcByKey['img_v3_fav_a'] = 'blob:file:///native-cell-2';
+  assert.equal(fn(SHL.nativeImageInput(fav.item), { section: 'favorites', index: 1 }).src, 'blob:file:///native-cell-2');
+  assert.equal(log['favorites:1'].source, 'live');
+  // 没有任何来源：自定义占位
+  const text = mk('span', { class: 'text' });
+  assert.equal(fn({ kind: 'native', key: '' }, { section: 'nav', index: 0, placeholder: () => text }), text);
 });
 
 test('buildNativeStickerPayload reuses the verified P0 shape and rejects incomplete records', () => {
@@ -4164,15 +4216,21 @@ function fakeNativeSticker(key, opts) {
   };
 }
 
-test('favorites, native packs and recent share the AKKIA-794 image source (original first, never smallUrl)', () => {
+test('favorites, native packs and recent share the AKKIA-794 image source; smallUrl is only the last fallback', () => {
   const [fav] = SHL.favoriteEntries([fakeNativeSticker('img_v3_a')]);
   const input = SHL.nativeImageInput(fav.item);
-  assert.deepEqual(SHL.nativeImageSources(input), { key: 'img_v3_a', urls: ['https://cdn.example.test/origin/img_v3_a.gif'], thumb: '' });
-  // 只有缩略图与 smallUrl：不当作原图（渲染时退到兜底缩略图或占位）
-  const [small] = SHL.favoriteEntries([fakeNativeSticker('img_v3_b', { origin: [] })]);
-  assert.deepEqual(SHL.nativeImageSources(SHL.nativeImageInput(small.item)).urls, []);
+  // 有原图地址：原图优先，smallUrl 只作为最后的兜底
+  assert.deepEqual(SHL.nativeImageSources(input),
+    { key: 'img_v3_a', urls: ['https://cdn.example.test/origin/img_v3_a.gif'], thumb: 'https://cdn.example.test/small/img_v3_a.png' });
+  // 实机形态（1.8.4 诊断）：只有 key 与 smallUrl，没有原图地址 → 原图缓存 / 借用原生格子，兜底 smallUrl
+  const [small] = SHL.favoriteEntries([fakeNativeSticker('img_v3_b', { origin: [], thumb: [] })]);
+  const smallSrc = SHL.nativeImageSources(SHL.nativeImageInput(small.item));
+  assert.deepEqual(smallSrc, { key: 'img_v3_b', urls: [], thumb: 'https://cdn.example.test/small/img_v3_b.png' });
   assert.equal(small.item.url, '');
-  // 最近使用：没有原生对象时用记录；仍在收藏里时带上原生对象，保留记录的兜底缩略图
+  // 连 smallUrl 都没有：只剩原图缓存与借用，拿不到时显示占位
+  const [bare] = SHL.favoriteEntries([fakeNativeSticker('img_v3_c', { origin: [], thumb: [], small: '' })]);
+  assert.deepEqual(SHL.nativeImageSources(SHL.nativeImageInput(bare.item)), { key: 'img_v3_c', urls: [], thumb: '' });
+  // 最近使用：没有原生对象时用记录；仍在收藏里时带上原生对象，记录的兜底缩略图优先于 smallUrl
   const thumb = 'data:image/webp;base64,AAAA';
   const [rec] = SHL.resolveRecent([{ kind: 'native', key: 'img_v3_a', width: 1, height: 1, preview: thumb }], []);
   assert.equal(SHL.nativeImageInput(rec.item), rec.item.native);
@@ -4180,6 +4238,13 @@ test('favorites, native packs and recent share the AKKIA-794 image source (origi
   assert.deepEqual(SHL.nativeImageSources(SHL.nativeImageInput(live.item)),
     { key: 'img_v3_a', urls: ['https://cdn.example.test/origin/img_v3_a.gif'], thumb });
   assert.equal(SHL.nativeImageInput(null), null);
+  // 来源类别（诊断）
+  const src = SHL.nativeImageSources(input);
+  assert.equal(SHL.nativeSourceKind(src, { kind: 'cache', url: 'blob:x' }), 'cache');
+  assert.equal(SHL.nativeSourceKind(src, { kind: 'list', url: src.urls[0] }), 'original');
+  assert.equal(SHL.nativeSourceKind(src, { kind: 'list', url: src.thumb }), 'small');
+  assert.equal(SHL.nativeSourceKind(src, { kind: 'list', url: thumb }), 'thumb');
+  assert.equal(SHL.nativeSourceKind(src, { kind: 'none', url: '' }), 'none');
 });
 
 test('favorites keep the native order, skip entries without a key and become sendable native items', () => {
@@ -4449,8 +4514,8 @@ test('native toolbar tabs are read in display order without the more button', ()
   ];
   const root = dom('div', { class: 'emoji' }, [dom('div', { class: 'emoji-panel-body' }), dom('div', { class: 'sticker-set-toolbar' }, items)]);
   assert.deepEqual(SHL.nativeToolbarItems(root), items.slice(0, 3));
-  assert.equal(SHL.NATIVE_TAB_EMOJI, 0);
-  assert.equal(SHL.NATIVE_TAB_FAVORITES, 1);
+  assert.equal(SHL.NATIVE_TAB_EMOJI, 'emoji');
+  assert.equal(SHL.NATIVE_TAB_FAVORITES, 'favorites');
   assert.deepEqual(SHL.nativeToolbarItems(dom('div', {})), []);
   assert.deepEqual(SHL.nativeToolbarItems(null), []);
 });
@@ -4462,6 +4527,7 @@ test('sticker panel diagnostics only report counts and image source distribution
   assert.deepEqual(out, {
     panelTab: 'emoji', favorites: 2, sets: 1, setStickers: 1,
     imageSources: { original: 1, small: 2, none: 0 }, nativeTabs: 4,
+    dataShape: { total: 2, originUrls: 1, thumbnailUrls: 1, smallUrl: 2, keyOnly: 0 },
   });
   const text = JSON.stringify(out);
   assert.ok(!text.includes('img_v3') && !text.includes('example.test') && !text.includes('秘密包名'));
@@ -4530,4 +4596,85 @@ test('native data is read from the committed tree even when the DOM node still p
   const host2 = panelFiber({}, { tag: 5, children: [panelFiber({ customizedStickers: before, userStickerSets: [] })] });
   host2.stateNode = el;
   assert.equal(SHL.nativeDataFromTree(panelFiber({}, { tag: 3, children: [host2] }), el).favorites, before);
+});
+
+test('tab recognition does not rely on positions: a leading ＋ tab, set tabs from fibers or the set count', () => {
+  // 实机布局：＋ 添加表情包、😀、❤️、原生包（类名没有提示）
+  const plain = [{ cls: 'a' }, { cls: 'b' }, { cls: 'c' }, { cls: 'd', setId: '9001' }];
+  assert.deepEqual(SHL.pickNativeTabs(plain, 1), { emoji: 1, favorites: 2, method: 'set_fiber' });
+  // 读不到包标识：按读到的原生包数量（原生包排在末尾）
+  const noIds = plain.map((t) => ({ cls: t.cls }));
+  assert.deepEqual(SHL.pickNativeTabs(noIds, 1), { emoji: 1, favorites: 2, method: 'set_count' });
+  // 没有 ＋ 的布局
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'x' }, { cls: 'y' }, { cls: 'z', setId: '1' }, { cls: 'w', setId: '2' }], 2),
+    { emoji: 0, favorites: 1, method: 'set_fiber' });
+  // 没有原生包
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'plus' }, { cls: 'x' }, { cls: 'y' }], 0), { emoji: 1, favorites: 2, method: 'set_count' });
+  // 类名提示唯一命中时直接用
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'tab add-btn' }, { cls: 'tab icon-emoji' }, { cls: 'tab custom-sticker' }], -1),
+    { emoji: 1, favorites: 2, method: 'class' });
+  // 只剩 ＋ 与 ❤️：＋ 不会被认成小黄脸
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'toolbar-add' }, { cls: 'y' }], 0), { emoji: -1, favorites: 1, method: 'set_count' });
+  // 认不出
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'x' }], -1), { emoji: -1, favorites: -1, method: 'none' });
+  assert.deepEqual(SHL.pickNativeTabs([], 0), { emoji: -1, favorites: -1, method: 'none' });
+});
+
+test('native toolbar tabs are found by structure when there is no .toolbar-item (1.8.4 device layout)', () => {
+  const tabs = [dom('div', { class: 'set-item' }), dom('div', { class: 'set-item' }), dom('div', { class: 'set-item' }), dom('div', { class: 'set-item' })];
+  const root = dom('div', { class: 'emoji' }, [
+    dom('div', { class: 'emoji-panel-body' }),
+    dom('div', { class: 'sticker-set-toolbar' }, [dom('div', { class: 'scroll' }, [dom('div', { class: 'list' }, tabs)]), dom('div', { class: 'settings-more' })]),
+  ]);
+  assert.deepEqual(SHL.nativeToolbarItems(root), tabs);
+  const d = SHL.describeNativeToolbar(root);
+  assert.equal(d.found, true);
+  assert.equal(d.tabs.length, 4);
+  assert.deepEqual(Object.keys(d.tabs[0]).sort(), ['cls', 'h', 'img', 'svg', 'w']);
+  assert.deepEqual(SHL.describeNativeToolbar(dom('div', {})), { found: false, tabs: [] });
+});
+
+test('set ids of toolbar tabs and keys of rendered native cells are read from the committed tree', () => {
+  const tabEls = [{ id: 'plus' }, { id: 'emoji' }, { id: 'fav' }, { id: 'set' }];
+  const tabFiber = (el, props, children) => {
+    const host = panelFiber({ className: 'tab' }, { tag: 5, children: children || [] });
+    host.stateNode = el;
+    return panelFiber(props || {}, { children: [host] });
+  };
+  const cellEl = { id: 'cell' };
+  const cellHost = panelFiber({ className: 'base-image sticker-img-wrapper' }, { tag: 5 });
+  cellHost.stateNode = cellEl;
+  const cellComp = panelFiber({ imageSource: { source: { key: 'img_v3_cell_a' } } }, { children: [cellHost] });
+  const outerHost = panelFiber({ className: 'sticker-preview-img' }, { tag: 5, children: [cellComp] });
+  const listComp = panelFiber({ image: { key: 'img_v3_outer' } }, { children: [outerHost] }); // 外层宿主节点之上的数据不算
+  const host = panelFiber({ className: 'emoji' }, { tag: 5, children: [
+    tabFiber(tabEls[0]), tabFiber(tabEls[1]), tabFiber(tabEls[2]),
+    tabFiber(tabEls[3], { stickerSet: { stickerSetId: '9001', title: 't' } }),
+    listComp,
+  ] });
+  assert.deepEqual(SHL.toolbarItemSetIds(host, tabEls), ['', '', '', '9001']);
+  assert.deepEqual(SHL.nativeCellKeys(host), [{ node: cellEl, key: 'img_v3_cell_a' }]);
+  // 贴纸本身带 stickerSetId（有图片 key）时不当作包
+  const stickerTab = tabFiber(tabEls[0], { sticker: fakeNativeSticker('img_v3_x', { setId: '77' }) });
+  assert.deepEqual(SHL.toolbarItemSetIds(panelFiber({}, { tag: 5, children: [stickerTab] }), tabEls.slice(0, 1)), ['']);
+  assert.deepEqual(SHL.nativeCellKeys(null), []);
+  assert.deepEqual(SHL.toolbarItemSetIds(null, tabEls), ['', '', '', '']);
+});
+
+test('per-cell image results are summarized without keys or addresses', () => {
+  const out = SHL.summarizeCellResults([
+    { section: 'favorites', index: 0, source: 'small', result: 'error', key: 'img_v3_secret' },
+    { section: 'favorites', index: 1, source: 'live', result: 'ok' },
+    { section: 'lark', index: 0, source: 'none', result: 'no_source' },
+    { section: 'evil', index: 0, source: 'x', result: 'y' },
+  ]);
+  assert.deepEqual(out.totals, { 'favorites.small.error': 1, 'favorites.live.ok': 1, 'lark.none.no_source': 1 });
+  assert.equal(out.rows.length, 3);
+  assert.ok(!JSON.stringify(out).includes('img_v3'));
+  const full = SHL.summarizePanelData([], [], 0, 'stickers', {
+    tabs: { method: 'set_count', emoji: 1, favorites: 2 }, harvest: { cells: 3 }, cells: [{ section: 'recent', index: 2, source: 'cache', result: 'ok' }],
+  });
+  assert.deepEqual(full.cells.rows, [{ section: 'recent', index: 2, source: 'cache', result: 'ok' }]);
+  assert.equal(full.tabs.favorites, 2);
+  assert.equal(full.harvest.cells, 3);
 });
