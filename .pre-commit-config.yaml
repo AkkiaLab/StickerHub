@@ -41,3 +41,15 @@ repos:
           - uvicorn>=0.32,<1
           - argon2-cffi>=23.1,<26
           - pytest>=8.3.4,<9
+
+  # 飞书侧边栏脚本：纯逻辑单测与卸载约定检查（静态扫描 + 运行时归零），使用运行环境自带的 node
+  - repo: local
+    hooks:
+      - id: lark-sidebar-node-tests
+        name: lark sidebar node tests
+        entry: >-
+          node --test tests/lark_sidebar/sidebar.test.cjs tests/lark_sidebar/effects_lint.test.cjs
+          tests/lark_sidebar/dispose.test.cjs
+        language: system
+        files: ^(lark_sidebar/sidebar\.js|tests/lark_sidebar/.*)$
+        pass_filenames: false

@@ -1,0 +1,498 @@
+// 卸载约定的运行时检查（node --test）：用假的 window / document 启动真实的 sidebar.js，
+// 统计监听、observer、定时器、请求与注入节点，dispose() 后必须全部归零；运行中切换版本不残留、失败时回退。
+// 由 tests/test_lark_sidebar_js.py 与 pre-commit 调用。
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+
+const SIDEBAR_PATH = path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js');
+const SIDEBAR_SOURCE = fs.readFileSync(SIDEBAR_PATH, 'utf8');
+const SHL = require(SIDEBAR_PATH);
+const BUNDLED_VERSION = /^var STICKERHUB_LARK_VERSION = '([^']+)';$/m.exec(SIDEBAR_SOURCE)[1];
+// 以下后端地址均为虚构测试数据
+const HOT_SERVER = 'https://sticker.example.test';
+const HOT_FIRST_CHECK_MS = 15 * 1000;
+
+const flush = async (n = 20) => { for (let i = 0; i < n; i++) await new Promise((r) => setImmediate(r)); };
+
+// 真实 sidebar.js 改成另一个版本号（可在启动入口前插入代码）
+function sidebarAs(version, prelude) {
+  const src = SIDEBAR_SOURCE.replace(
+    `var STICKERHUB_LARK_VERSION = '${BUNDLED_VERSION}';`, `var STICKERHUB_LARK_VERSION = '${version}';`,
+  );
+  return prelude ? src.replace('function stickerhubLarkBoot(win, doc, config) {', prelude + '\nfunction stickerhubLarkBoot(win, doc, config) {') : src;
+}
+
+// ---- 假 DOM：只实现 sidebar.js 启动与渲染用到的接口；事件监听按目标计数
+
+function fakeNode(tag, registry) {
+  const node = {
+    nodeType: 1, tagName: String(tag).toUpperCase(), attrs: {}, children: [], parentNode: null,
+    style: {}, listeners: [], textContent: '', value: '', disabled: false,
+    get parentElement() { return this.parentNode; },
+    get firstChild() { return this.children[0] || null; },
+    get isConnected() {
+      let top = this;
+      while (top.parentNode) top = top.parentNode;
+      return top === registry.documentElement;
+    },
+    get className() { return this.attrs.class || ''; },
+    set className(v) { this.attrs.class = String(v); },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    appendChild(c) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      c.parentNode = this;
+      this.children.push(c);
+      return c;
+    },
+    insertBefore(c, ref) {
+      if (c.parentNode) c.parentNode.removeChild(c);
+      const i = ref ? this.children.indexOf(ref) : -1;
+      c.parentNode = this;
+      if (i === -1) this.children.push(c); else this.children.splice(i, 0, c);
+      return c;
+    },
+    removeChild(c) {
+      const i = this.children.indexOf(c);
+      if (i === -1) throw new Error('not a child');
+      this.children.splice(i, 1);
+      c.parentNode = null;
+      return c;
+    },
+    replaceChild(n, old) { this.insertBefore(n, old); this.removeChild(old); return old; },
+    addEventListener(type, fn, opts) { this.listeners.push({ type, fn, capture: Boolean(opts === true || (opts && opts.capture)) }); },
+    removeEventListener(type, fn, capture) {
+      const cap = Boolean(capture === true || (capture && capture.capture));
+      this.listeners = this.listeners.filter((l) => !(l.type === type && l.fn === fn && l.capture === cap));
+    },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+    closest() { return null; },
+    contains(other) { for (let n = other; n; n = n.parentNode) if (n === this) return true; return false; },
+    getBoundingClientRect() { return { left: 0, top: 0, width: 0, height: 0, x: 0, y: 0 }; },
+    classList: null,
+  };
+  const tokens = () => String(node.attrs.class || '').split(/\s+/).filter(Boolean);
+  node.classList = {
+    contains: (c) => tokens().includes(c),
+    add: (c) => { if (!tokens().includes(c)) node.attrs.class = tokens().concat(c).join(' '); },
+    remove: (c) => { node.attrs.class = tokens().filter((t) => t !== c).join(' '); },
+  };
+  return node;
+}
+
+function memoryStorage(initial) {
+  const data = new Map(Object.entries(initial || {}));
+  return {
+    getItem: (k) => (data.has(k) ? data.get(k) : null),
+    setItem: (k, v) => { data.set(k, String(v)); },
+    removeItem: (k) => { data.delete(k); },
+    data,
+  };
+}
+
+/*
+ * 假浏览器环境。定时器与动画帧不自动运行：runFrames() / fire(ms) 手动触发；
+ * fetch 按 URL 路由到 routes（函数返回响应或抛错），未命中时返回永不结束的请求（模拟进行中）。
+ */
+function browserEnv(storage) {
+  const registry = {};
+  const html = fakeNode('html', registry);
+  registry.documentElement = html;
+  const head = fakeNode('head', registry);
+  const body = fakeNode('body', registry);
+  html.appendChild(head);
+  html.appendChild(body);
+  const doc = {
+    documentElement: html, head, body, activeElement: null, listeners: [],
+    createElement: (tag) => fakeNode(tag, registry),
+    createElementNS: (ns, tag) => fakeNode(tag, registry),
+    createTextNode: (text) => ({ nodeType: 3, textContent: String(text), parentNode: null }),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener: html.addEventListener,
+    removeEventListener: html.removeEventListener,
+  };
+  doc.listeners = [];
+  doc.addEventListener = function (type, fn, opts) { doc.listeners.push({ type, fn, capture: Boolean(opts === true || (opts && opts.capture)) }); };
+  doc.removeEventListener = function (type, fn, capture) {
+    const cap = Boolean(capture === true || (capture && capture.capture));
+    doc.listeners = doc.listeners.filter((l) => !(l.type === type && l.fn === fn && l.capture === cap));
+  };
+
+  let nextId = 1;
+  const timers = new Map(); // id -> { kind, fn, ms }
+  const observers = new Set();
+  const aborted = [];
+  const routes = {};
+  const requests = [];
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; }
+    observe() { observers.add(this); }
+    disconnect() { observers.delete(this); }
+  }
+  class FakeAbortController {
+    constructor() {
+      const self = this;
+      this.signal = { aborted: false };
+      this.abort = () => { self.signal.aborted = true; aborted.push(self); };
+    }
+  }
+  const win = {
+    localStorage: memoryStorage(storage),
+    listeners: [],
+    innerWidth: 1280, innerHeight: 800, devicePixelRatio: 2,
+    navigator: { clipboard: { writeText: () => Promise.resolve() } },
+    URL: { createObjectURL: () => 'blob:fake', revokeObjectURL: () => {} },
+    MutationObserver: FakeMutationObserver,
+    AbortController: FakeAbortController,
+    getComputedStyle: () => ({ getPropertyValue: () => '' }),
+    setTimeout: (fn, ms) => { const id = nextId++; timers.set(id, { kind: 'timeout', fn, ms }); return id; },
+    clearTimeout: (id) => { if (timers.has(id) && timers.get(id).kind === 'timeout') timers.delete(id); },
+    setInterval: (fn, ms) => { const id = nextId++; timers.set(id, { kind: 'interval', fn, ms }); return id; },
+    clearInterval: (id) => { if (timers.has(id) && timers.get(id).kind === 'interval') timers.delete(id); },
+    requestAnimationFrame: (fn) => { const id = nextId++; timers.set(id, { kind: 'frame', fn }); return id; },
+    cancelAnimationFrame: (id) => { if (timers.has(id) && timers.get(id).kind === 'frame') timers.delete(id); },
+    fetch: (url, init) => {
+      const key = Object.keys(routes).find((k) => String(url).startsWith(k));
+      requests.push({ url: String(url), init });
+      if (!key) return new Promise(() => {});
+      return Promise.resolve().then(() => routes[key](url, init));
+    },
+    addEventListener(type, fn, opts) { win.listeners.push({ type, fn, capture: Boolean(opts === true || (opts && opts.capture)) }); },
+    removeEventListener(type, fn, capture) {
+      const cap = Boolean(capture === true || (capture && capture.capture));
+      win.listeners = win.listeners.filter((l) => !(l.type === type && l.fn === fn && l.capture === cap));
+    },
+  };
+
+  function runFrames() {
+    for (const [id, t] of [...timers]) if (t.kind === 'frame') { timers.delete(id); t.fn(0); }
+  }
+  // 触发间隔为 ms 的 timeout（触发后移除）
+  function fire(ms) {
+    for (const [id, t] of [...timers]) if (t.kind === 'timeout' && t.ms === ms) { timers.delete(id); t.fn(); }
+  }
+  function counts() {
+    const kinds = { timeout: 0, interval: 0, frame: 0 };
+    timers.forEach((t) => { kinds[t.kind]++; });
+    return {
+      docListeners: doc.listeners.length, winListeners: win.listeners.length, observers: observers.size,
+      headNodes: head.children.length, bodyNodes: body.children.length,
+      timeouts: kinds.timeout, intervals: kinds.interval, frames: kinds.frame,
+    };
+  }
+  return { win, doc, head, body, timers, routes, requests, aborted, runFrames, fire, counts };
+}
+
+const ZERO = { docListeners: 0, winListeners: 0, observers: 0, headNodes: 0, bodyNodes: 0, timeouts: 0, intervals: 0, frames: 0 };
+
+function settingsStorage(extra) {
+  return { [SHL.STORAGE_KEYS.settings]: JSON.stringify(Object.assign({ server: HOT_SERVER }, extra || {})) };
+}
+
+function serve(env, version, source) {
+  const size = Buffer.byteLength(source, 'utf8');
+  env.routes[HOT_SERVER + '/api/lark-sidebar/hot'] = () => ({
+    ok: true, status: 200, json: async () => ({ protocol: 1, version, size }),
+  });
+  env.routes[HOT_SERVER + '/api/lark-sidebar/sidebar.js'] = () => ({ ok: true, status: 200, text: async () => source });
+}
+
+function quietly(fn) {
+  const orig = console.error;
+  const errors = [];
+  console.error = (...args) => errors.push(args);
+  return Promise.resolve().then(fn).finally(() => { console.error = orig; }).then(() => errors);
+}
+
+function toastText(env) {
+  const node = env.body.children.find((n) => n.attrs.id === 'shl-toast');
+  return node ? node.textContent : '';
+}
+
+// 一个版本启动后（首帧已运行）的副作用快照：样式 1、渐变 defs + toast 2、document 捕获监听 3、resize 1、
+// MutationObserver 1、轮询与热更新检查两个 interval、首次热更新检查 timeout
+const ONE_INSTANCE = {
+  docListeners: 3, winListeners: 1, observers: 1, headNodes: 1, bodyNodes: 2, timeouts: 1, intervals: 2, frames: 0,
+};
+// 切换后的新实例多一个提示（toast）的自动隐藏 timeout
+const SWITCHED_INSTANCE = Object.assign({}, ONE_INSTANCE, { timeouts: 2 });
+
+test('dispose() after boot removes every listener, observer, timer and injected node', () => {
+  const env = browserEnv(settingsStorage());
+  SHL.stickerhubLarkLoad(env.win, env.doc);
+  env.runFrames();
+  const inst = env.win.__STICKERHUB_LARK__;
+  assert.equal(inst.version, BUNDLED_VERSION);
+  assert.equal(typeof inst.dispose, 'function');
+  assert.deepEqual(env.counts(), ONE_INSTANCE);
+  inst.dispose();
+  assert.deepEqual(env.counts(), ZERO);
+  assert.equal(env.win.__STICKERHUB_LARK__, undefined);
+  inst.dispose(); // 重复调用无副作用
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('two rounds of boot then dispose leave nothing behind', () => {
+  const env = browserEnv(settingsStorage());
+  for (let round = 0; round < 2; round++) {
+    SHL.stickerhubLarkLoad(env.win, env.doc);
+    env.runFrames();
+    assert.deepEqual(env.counts(), ONE_INSTANCE, `第 ${round + 1} 轮启动`);
+    env.win.__STICKERHUB_LARK__.dispose();
+    assert.deepEqual(env.counts(), ZERO, `第 ${round + 1} 轮卸载`);
+  }
+});
+
+test('boot waiting for DOMContentLoaded is fully undone by dispose()', () => {
+  const env = browserEnv(settingsStorage());
+  const { head, body } = env.doc;
+  env.doc.head = null;
+  env.doc.body = null;
+  // Loader 自己登记的 DOMContentLoaded 属于 Loader；这里直接启动 UI，看 UI 登记的等待监听
+  const exp = SHL.evaluateHotScript(SIDEBAR_SOURCE, env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  assert.equal(env.doc.listeners.length, 1);
+  inst.dispose();
+  assert.equal(env.doc.listeners.length, 0);
+  env.doc.head = head;
+  env.doc.body = body;
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('a boot that throws during its first mount disposes what it already registered', () => {
+  const env = browserEnv(settingsStorage());
+  const exp = SHL.evaluateHotScript(SIDEBAR_SOURCE, env.win, env.doc);
+  const create = env.doc.createElement;
+  let n = 0;
+  // 样式节点插入后再失败：已插入的样式必须被撤销
+  env.doc.createElement = (tag) => { if (++n > 2) throw new TypeError('mount failed'); return create(tag); };
+  assert.throws(() => exp.boot(env.win, env.doc, {}), TypeError);
+  assert.deepEqual(env.counts(), ZERO);
+  assert.equal(env.win.__STICKERHUB_LARK__, undefined);
+});
+
+test('a downloaded version takes effect immediately, twice in a row, without leftovers', async () => {
+  const env = browserEnv(settingsStorage());
+  SHL.stickerhubLarkLoad(env.win, env.doc);
+  env.runFrames();
+  assert.equal(env.win.__STICKERHUB_LARK_LOADER__.source, 'bundled');
+
+  // 第一次：内置版本 → 99.0.0
+  serve(env, '99.0.0', sidebarAs('99.0.0'));
+  env.fire(HOT_FIRST_CHECK_MS);
+  await flush();
+  const first = env.win.__STICKERHUB_LARK__;
+  assert.equal(first.version, '99.0.0');
+  const loader = env.win.__STICKERHUB_LARK_LOADER__;
+  assert.equal(loader.source, 'remote');
+  assert.equal(loader.running, '99.0.0');
+  assert.equal(loader.bundled, BUNDLED_VERSION);
+  env.runFrames();
+  assert.deepEqual(env.counts(), SWITCHED_INSTANCE);
+  assert.equal(toastText(env), 'StickerHub 已更新到 v99.0.0');
+
+  // 第二次：99.0.0 → 99.0.1（由热更新版本自己完成切换）
+  serve(env, '99.0.1', sidebarAs('99.0.1'));
+  env.fire(HOT_FIRST_CHECK_MS);
+  await flush();
+  assert.equal(env.win.__STICKERHUB_LARK__.version, '99.0.1');
+  assert.equal(loader.running, '99.0.1');
+  env.runFrames();
+  assert.deepEqual(env.counts(), SWITCHED_INSTANCE);
+  assert.equal(toastText(env), 'StickerHub 已更新到 v99.0.1');
+  // 缓存记录的是当前运行版本：下次打开飞书由内置 Loader 执行同一版本
+  assert.equal(JSON.parse(env.win.localStorage.getItem(SHL.STORAGE_KEYS.hot)).version, '99.0.1');
+
+  env.win.__STICKERHUB_LARK__.dispose();
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('a new version that fails to start is marked failed and the previous version keeps running', async () => {
+  const env = browserEnv(settingsStorage());
+  SHL.stickerhubLarkLoad(env.win, env.doc);
+  env.runFrames();
+  serve(env, '99.0.0', sidebarAs('99.0.0', 'throw new TypeError("broken at load");'));
+  const errors = await quietly(async () => {
+    env.fire(HOT_FIRST_CHECK_MS);
+    await flush();
+  });
+  assert.equal(errors.length, 1);
+  const inst = env.win.__STICKERHUB_LARK__;
+  assert.equal(inst.version, BUNDLED_VERSION);
+  const loader = env.win.__STICKERHUB_LARK_LOADER__;
+  assert.equal(loader.source, 'bundled');
+  assert.equal(loader.running, BUNDLED_VERSION);
+  assert.equal(loader.swapFailed, '99.0.0');
+  assert.match(SHL.hotStatusText(loader), /v99\.0\.0 切换失败/);
+  const stored = JSON.parse(env.win.localStorage.getItem(SHL.STORAGE_KEYS.hot));
+  assert.equal(stored.source, undefined);
+  assert.deepEqual([stored.failed.version, stored.failed.reason], ['99.0.0', 'TypeError']);
+  env.runFrames();
+  assert.deepEqual(env.counts(), SWITCHED_INSTANCE);
+  assert.equal(toastText(env), `StickerHub v99.0.0 启动失败，已继续使用 v${BUNDLED_VERSION}`);
+  // 之后的检查不会再下载或切换到失败的版本；重开飞书时内置 Loader 也不再执行它
+  env.fire(HOT_FIRST_CHECK_MS);
+  await flush();
+  assert.equal(env.win.__STICKERHUB_LARK__, inst);
+  const again = browserEnv(Object.fromEntries(env.win.localStorage.data));
+  SHL.stickerhubLarkLoad(again.win, again.doc);
+  assert.equal(again.win.__STICKERHUB_LARK_LOADER__.reason, 'failed_before');
+  again.win.__STICKERHUB_LARK__.dispose();
+  inst.dispose();
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('a new version that throws during its first mount is rolled back cleanly', async () => {
+  const env = browserEnv(settingsStorage());
+  SHL.stickerhubLarkLoad(env.win, env.doc);
+  env.runFrames();
+  // 新版本执行正常，但启动时（登记了 document 监听之后）抛错
+  const src = sidebarAs('99.0.0').replace(
+    '    mount();\n    fx.listen(doc, \'focusin\'',
+    '    mount();\n    fx.listen(doc, \'keydown\', function () {});\n    throw new RangeError(\'boom\');\n    fx.listen(doc, \'focusin\'',
+  );
+  assert.notEqual(src, sidebarAs('99.0.0'));
+  serve(env, '99.0.0', src);
+  const errors = await quietly(async () => {
+    env.fire(HOT_FIRST_CHECK_MS);
+    await flush();
+  });
+  assert.equal(errors.length, 1);
+  assert.equal(env.win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
+  assert.equal(JSON.parse(env.win.localStorage.getItem(SHL.STORAGE_KEYS.hot)).failed.reason, 'RangeError');
+  env.runFrames();
+  assert.deepEqual(env.counts(), SWITCHED_INSTANCE); // 新版本登记的监听与节点都已撤销
+  env.win.__STICKERHUB_LARK__.dispose();
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('with hot update off (safe mode) nothing is downloaded or switched', async () => {
+  const env = browserEnv(settingsStorage({ hotUpdate: false }));
+  SHL.stickerhubLarkLoad(env.win, env.doc);
+  env.runFrames();
+  serve(env, '99.0.0', sidebarAs('99.0.0'));
+  env.fire(HOT_FIRST_CHECK_MS);
+  await flush();
+  assert.equal(env.requests.length, 0);
+  assert.equal(env.win.__STICKERHUB_LARK__.version, BUNDLED_VERSION);
+  env.win.__STICKERHUB_LARK__.dispose();
+});
+
+test('an in-flight request is aborted on dispose and its callbacks never run', async () => {
+  const env = browserEnv(settingsStorage());
+  SHL.stickerhubLarkLoad(env.win, env.doc);
+  env.runFrames();
+  // 元信息请求进行中（路由未命中，永不返回）时卸载
+  env.fire(HOT_FIRST_CHECK_MS);
+  await flush();
+  assert.equal(env.requests.length, 1);
+  env.win.__STICKERHUB_LARK__.dispose();
+  assert.equal(env.aborted.length, 1);
+  assert.equal(env.requests[0].init.signal.aborted, true);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+// ---- 登记器与切换时机的纯逻辑
+
+test('createEffects tracks and undoes every kind of effect, then becomes a no-op', async () => {
+  const env = browserEnv({});
+  const fx = SHL.createEffects(env.win);
+  const target = fakeNode('div', {});
+  let fired = 0;
+  const t1 = fx.timeout(() => { fired++; }, 5);
+  fx.interval(() => { fired++; }, 10);
+  fx.frame(() => { fired++; });
+  const off = fx.listen(target, 'click', () => {}, true);
+  fx.listen(env.win, 'resize', () => {});
+  fx.observe(env.win.MutationObserver, () => {}, env.doc.body, {});
+  fx.mount(env.doc.body, fakeNode('div', {}));
+  let restored = 0;
+  fx.onDispose(() => { restored++; });
+  env.routes['https://a.example.test/slow'] = () => new Promise(() => {});
+  let late = 0;
+  fx.fetch('https://a.example.test/slow', { method: 'GET' }).then(() => { late++; }, () => { late++; });
+  assert.deepEqual(fx.counts(), { timers: 3, listeners: 2, observers: 1, nodes: 1, requests: 1, cleanups: 1 });
+  fx.clear(t1);
+  off();
+  assert.equal(target.listeners.length, 0);
+  assert.equal(fx.counts().timers, 2);
+  env.fire(5);
+  assert.equal(fired, 0); // 已取消
+
+  fx.dispose();
+  assert.equal(fx.isDisposed(), true);
+  assert.equal(restored, 1);
+  assert.deepEqual(fx.counts(), { timers: 0, listeners: 0, observers: 0, nodes: 0, requests: 0, cleanups: 0 });
+  assert.deepEqual(env.counts(), ZERO);
+  assert.equal(env.aborted.length, 1);
+  // 卸载后登记入口都是空操作
+  assert.equal(fx.timeout(() => {}, 1), null);
+  fx.listen(target, 'click', () => {});
+  fx.mount(env.doc.body, fakeNode('div', {}));
+  assert.equal(target.listeners.length, 0);
+  assert.equal(env.doc.body.children.length, 0);
+  await flush();
+  assert.equal(late, 0);
+});
+
+test('guarded promises settle before dispose and never after', async () => {
+  const env = browserEnv({});
+  const fx = SHL.createEffects(env.win);
+  env.routes['https://a.example.test/ok'] = () => ({ ok: true });
+  const got = await fx.fetch('https://a.example.test/ok');
+  assert.deepEqual(got, { ok: true });
+  assert.equal(fx.counts().requests, 0);
+  let resolveHold;
+  const held = new Promise((r) => { resolveHold = r; });
+  let after = 0;
+  fx.hold(held).then(() => { after++; });
+  assert.equal(fx.busy(), true);
+  fx.dispose();
+  resolveHold('done');
+  await flush();
+  assert.equal(fx.busy(), false);
+  assert.equal(after, 0);
+});
+
+test('hotSwapBlocker only allows switching when nothing is in progress', () => {
+  const idle = { disposed: false, panelOpen: false, sending: false, hotBusy: false, diagBusy: false, loginBusy: false };
+  assert.equal(SHL.hotSwapBlocker(idle), '');
+  assert.equal(SHL.hotSwapBlocker(null), 'disposed');
+  for (const [k, reason] of [
+    ['disposed', 'disposed'], ['panelOpen', 'panel_open'], ['sending', 'sending'],
+    ['hotBusy', 'hot_busy'], ['diagBusy', 'diag_busy'], ['loginBusy', 'login_busy'],
+  ]) {
+    assert.equal(SHL.hotSwapBlocker(Object.assign({}, idle, { [k]: true })), reason);
+  }
+});
+
+test('hotSwapTarget picks what the Loader would run, unless it is already running', () => {
+  const source = sidebarAs('99.0.0');
+  const store = { server: HOT_SERVER, version: '99.0.0', protocol: 1, size: 1, fetchedAt: 1, source };
+  const opts = { enabled: true, server: HOT_SERVER, bundledVersion: BUNDLED_VERSION, protocol: 1, running: BUNDLED_VERSION };
+  assert.equal(SHL.hotSwapTarget(store, opts), store);
+  assert.equal(SHL.hotSwapTarget(store, Object.assign({}, opts, { running: '99.0.0' })), null);
+  assert.equal(SHL.hotSwapTarget(store, Object.assign({}, opts, { enabled: false })), null);
+  assert.equal(SHL.hotSwapTarget(store, Object.assign({}, opts, { server: 'https://other.example.test' })), null);
+  assert.equal(SHL.hotSwapTarget(SHL.markHotFailed(store, 'TypeError', 1), opts), null);
+  assert.equal(SHL.hotSwapTarget(null, opts), null);
+});
+
+test('sending blocks the switch until it finishes', async () => {
+  const env = browserEnv({});
+  const fx = SHL.createEffects(env.win);
+  let finish;
+  fx.hold(new Promise((r) => { finish = r; }));
+  const blocker = () => SHL.hotSwapBlocker({ disposed: fx.isDisposed(), sending: fx.busy() });
+  assert.equal(blocker(), 'sending');
+  finish();
+  await flush();
+  assert.equal(blocker(), '');
+});
