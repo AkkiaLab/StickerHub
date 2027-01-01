@@ -625,3 +625,123 @@ test('sending blocks the switch until it finishes', async () => {
   await flush();
   assert.equal(blocker(), '');
 });
+
+// ---- 表情面板改版（AKKIA-812）：挂到一个假的原生面板上，走一遍渲染、跳转、右键菜单与页签切换，最后卸载归零。
+// 面板定位依赖真实 DOM 几何，这里在启动前替换定位函数（只在本测试加载的副本里生效）；贴纸 key 与地址均为虚构数据
+const PANEL_PRELUDE = [
+  'SHL.describeEmojiPanels = function (doc) { return doc.__testPanels || []; };',
+  "SHL.classifyPanel = function () { return 'chat'; };",
+].join('\n');
+
+function findAll(node, pred, out = []) {
+  if (!node || !node.children) return out;
+  if (pred(node)) out.push(node);
+  node.children.forEach((c) => findAll(c, pred, out));
+  return out;
+}
+const byClass = (node, cls) => findAll(node, (n) => String(n.attrs.class || '').split(/\s+/).includes(cls));
+function fire(node, type, extra) {
+  const ev = Object.assign({ type, target: node, preventDefault() {}, stopPropagation() {}, clientX: 10, clientY: 10 }, extra || {});
+  node.listeners.filter((l) => l.type === type).forEach((l) => l.fn(ev));
+  return ev;
+}
+function textOf(node) {
+  return (node.textContent || '') + node.children.map((c) => (c.nodeType === 1 ? textOf(c) : c.textContent || '')).join('');
+}
+function panelSticker(key) {
+  return { image: { key, origin: { key, urls: ['https://cdn.example.test/o/' + key + '.gif'], width: 100, height: 100 } }, smallUrl: '' };
+}
+
+test('the unified sticker panel renders, jumps, opens the context menu, switches tabs and disposes cleanly', () => {
+  const token = 'fake-token';
+  const fp = SHL.configFingerprint(HOT_SERVER, token);
+  const parsed = SHL.parseSyncResponse({
+    version: 1, packs: [
+      { id: 1, name: 'Cats', cover_url: HOT_SERVER + '/api/media/1', items: [{ id: 10, emoji: '😺', url: HOT_SERVER + '/api/media/10' }] },
+      { id: 2, name: 'A very long pack name that should be truncated', cover_url: null, items: [{ id: 20, emoji: '🐶', url: HOT_SERVER + '/api/media/20' }] },
+    ],
+  });
+  const env = browserEnv(Object.assign(settingsStorage({ token }), {
+    stickerhub_lark_cache: JSON.stringify({ fp, fetchedAt: Date.now(), packs: parsed.packs, latestSidebar: '' }),
+  }));
+  // 原生面板：根容器下是原生内容区与原生底栏；根容器的 Fiber 上能读到 ❤️ 收藏与原生贴纸包
+  const nativeBody = env.doc.createElement('div');
+  nativeBody.className = 'emoji-panel-body';
+  const nativeBar = env.doc.createElement('div');
+  nativeBar.className = 'sticker-set-toolbar';
+  const panelRoot = env.doc.createElement('div');
+  panelRoot.className = 'emoji';
+  panelRoot.appendChild(nativeBody);
+  panelRoot.appendChild(nativeBar);
+  panelRoot['__reactFiber$test'] = {
+    tag: 5, return: null, child: null, memoizedState: null,
+    memoizedProps: {
+      customizedStickers: [panelSticker('img_v3_fav_a'), panelSticker('img_v3_fav_b')],
+      userStickerSets: [{ stickerSetId: '9001', title: '飞书测试包', icon: 'https://cdn.example.test/icon.png', stickers: [panelSticker('img_v3_set_a')] }],
+    },
+  };
+  env.body.appendChild(panelRoot);
+  env.doc.__testPanels = [{ root: panelRoot, popup: panelRoot, scroller: nativeBody, rect: { x: 0, y: 0, w: 420, h: 364 }, reaction: false, geometry: true }];
+  const nativeChildren = panelRoot.children.slice();
+
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+
+  // 顶栏插在最前，覆盖层在最后；默认显示「表情」统一面板
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  assert.equal(panelRoot.children[0], bar);
+  assert.equal(panelRoot.children.at(-1), overlay);
+  assert.deepEqual(panelRoot.children.slice(1, 3), nativeChildren);
+  assert.match(overlay.className, /\bopen\b/);
+  assert.deepEqual(byClass(bar, 'shl-mode').map(textOf), ['Emoji', '表情']);
+  assert.match(byClass(bar, 'shl-mode')[1].className, /active/);
+
+  // 滚动流：分区标题依次为最近使用、飞书收藏、同步包、飞书原生包（按需渲染，可见区域附近的行都在）
+  const headers = byClass(overlay, 'shl-row-h').map((h) => textOf(h));
+  assert.deepEqual(headers.map((t) => t.replace(/\d+$/, '')), ['🕘 最近使用', '❤️ 飞书收藏', 'Cats', 'A very long pack name that should be truncated', '飞书测试包']);
+  const longHeader = byClass(overlay, 'shl-row-h')[3];
+  assert.equal(longHeader.attrs.title, 'A very long pack name that should be truncated'); // 悬停显示全名
+  assert.equal(byClass(overlay, 'shl-add').length, 1); // ❤️ 第一格 ＋
+  // 底栏：⚙ | 🕘 ❤️ Cats 长名包 飞书测试包
+  const navButtons = byClass(byClass(overlay, 'shl-nav-tabs')[0], 'shl-navbtn');
+  assert.equal(navButtons.length, 5);
+  assert.match(navButtons[0].className, /active/);
+  // 点底栏图标滚动到对应分区并高亮
+  fire(navButtons[2], 'click');
+  const content = byClass(overlay, 'shl-content')[0];
+  assert.ok(content.scrollTop > 0);
+  assert.match(byClass(byClass(overlay, 'shl-nav-tabs')[0], 'shl-navbtn')[2].className, /active/);
+
+  // 右键飞书收藏：发送、复制为图片、从飞书收藏删除…
+  const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
+  fire(favRow.children[1], 'contextmenu');
+  const [menu] = byClass(overlay, 'shl-menu');
+  assert.deepEqual(menu.children.map(textOf), ['发送', '复制为图片', '从飞书收藏删除…']);
+  // 删除收藏：切回飞书原生面板，由飞书完成删除
+  fire(menu.children[2], 'click');
+  assert.equal(byClass(overlay, 'shl-menu').length, 0);
+  assert.doesNotMatch(overlay.className, /\bopen\b/);
+  assert.match(toastText(env), /右键这张贴纸选择删除/);
+
+  // 顶栏页签切换并记住
+  fire(byClass(bar, 'shl-mode')[1], 'click');
+  assert.match(overlay.className, /\bopen\b/);
+  fire(byClass(bar, 'shl-mode')[0], 'click');
+  assert.doesNotMatch(overlay.className, /\bopen\b/);
+  assert.equal(JSON.parse(env.win.localStorage.getItem('stickerhub_lark_panel_tab')), 'emoji');
+
+  // ⚙ 进入设置页，顶部有「← 返回」
+  fire(byClass(bar, 'shl-mode')[1], 'click');
+  fire(byClass(overlay, 'shl-nav')[0].children[0], 'click');
+  const back = byClass(overlay, 'shl-back')[0];
+  assert.equal(textOf(back), '← 返回');
+  fire(back, 'click');
+  assert.ok(byClass(overlay, 'shl-vlist').length === 1);
+
+  inst.dispose();
+  assert.deepEqual(panelRoot.children, nativeChildren); // 原生面板恢复原样
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});

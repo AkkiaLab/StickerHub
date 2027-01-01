@@ -822,6 +822,14 @@ function dom(tag, attrs, children, opts) {
     node.children.push(child);
     return child;
   };
+  node.insertBefore = (child, ref) => {
+    if (child.parentElement) child.parentElement.removeChild(child);
+    const i = ref ? node.children.indexOf(ref) : -1;
+    child.parentElement = node;
+    if (i === -1) node.children.push(child); else node.children.splice(i, 0, child);
+    return child;
+  };
+  Object.defineProperty(node, 'firstChild', { get: () => node.children[0] || null });
   node.removeChild = (child) => {
     const i = node.children.indexOf(child);
     if (i === -1) throw new Error('not a child');
@@ -940,23 +948,31 @@ test('hidden scrollers and panels without a native tab bar below are skipped', (
   assert.equal(SHL.panelRootOf(lone), null);
 });
 
+// StickerHub 顶栏插在面板根容器最前面：位置取根容器顶部 38px
 function ownNodes() {
+  const bar = dom('div', { class: 'shl-bar', 'data-stickerhub': 'bar' }, [dom('button', { class: 'shl-mode' })], {
+    rect: (n) => {
+      const r = n.parentElement ? n.parentElement.getBoundingClientRect() : { left: 0, top: 0, width: 0 };
+      return { x: r.left, y: r.top, w: r.width, h: 38 };
+    },
+  });
   return {
-    bar: dom('div', { class: 'shl-bar', 'data-stickerhub': 'bar' }, [dom('button', { class: 'shl-tab' })]),
+    bar,
     overlay: dom('div', { class: 'shl-overlay', 'data-stickerhub': 'overlay' }, [dom('div', { class: 'shl-content' })]),
   };
 }
 
-test('second-row tab bar is appended under the native tab bar without touching React nodes', () => {
+test('top tab bar is inserted before the native nodes and the overlay covers everything below it', () => {
   const page = emojiPage();
   const own = ownNodes();
   const before = page.root.children.slice();
   let nativeClicks = 0;
-  const att = SHL.attachToPanel({ root: page.root, popup: page.popup, scroller: page.scroller }, own, computedOf,
+  const att = SHL.attachToPanel({ root: page.root, popup: page.popup }, own, computedOf,
     () => { nativeClicks++; });
-  // 原有子节点同一对象、同一顺序保留，StickerHub 节点追加在最后
-  assert.deepEqual(page.root.children.slice(0, 2), before);
-  assert.deepEqual(page.root.children.slice(2), [own.bar, own.overlay]);
+  // 原有子节点同一对象、同一顺序保留：顶栏插在最前，覆盖层追加在最后
+  assert.deepEqual(page.root.children.slice(1, 3), before);
+  assert.equal(page.root.children[0], own.bar);
+  assert.equal(page.root.children[3], own.overlay);
   assert.equal(page.tabbar.parentElement, page.root);
   assert.equal(SHL.isAttached(att), true);
   assert.equal(page.root.style.position, 'relative'); // 静态定位的根容器作为覆盖层的定位参照
@@ -967,11 +983,11 @@ test('second-row tab bar is appended under the native tab bar without touching R
   assert.equal(pr.top + pr.height, 471 + 455);
   assert.equal(pr.height, 455 + 38); // 弹窗整体长高 38px，原生内容区仍是 364px
   assert.equal(page.scroller.getBoundingClientRect().height, 364);
-  // 覆盖层与原生内容区等宽等高
+  // 覆盖层盖住顶栏以下的整个面板（原生内容区与原生底栏），原生节点保持挂载
   assert.equal(own.overlay.style.left, '0px');
-  assert.equal(own.overlay.style.top, '0px');
+  assert.equal(own.overlay.style.top, '38px');
   assert.equal(own.overlay.style.width, '420px');
-  assert.equal(own.overlay.style.height, '364px');
+  assert.equal(own.overlay.style.height, '409px');
   // 点原生 Tab（或原生贴纸）回调隐藏覆盖层；点 StickerHub 自己的节点不回调
   clickOn(page.tabbar.children[0]);
   assert.equal(nativeClicks, 1);
@@ -979,7 +995,7 @@ test('second-row tab bar is appended under the native tab bar without touching R
   clickOn(own.overlay.children[0]);
   assert.equal(nativeClicks, 1);
   // 再次校正时已收敛，不会继续位移
-  SHL.settlePanel(att, page.scroller);
+  SHL.settlePanel(att);
   assert.equal(page.popup.style.marginTop, '-38px');
 
   SHL.detachFromPanel(att);
@@ -995,7 +1011,7 @@ test('second-row tab bar is appended under the native tab bar without touching R
 test('a fixed-height panel root is grown by exactly the 38px bar', () => {
   const page = emojiPage({ fixedRoot: true });
   page.root.style.height = '409px';
-  const att = SHL.attachToPanel({ root: page.root, popup: page.popup, scroller: page.scroller }, ownNodes(),
+  const att = SHL.attachToPanel({ root: page.root, popup: page.popup }, ownNodes(),
     computedOf, () => {});
   assert.equal(page.root.style.height, '447px');
   SHL.detachFromPanel(att);
@@ -1010,8 +1026,9 @@ test('panel geometry helpers keep the popup anchored and clamp runaway shifts', 
   assert.equal(SHL.nextShift(-38, 926, 926), -38);
   assert.equal(SHL.nextShift(-38, 926.6, 926), -38); // 1px 内的抖动不追
   assert.equal(SHL.nextShift(-70, 1000, 926), -76); // 定位库与校正互相抵消时最多上移 2 个栏高
-  assert.deepEqual(SHL.overlayBox({ x: 803, y: 479, w: 420, h: 364 }, { x: 803, y: 479, w: 420, h: 447 }),
-    { left: 0, top: 0, width: 420, height: 364 });
+  // 顶栏 38px 以下到根容器底边
+  assert.deepEqual(SHL.overlayBox({ x: 803, y: 479, w: 420, h: 38 }, { x: 803, y: 479, w: 420, h: 447 }),
+    { left: 0, top: 38, width: 420, height: 409 });
   assert.equal(SHL.overlayBox(null, {}), null);
   assert.equal(SHL.isOwnTarget(null, []), false);
 });
@@ -1099,7 +1116,9 @@ test('the floating launcher and the option-shift-S shortcut are gone; settings k
   }
   const settings = /function renderSettings\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(settings.includes('renderDiagnostics(box)'));
-  assert.ok(/searchOpen: false/.test(js)); // 搜索默认收起
+  assert.ok(settings.includes("text: '← 返回'") && settings.includes('backToGrid')); // 设置页顶部返回
+  assert.ok(settings.includes("'立即同步'") && settings.includes('syncPacks(true)')); // 去掉 ⟳ 后设置页保留立即同步
+  for (const gone of ["text: '🔍'", "'⟳'", 'toggleSearch']) assert.ok(!js.includes(gone), gone);
 });
 
 test('diagnostics report emoji panel candidates and the emoji button without leaking content', () => {
@@ -1174,7 +1193,7 @@ test('sending re-checks the bound target and stops when it cannot be confirmed',
   assert.equal(SHL.sendTargetStatus(att, { ...ok, near: false }), 'moved');
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
-  const body = /function sendItem\(pack, item, asImage, forceUpload, native\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const body = /function sendItem\(pack, item, asImage, forceUpload, native, touch\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(!body.includes('currentEditor('));
   assert.ok(body.includes('checkTarget()') && body.includes('root.att.editor'));
 });
@@ -1264,7 +1283,7 @@ test('closing during upload or switching to another panel is never undone by a l
 
 test('closing after send re-checks synchronously that the panel root is still connected and visible', () => {
   const page = emojiPage();
-  const att = SHL.attachToPanel({ root: page.root, popup: page.popup, scroller: page.scroller }, ownNodes(),
+  const att = SHL.attachToPanel({ root: page.root, popup: page.popup }, ownNodes(),
     computedOf, () => {});
   const ctx = { panel: att };
   assert.equal(SHL.isPanelOpen(att, computedOf), true);
@@ -2210,7 +2229,7 @@ test('native capture stores a thumbnail, caches the original and renders through
   const dbOpen = /function nativeImageDb\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(dbOpen.includes('fx.onDispose(') && dbOpen.includes('db.close()'));
   // 渲染：最近使用走共用的 nativeStickerImg；原图缓存优先，其次原图地址与兜底缩略图，全部失败换占位
-  assert.ok(js.includes('nativeStickerImg(e.item.native)'));
+  assert.ok(js.includes('nativeStickerImg(SHL.nativeImageInput(e.item))'));
   const show = /function nativeStickerImg\(sticker\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(show.includes('SHL.nativeImageSources(sticker)') && show.includes('nativeImageUrl(src.key)'));
   assert.ok(show.includes('SHL.nativeSourceChain(src)') && show.includes('nativePlaceholder()') && show.includes('nativeImageBroken('));
@@ -2450,14 +2469,18 @@ test('re-sending a native recent entry never uploads, retries or copies', async 
   assert.deepEqual(h4.recent, []);
 });
 
-test('recent tab UI wires native capture, remove button and native resend', () => {
+test('recent UI wires native capture, right-click removal and native resend', () => {
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
-  const remove = /function removeButton\(id\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(remove.includes('ev.stopPropagation()') && remove.includes("recordRecent({ op: 'remove', id: id })"));
+  // 删除操作统一走右键：「从最近使用移除」只删这条最近记录，不发送；悬停 × 已去掉
+  const menu = /function runMenu\(id, section, e\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(menu.includes("recordRecent({ op: 'remove', id: e.id })"));
+  const open = /function openMenu\(ev, section, e\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(open.includes('ev.preventDefault()') && open.includes('ev.stopPropagation()'));
+  assert.ok(open.includes('SHL.contextMenuItems(section.kind, e)'));
+  assert.ok(!js.includes('removeButton') && !js.includes('shl-remove'));
   const record = /function recordRecent\(op\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(record.includes('SHL.recordRecentOp(') && record.includes('save(LS_RECENT'));
-  assert.ok(!remove.includes('sendItem'));
   const capture = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   const lookup = /function lookupNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(lookup.includes('SHL.nativeCellOf(target)') && capture.includes("recordRecent({ op: 'use', entry: entry })"));
@@ -2474,12 +2497,11 @@ test('recent tab UI wires native capture, remove button and native resend', () =
   assert.ok(capture.includes('fp !== currentFp()'));
   const placeholder = /function nativePlaceholder\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(placeholder.includes('NATIVE_PREVIEW_HINT') && placeholder.includes('预览失效'));
-  assert.match(/var NATIVE_PREVIEW_HINT = ([\s\S]*?);\n/.exec(js)[1], /没有可用的预览图[\s\S]*仍会发送[\s\S]*原生面板[\s\S]*再发送一次/);
+  assert.match(/var NATIVE_PREVIEW_HINT = ([\s\S]*?);\n/.exec(js)[1], /没有可用的预览图[\s\S]*仍会发送[\s\S]*再发送一次[\s\S]*右键/);
   assert.ok(!capture.includes('preventDefault') && !capture.includes('stopPropagation')); // 不拦截原生点击
   assert.equal(SHL.NATIVE_STICKER_SEL, '.sticker-img-wrapper');
   const css = SHL.panelCss();
-  assert.ok(css.includes('.shl-cell:hover .shl-remove{display:block}'));
-  assert.ok(/\.shl-remove\{display:none;position:absolute;top:0;right:0/.test(css));
+  assert.ok(css.includes('.shl-menu{'));
 });
 
 // ---- 设置页诊断扩展：原生贴纸 Fiber 结构与渲染层能力探测（AKKIA-792） ----
@@ -4125,4 +4147,336 @@ test('settings upload wires Sync Token auth, local redaction secrets and the cap
   assert.ok(req.includes("Authorization: 'Bearer '") && req.includes("credentials: 'omit'"));
   const report = /function diagnosticsReport\(runtime\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(report.includes('report.nativeCapabilities = nativeCapabilitiesProbe()'));
+});
+
+// ---- 表情面板改版：统一滚动流、包排序、右键菜单（AKKIA-812）；以下 key 与地址均为虚构测试数据
+
+function fakeNativeSticker(key, opts) {
+  const o = opts || {};
+  return {
+    position: o.position || 0, description: '', mode: 1, hasPaid: false, stickerSetId: o.setId || '', stickerId: 's-' + key,
+    smallUrl: o.small === undefined ? 'https://cdn.example.test/small/' + key + '.png' : o.small,
+    image: {
+      key,
+      origin: { key, urls: o.origin === undefined ? ['https://cdn.example.test/origin/' + key + '.gif'] : o.origin, width: 240, height: 200 },
+      thumbnail: { key, urls: o.thumb === undefined ? ['https://cdn.example.test/thumb/' + key + '.png'] : o.thumb },
+    },
+  };
+}
+
+test('favorites, native packs and recent share the AKKIA-794 image source (original first, never smallUrl)', () => {
+  const [fav] = SHL.favoriteEntries([fakeNativeSticker('img_v3_a')]);
+  const input = SHL.nativeImageInput(fav.item);
+  assert.deepEqual(SHL.nativeImageSources(input), { key: 'img_v3_a', urls: ['https://cdn.example.test/origin/img_v3_a.gif'], thumb: '' });
+  // 只有缩略图与 smallUrl：不当作原图（渲染时退到兜底缩略图或占位）
+  const [small] = SHL.favoriteEntries([fakeNativeSticker('img_v3_b', { origin: [] })]);
+  assert.deepEqual(SHL.nativeImageSources(SHL.nativeImageInput(small.item)).urls, []);
+  assert.equal(small.item.url, '');
+  // 最近使用：没有原生对象时用记录；仍在收藏里时带上原生对象，保留记录的兜底缩略图
+  const thumb = 'data:image/webp;base64,AAAA';
+  const [rec] = SHL.resolveRecent([{ kind: 'native', key: 'img_v3_a', width: 1, height: 1, preview: thumb }], []);
+  assert.equal(SHL.nativeImageInput(rec.item), rec.item.native);
+  const [live] = SHL.withLiveNativeImages([rec], [[fav]]);
+  assert.deepEqual(SHL.nativeImageSources(SHL.nativeImageInput(live.item)),
+    { key: 'img_v3_a', urls: ['https://cdn.example.test/origin/img_v3_a.gif'], thumb });
+  assert.equal(SHL.nativeImageInput(null), null);
+});
+
+test('favorites keep the native order, skip entries without a key and become sendable native items', () => {
+  const list = SHL.favoriteEntries([
+    fakeNativeSticker('img_v3_fav_a'), { image: { urls: [] } }, fakeNativeSticker('img_v3_fav_b'), fakeNativeSticker('img_v3_fav_a'),
+  ]);
+  assert.deepEqual(list.map((e) => e.id), ['native:img_v3_fav_a', 'native:img_v3_fav_b']);
+  const e = list[0];
+  assert.equal(e.native, true);
+  assert.equal(e.pack.name, '飞书收藏');
+  assert.equal(e.item.thumbUrl, 'https://cdn.example.test/origin/img_v3_fav_a.gif');
+  assert.equal(e.item.raw.stickerId, 's-img_v3_fav_a');
+  assert.deepEqual(e.item.native, {
+    kind: 'native', key: 'img_v3_fav_a', width: 240, height: 200, preview: 'https://cdn.example.test/origin/img_v3_fav_a.gif',
+  });
+  // 发送载荷沿用已实测的原生贴纸结构
+  assert.equal(SHL.buildNativeStickerPayload(e.item.native).image.origin.key, 'img_v3_fav_a');
+  assert.equal(SHL.favoriteEntries(undefined), null); // 没读到
+  assert.deepEqual(SHL.favoriteEntries([]), []);
+});
+
+test('native sticker sets map title, cover and stickers, and skip malformed sets', () => {
+  const sets = SHL.nativeStickerSets([
+    {
+      stickerSetId: '7000000001', title: '  测试  贴纸包 ', icon: { urls: ['https://cdn.example.test/icon.png'] },
+      cover: 'https://cdn.example.test/cover.png', stickers: [fakeNativeSticker('img_v3_set_a'), fakeNativeSticker('img_v3_set_b')],
+    },
+    { stickerSetId: '7000000002', title: '', cover: 'javascript:alert(1)', stickers: [fakeNativeSticker('img_v3_set_c')] },
+    { stickerSetId: 'bad id!', title: 'x', stickers: [] },
+    { stickerSetId: '7000000001', title: 'dup', stickers: [] },
+    null,
+  ]);
+  assert.equal(sets.length, 2);
+  assert.deepEqual([sets[0].id, sets[0].setId, sets[0].name, sets[0].coverUrl],
+    ['larkpack:7000000001', '7000000001', '测试 贴纸包', 'https://cdn.example.test/icon.png']);
+  assert.deepEqual(sets[0].entries.map((e) => e.id), ['native:img_v3_set_a', 'native:img_v3_set_b']);
+  assert.equal(sets[0].entries[0].pack.name, '测试 贴纸包');
+  // 没有标题与可用封面：默认名，封面退回第一张贴纸
+  assert.equal(sets[1].name, '飞书贴纸包');
+  assert.equal(sets[1].coverUrl, 'https://cdn.example.test/origin/img_v3_set_c.gif');
+  assert.deepEqual(SHL.nativeStickerSets(null), []);
+});
+
+// 假 Fiber：props / hooks 链 / 类组件实例
+function panelFiber(props, opts) {
+  const o = opts || {};
+  const node = { tag: o.tag == null ? 0 : o.tag, memoizedProps: props || {}, memoizedState: null, return: null, child: null, sibling: null };
+  if (o.hooks) {
+    let head = null;
+    for (let i = o.hooks.length - 1; i >= 0; i--) head = { memoizedState: o.hooks[i], next: head };
+    node.memoizedState = head;
+  }
+  if (o.instance) node.stateNode = o.instance;
+  (o.children || []).forEach((c, i, arr) => {
+    c.return = node;
+    if (i === 0) node.child = c;
+    if (i + 1 < arr.length) c.sibling = arr[i + 1];
+  });
+  return node;
+}
+
+test('native favorites and sticker sets are read from the panel ancestors, hooks or subtree without calling anything', () => {
+  const favs = [fakeNativeSticker('img_v3_fav_a')];
+  const sets = [{ stickerSetId: '1', title: 't', stickers: [] }];
+  // 祖先组件 hooks 里的 [state] 首元素（实机 tag0.hook1[0]）
+  const host = panelFiber({ className: 'emoji' }, { tag: 5 });
+  const container = panelFiber({ createFavorites() { throw new Error('must not be called'); } },
+    { hooks: [null, [{ customizedStickers: favs, userStickerSets: sets }]], children: [host] });
+  panelFiber({}, { children: [container] });
+  let found = SHL.findNativeStickerData(host);
+  assert.equal(found.favorites, favs);
+  assert.equal(found.sets, sets);
+  // 子树里的类组件 props 与 ref.current（实机 ex.props / tag15.hook5.current）
+  const cls = panelFiber({ customizedStickers: favs }, { tag: 1, instance: { props: {}, state: {}, deleteSticker() { throw new Error('no'); } } });
+  const refHolder = panelFiber({}, { hooks: [{ current: { userStickerSets: sets } }] });
+  const host2 = panelFiber({}, { tag: 5, children: [panelFiber({}, { children: [cls] }), refHolder] });
+  found = SHL.findNativeStickerData(host2);
+  assert.equal(found.favorites, favs);
+  assert.equal(found.sets, sets);
+  // 都没有
+  assert.deepEqual(SHL.findNativeStickerData(panelFiber({}, { tag: 5 })), { favorites: null, sets: null });
+  assert.deepEqual(SHL.findNativeStickerData(null), { favorites: null, sets: null });
+  // 子树遍历有上限
+  const deep = panelFiber({}, { tag: 5, children: [panelFiber({}, { children: [panelFiber({ customizedStickers: favs })] })] });
+  assert.equal(SHL.findNativeStickerData(deep, { subtree: 1 }).favorites, null);
+});
+
+function hubPacks() {
+  return [
+    { id: 1, name: 'Cats', coverUrl: 'https://sticker.example.test/c1', items: [{ id: 10, emoji: '😺', thumbUrl: 'u10' }, { id: 11, emoji: '😿', thumbUrl: 'u11' }] },
+    { id: 2, name: 'Dogs', coverUrl: '', items: [{ id: 20, emoji: '🐶', thumbUrl: 'u20' }] },
+    { id: 3, name: 'Birds', coverUrl: '', items: [] },
+  ];
+}
+
+test('sections: recent (first 20) → favorites with ＋ → synced packs → native packs, ordered by last send per group', () => {
+  const recent = Array.from({ length: 25 }, (_, i) => ({ id: 'r' + i }));
+  const favorites = SHL.favoriteEntries([fakeNativeSticker('img_v3_fav_a')]);
+  const nativeSets = SHL.nativeStickerSets([
+    { stickerSetId: 'a1', title: 'A', stickers: [fakeNativeSticker('img_v3_a1')] },
+    { stickerSetId: 'b2', title: 'B', stickers: [] },
+  ]);
+  const usage = { 'pack:2': 200, 'pack:3': 100, 'larkpack:b2': 50 };
+  const sections = SHL.buildSections({ recent, favorites, packs: hubPacks(), nativeSets, usage });
+  assert.deepEqual(sections.map((s) => s.key), ['recent', 'favorites', 'pack:2', 'pack:3', 'pack:1', 'larkpack:b2', 'larkpack:a1']);
+  assert.equal(SHL.RECENT_SHOW, 20);
+  assert.equal(sections[0].entries.length, 20);
+  assert.equal(sections[1].addCell, true);
+  assert.equal(sections[1].unavailable, false);
+  const cats = sections.find((s) => s.key === 'pack:1');
+  assert.deepEqual([cats.kind, cats.title, cats.count], ['pack', 'Cats', 2]);
+  assert.deepEqual(cats.entries.map((e) => e.id), ['1:10', '1:11']);
+  const lark = sections.find((s) => s.key === 'larkpack:a1');
+  assert.deepEqual([lark.kind, lark.count, lark.setId], ['lark', 1, 'a1']);
+  // 没读到收藏：分区仍在（＋ 可用），标记不可用；没有原生包时不出现原生包分区
+  const bare = SHL.buildSections({ recent: [], favorites: null, packs: [], nativeSets: [] });
+  assert.deepEqual(bare.map((s) => s.key), ['recent', 'favorites']);
+  assert.equal(bare[1].unavailable, true);
+});
+
+test('search only covers StickerHub stickers (emoji and pack name), never Feishu favorites', () => {
+  const favorites = SHL.favoriteEntries([fakeNativeSticker('img_v3_fav_a')]);
+  const s = SHL.buildSections({ recent: [], favorites, packs: hubPacks(), query: ' dog ' });
+  assert.equal(s.length, 1);
+  assert.deepEqual([s[0].key, s[0].kind], ['search', 'search']);
+  assert.deepEqual(s[0].entries.map((e) => e.item.id), [20]);
+  assert.deepEqual(SHL.buildSections({ packs: hubPacks(), query: '😺' })[0].entries.map((e) => e.item.id), [10]);
+  assert.deepEqual(SHL.buildSections({ packs: hubPacks(), query: '飞书收藏' })[0].entries, []);
+});
+
+test('only sending from a pack\'s own section reorders it; recent, favorites and search never do', () => {
+  const sections = SHL.buildSections({
+    recent: [], favorites: [], packs: hubPacks(),
+    nativeSets: SHL.nativeStickerSets([{ stickerSetId: 'a1', title: 'A', stickers: [] }]),
+  });
+  const byKind = (k) => sections.find((s) => s.kind === k);
+  assert.equal(SHL.packTouchOf(byKind('pack')), 'pack:1');
+  assert.equal(SHL.packTouchOf(byKind('lark')), 'larkpack:a1');
+  assert.equal(SHL.packTouchOf(byKind('recent')), '');
+  assert.equal(SHL.packTouchOf(byKind('favorites')), '');
+  assert.equal(SHL.packTouchOf({ kind: 'search' }), '');
+  assert.equal(SHL.packTouchOf(null), '');
+  assert.equal(SHL.packTouchOf({ kind: 'lark', key: 'larkpack:bad id' }), '');
+  // 没发送过的保持原有顺序
+  assert.deepEqual(SHL.orderByUse(['a', 'b', 'c'], { c: 5 }, (x) => x), ['c', 'a', 'b']);
+  assert.deepEqual(SHL.orderByUse(['a', 'b'], null, (x) => x), ['a', 'b']);
+});
+
+test('recent native stickers reuse the live original image when they are still in favorites or a native pack', () => {
+  const recent = SHL.resolveRecent([
+    { kind: 'native', key: 'img_v3_fav_a', width: 1, height: 1, preview: 'data:image/png;base64,AAAA' },
+    { kind: 'native', key: 'img_v3_gone', width: 1, height: 1, preview: 'https://cdn.example.test/old.png' },
+  ], []);
+  const live = SHL.withLiveNativeImages(recent, [SHL.favoriteEntries([fakeNativeSticker('img_v3_fav_a')]), null]);
+  assert.equal(live[0].item.raw.stickerId, 's-img_v3_fav_a');
+  assert.equal(live[0].item.thumbUrl, 'https://cdn.example.test/origin/img_v3_fav_a.gif');
+  assert.equal(live[0].item.url, 'https://cdn.example.test/origin/img_v3_fav_a.gif');
+  assert.equal(recent[0].item.thumbUrl, 'data:image/png;base64,AAAA'); // 不改入参
+  assert.equal(live[1], recent[1]);
+});
+
+test('row layout, visible range and current section drive on-demand rendering and the bottom bar highlight', () => {
+  const sections = SHL.buildSections({
+    recent: Array.from({ length: 7 }, (_, i) => ({ id: 'r' + i })), favorites: [], packs: hubPacks(),
+  });
+  const layout = SHL.layoutRows(sections, { columns: 5, cellSize: 80, headerHeight: 28, emptyHeight: 44 });
+  const kinds = layout.rows.map((r) => r.type + ':' + r.section.key);
+  assert.deepEqual(kinds, [
+    'header:recent', 'cells:recent', 'cells:recent',
+    'header:favorites', 'cells:favorites', 'empty:favorites', // 空收藏：只有 ＋ 一格与提示
+    'header:pack:1', 'cells:pack:1',
+    'header:pack:2', 'cells:pack:2',
+    'header:pack:3', 'empty:pack:3',
+  ]);
+  assert.equal(layout.rows[4].cells[0].add, true);
+  assert.deepEqual(layout.offsets, { recent: 0, favorites: 188, 'pack:1': 340, 'pack:2': 448, 'pack:3': 556 });
+  assert.equal(layout.height, 556 + 28 + 44);
+  assert.deepEqual(SHL.visibleRows(layout, 0, 100, 0), { start: 0, end: 2 });
+  assert.deepEqual(SHL.visibleRows(layout, 340, 100, 0), { start: 6, end: 8 });
+  assert.deepEqual(SHL.visibleRows(layout, 5000, 100, 0), { start: layout.rows.length, end: layout.rows.length });
+  assert.equal(SHL.sectionAt(layout, 0), 'recent');
+  assert.equal(SHL.sectionAt(layout, 186), 'recent');
+  assert.equal(SHL.sectionAt(layout, 188), 'favorites');
+  assert.equal(SHL.sectionAt(layout, 450), 'pack:2');
+  assert.equal(SHL.sectionAt({ offsets: {} }, 0), '');
+});
+
+test('context menu: send and copy for every sticker, remove for recent, delete (via Feishu) for favorites', () => {
+  const hub = { native: false, item: { url: 'https://sticker.example.test/1' } };
+  const nat = SHL.favoriteEntries([fakeNativeSticker('img_v3_fav_a')])[0];
+  const noImage = SHL.favoriteEntries([fakeNativeSticker('img_v3_x', { origin: [], thumb: [], small: '' })])[0];
+  const ids = (list) => list.map((x) => x.id + (x.disabled ? '(off)' : ''));
+  assert.deepEqual(ids(SHL.contextMenuItems('pack', hub)), ['send', 'copy']);
+  assert.deepEqual(ids(SHL.contextMenuItems('search', hub)), ['send', 'copy']);
+  assert.deepEqual(ids(SHL.contextMenuItems('recent', hub)), ['send', 'copy', 'remove-recent']);
+  assert.deepEqual(ids(SHL.contextMenuItems('favorites', nat)), ['send', 'copy', 'delete-favorite']);
+  assert.deepEqual(ids(SHL.contextMenuItems('lark', noImage)), ['send', 'copy(off)']);
+  const del = SHL.contextMenuItems('favorites', nat).at(-1);
+  assert.equal(del.label, '从飞书收藏删除…');
+  assert.equal(del.danger, true);
+  assert.equal(SHL.panelTabOf('emoji'), 'emoji');
+  assert.equal(SHL.panelTabOf('x'), 'stickers');
+  assert.equal(SHL.panelTabOf(null), 'stickers');
+});
+
+test('pack send times ride along with recent sync: recorded, uploaded, adopted and kept locally on old backends', () => {
+  const fp = 'fpA';
+  let store = SHL.migrateRecentStore(null);
+  store = SHL.recordRecentOp(store, { op: 'use', entry: '1:10' }, fp, 1000);
+  store = SHL.recordRecentOp(store, { op: 'pack', id: 'pack:1' }, fp, 1000);
+  store = SHL.recordRecentOp(store, { op: 'pack', id: 'larkpack:a1' }, fp, 2000);
+  store = SHL.recordRecentOp(store, { op: 'pack', id: 'pack:1' }, fp, 3000); // 同一包只保留最后一次
+  assert.equal(SHL.recordRecentOp(store, { op: 'pack', id: 'pack:x' }, fp, 4000), store); // 非法标识不记录
+  assert.deepEqual(SHL.packUseView(store, fp), { 'pack:1': 3000, 'larkpack:a1': 2000 });
+  // 包操作不出现在最近使用列表里
+  assert.deepEqual(SHL.recentView(store, fp), ['1:10']);
+  const ops = SHL.recentOpsToSend(store, fp);
+  assert.equal(ops.length, 3);
+  assert.deepEqual(SHL.recentRequestBody(ops), {
+    used: [{ id: '1:10', used_at: 1000 }], removed: [],
+    packs: [{ id: 'larkpack:a1', used_at: 2000 }, { id: 'pack:1', used_at: 3000 }],
+  });
+  assert.deepEqual(SHL.recentRequestBody([ops[0]]), { used: [{ id: '1:10', used_at: 1000 }], removed: [] });
+  // 新后端：返回 packs，采用后端结果
+  const parsed = SHL.parseRecentResponse({
+    account: '7', items: [{ id: '1:10', used_at: 1000 }],
+    packs: [{ id: 'pack:1', used_at: 3000 }, { id: 'larkpack:a1', used_at: 2000 }, { id: 'pack:2', used_at: 500 },
+      { id: 'evil', used_at: 9 }, { id: 'pack:3', used_at: 0 }, null],
+  });
+  assert.deepEqual(parsed.packs.map((x) => x.id), ['pack:1', 'larkpack:a1', 'pack:2']);
+  const adopted = SHL.applyRecentResponse(store, parsed, 'https://s.example.test', fp, ops, true);
+  assert.equal(adopted.pending.length, 0);
+  assert.deepEqual(SHL.packUseView(adopted, fp), { 'pack:1': 3000, 'larkpack:a1': 2000, 'pack:2': 500 });
+  // 本机缓存可以往返保存
+  assert.deepEqual(SHL.migrateRecentStore(JSON.parse(JSON.stringify(adopted))).packs, adopted.packs);
+  // 旧后端：响应没有 packs，已上传的包操作保存在本机继续参与排序
+  const old = SHL.parseRecentResponse({ account: '7', items: [] });
+  assert.equal(old.packs, null);
+  const kept = SHL.applyRecentResponse(store, old, 'https://s.example.test', fp, ops, true);
+  assert.equal(kept.pending.length, 0);
+  assert.deepEqual(SHL.packUseView(kept, fp), { 'pack:1': 3000, 'larkpack:a1': 2000 });
+  // 退出登录清除本机列表与包排序；其他凭据看不到
+  assert.deepEqual(SHL.dropRecentList(adopted).packs, []);
+  assert.deepEqual(SHL.packUseView(adopted, 'fpOther'), {});
+  assert.deepEqual(SHL.packUseView(adopted, ''), {});
+  // 新的操作时间戳排在已采用的包排序之后
+  const next = SHL.recordRecentOp(adopted, { op: 'pack', id: 'pack:2' }, fp, 10);
+  assert.ok(SHL.packUseView(next, fp)['pack:2'] > 3000);
+});
+
+test('pack use ids and merge keep only valid entries, newest first, capped', () => {
+  assert.equal(SHL.validPackUseId('pack:12'), true);
+  assert.equal(SHL.validPackUseId('larkpack:7000_a-b'), true);
+  for (const bad of ['pack:', 'pack:a', 'larkpack:', 'larkpack:a b', '1:2', 'native:img_v3_a', null]) {
+    assert.equal(SHL.validPackUseId(bad), false, String(bad));
+  }
+  const many = Array.from({ length: SHL.PACK_USE_MAX + 5 }, (_, i) => ({ id: 'pack:' + i, at: i + 1 }));
+  const merged = SHL.mergePackUses([many, [{ id: 'pack:0', at: 99999 }]]);
+  assert.equal(merged.length, SHL.PACK_USE_MAX);
+  assert.deepEqual(merged[0], { id: 'pack:0', at: 99999 });
+});
+
+test('native toolbar tabs are read in display order without the more button', () => {
+  const items = [
+    dom('div', { class: 'toolbar-item' }), dom('div', { class: 'toolbar-item' }), dom('div', { class: 'toolbar-item' }),
+    dom('div', { class: 'toolbar-item toolbar-item-more-button screen-button-group' }),
+  ];
+  const root = dom('div', { class: 'emoji' }, [dom('div', { class: 'emoji-panel-body' }), dom('div', { class: 'sticker-set-toolbar' }, items)]);
+  assert.deepEqual(SHL.nativeToolbarItems(root), items.slice(0, 3));
+  assert.equal(SHL.NATIVE_TAB_EMOJI, 0);
+  assert.equal(SHL.NATIVE_TAB_FAVORITES, 1);
+  assert.deepEqual(SHL.nativeToolbarItems(dom('div', {})), []);
+  assert.deepEqual(SHL.nativeToolbarItems(null), []);
+});
+
+test('sticker panel diagnostics only report counts and image source distribution', () => {
+  const fav = [fakeNativeSticker('img_v3_fav_a'), fakeNativeSticker('img_v3_fav_b', { origin: [], thumb: [] })];
+  const sets = [{ stickerSetId: '1', title: '秘密包名', stickers: [fakeNativeSticker('img_v3_s', { origin: [] })] }];
+  const out = SHL.summarizePanelData(fav, sets, 4, 'emoji');
+  assert.deepEqual(out, {
+    panelTab: 'emoji', favorites: 2, sets: 1, setStickers: 1,
+    imageSources: { original: 1, small: 2, none: 0 }, nativeTabs: 4,
+  });
+  const text = JSON.stringify(out);
+  assert.ok(!text.includes('img_v3') && !text.includes('example.test') && !text.includes('秘密包名'));
+  assert.deepEqual(SHL.summarizePanelData(null, undefined, 0, '').favorites, null);
+  assert.ok(SHL.DIAG_UPLOAD_SECTIONS.includes('stickerPanel'));
+});
+
+test('native data signature ignores new array identities with the same content', () => {
+  const make = () => ({
+    favorites: SHL.favoriteEntries([fakeNativeSticker('img_v3_fav_a')]),
+    sets: SHL.nativeStickerSets([{ stickerSetId: '1', title: 'A', stickers: [fakeNativeSticker('img_v3_s')] }]),
+  });
+  assert.equal(SHL.nativeDataSignature(make()), SHL.nativeDataSignature(make()));
+  const changed = make();
+  changed.favorites = SHL.favoriteEntries([fakeNativeSticker('img_v3_fav_a'), fakeNativeSticker('img_v3_fav_b')]);
+  assert.notEqual(SHL.nativeDataSignature(changed), SHL.nativeDataSignature(make()));
+  assert.notEqual(SHL.nativeDataSignature({ favorites: null, sets: [] }), SHL.nativeDataSignature({ favorites: [], sets: [] }));
 });
