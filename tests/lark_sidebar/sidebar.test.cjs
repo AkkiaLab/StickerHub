@@ -5185,6 +5185,8 @@ test('favorites shown after a native change follow the pushed list, not the stal
   store.dispatch({ type: SHL.FAVORITES_CHANGE_ACTION, payload: pushed });
   const shown = SHL.favoriteEntries(latest || stale).map((e) => e.item.key);
   assert.deepEqual(shown, ['img_v3_a']);
+});
+
 // ---- Emoji 搜索：中文名、英文 key、全拼与首字母（以下名称与 key 为测试用例）
 test('emojiPinyin converts Han characters to full pinyin and initials', () => {
   assert.deepEqual(SHL.emojiPinyin('微笑'), { full: 'weixiao', initials: 'wx' });
