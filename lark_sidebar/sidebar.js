@@ -3908,7 +3908,7 @@ var SHL = (function () {
     root.appendChild(own.overlay);
     var afterRoot = rectOf(root) || { h: 0 };
     if (needsRootHeight(beforeRoot.h, afterRoot.h, BAR_HEIGHT)) root.style.height = px(beforeRoot.h + BAR_HEIGHT);
-    // 外层弹窗是固定高度时同样加高，否则二层 Tab 栏会被裁掉
+    // 外层弹窗是固定高度时同样加高，否则顶栏会被裁掉
     var afterPopup = rectOf(popup) || { h: 0 };
     if (popup !== root && needsRootHeight(beforePopup.h, afterPopup.h, BAR_HEIGHT)) {
       popup.style.height = px(beforePopup.h + BAR_HEIGHT);
@@ -4809,7 +4809,7 @@ function stickerhubLarkBoot(win, doc, config) {
   // 与原生表情面板的行为一致
   function isolate(node) {
     ['mousedown', 'click', 'keydown', 'keyup', 'keypress', 'input', 'contextmenu'].forEach(function (type) {
-      node.addEventListener(type, function (e) { // fx-allow: 自有节点（二层 Tab 栏 / 覆盖层）上的监听，随节点移除
+      node.addEventListener(type, function (e) { // fx-allow: 自有节点（顶栏 / 覆盖层）上的监听，随节点移除
         e.stopPropagation();
         if (type === 'mousedown' && !isTextField(e.target)) e.preventDefault();
       });
@@ -5081,7 +5081,7 @@ function stickerhubLarkBoot(win, doc, config) {
     save(LS_EMOJI_ICON, sig);
   }
 
-  // ---------------------------------------------------------------- native emoji panel（二层 Tab 与覆盖层）
+  // ---------------------------------------------------------------- native emoji panel（顶栏与覆盖层）
 
   var decisions = typeof win.WeakMap === 'function' ? new win.WeakMap() : null;
 
@@ -7094,7 +7094,7 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function start() {
     if (!doc.body || !doc.head) return false;
-    // 卸载时最先还原改写过的飞书原生节点：摘下二层 Tab 栏与覆盖层、去掉表情按钮的七彩样式、释放缩略图地址
+    // 卸载时最先还原改写过的飞书原生节点：摘下顶栏与覆盖层、去掉表情按钮的七彩样式、释放缩略图地址
     fx.onDispose(function () {
       if (root.att) dropAttachment();
       root.emojiButtons.forEach(function (b) { SHL.setRainbow(b.node, false, false); });
