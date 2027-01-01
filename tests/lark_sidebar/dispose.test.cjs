@@ -858,7 +858,8 @@ async function collectStickerPanel(env, panelRoot) {
 }
 
 // 实机结构的模拟原生面板：底栏 ＋、😀、❤️、原生包（没有 .toolbar-item），内容区有一个飞书已加载完成的收藏格子
-function nativeFixture() {
+function nativeFixture(opts) {
+  const o = opts || {};
   const { env, panelRoot } = panelEnv();
   const doc = env.doc;
   const mk = (tag, cls, children) => {
@@ -867,21 +868,34 @@ function nativeFixture() {
     (children || []).forEach((c) => n.appendChild(c));
     return n;
   };
-  // 原生底栏：＋、😀、❤️、原生包（没有 .toolbar-item，实机结构）
-  const tabs = ['t-plus', 't-emoji', 't-fav', 't-set'].map((c) => mk('div', 'tab ' + c));
+  // 原生底栏（1.8.5 实机结构）：＋ 商店 | 页签滚动区（😀、❤️、原生包）| 齿轮管理
+  const names = o.names || (o.leading ? ['t-unknown'] : []).concat(['t-emoji', 't-fav', 't-set']);
+  const tabs = names.map((c, i) => mk('div', 'tab ' + c + (o.extraClass && o.extraClass[i] ? ' ' + o.extraClass[i] : '')));
+  const setIdx = names.indexOf('t-set');
   const clicks = [];
-  tabs.forEach((t, i) => { t.click = () => clicks.push(i); });
+  tabs.forEach((t, i) => { t.click = () => clicks.push(names[i]); });
+  const store = mk('div', 'sticker-store');
+  const setting = mk('div', 'sticker-setting');
+  store.click = () => clicks.push('store');
+  setting.click = () => clicks.push('setting');
   const icon = mk('img');
   Object.assign(icon, { complete: true, naturalWidth: 24, currentSrc: 'blob:file:///set-icon' });
-  tabs[3].appendChild(icon);
+  tabs[setIdx].appendChild(icon);
   const nativeBar = panelRoot.children[1];
-  nativeBar.appendChild(mk('div', 'scroller', [mk('div', 'list', tabs)]));
+  nativeBar.appendChild(store);
+  nativeBar.appendChild(mk('div', 'sticker-sets-scroller', [mk('div', 'list', tabs)]));
+  nativeBar.appendChild(setting);
   // 已渲染的原生收藏格子：图片由飞书加载完成
   const cellImg = mk('img');
   Object.assign(cellImg, { complete: true, naturalWidth: 100, currentSrc: 'blob:file:///native-fav-a' });
   const cell = mk('div', 'base-image sticker-img-wrapper', [cellImg]);
   panelRoot.children[0].appendChild(cell);
   withQuery(panelRoot);
+  // 多一个原生包（排在前面，页签上读不到它的包标识）
+  if (o.extraSet) {
+    const props = panelRoot['__reactFiber$test'].memoizedProps;
+    props.userStickerSets = [{ stickerSetId: '9000', title: '飞书测试包二', icon: '', stickers: [panelSticker('img_v3_set_b')] }].concat(props.userStickerSets);
+  }
   // 当前提交树：面板宿主 Fiber 下挂着页签（原生包页签的组件 props 带 stickerSetId）与格子（组件 props 带图片 key）
   const host = panelRoot['__reactFiber$test'];
   const fiber = (props, tag, stateNode, children) => {
@@ -889,7 +903,7 @@ function nativeFixture() {
     (children || []).forEach((c, i, arr) => { c.return = f; if (i === 0) f.child = c; if (arr[i + 1]) c.sibling = arr[i + 1]; });
     return f;
   };
-  const tabFibers = tabs.map((t, i) => fiber(i === 3 ? { stickerSet: { stickerSetId: '9001' } } : {}, 0, null,
+  const tabFibers = tabs.map((t, i) => fiber(i === setIdx ? { stickerSet: { stickerSetId: '9001' } } : {}, 0, null,
     [fiber({ className: t.className }, 5, t, [])]));
   const cellFiber = fiber({ imageSource: { source: { key: 'img_v3_fav_a' } } }, 11, null,
     [fiber({ className: 'base-image sticker-img-wrapper' }, 5, cell, [])]);
@@ -904,7 +918,7 @@ function nativeFixture() {
   return { env, panelRoot, tabs, clicks, cell, cellImg, cellFiber, host, tick, fireTimeout };
 }
 
-test('native images are borrowed from rendered native cells and native tabs are recognised by structure (＋ first)', async () => {
+test('native images are borrowed from rendered native cells and native tabs are recognised inside the scroller', async () => {
   const { env, panelRoot, clicks, cellImg, cellFiber, tick } = nativeFixture();
   const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
   const inst = exp.boot(env.win, env.doc, {});
@@ -930,65 +944,101 @@ test('native images are borrowed from rendered native cells and native tabs are 
   const panel = await collectStickerPanel(env, panelRoot);
   const rowB = panel.cells.rows.find((r) => r.section === 'favorites' && r.index === 1);
   assert.deepEqual(rowB, { section: 'favorites', index: 1, source: 'original', result: 'error' });
-  assert.equal(panel.tabs.emoji, 1);
-  assert.equal(panel.tabs.favorites, 2);
+  assert.equal(panel.tabs.emoji, 0);
+  assert.equal(panel.tabs.favorites, 1);
+  assert.equal(panel.tabs.method, 'set_fiber');
   assert.equal(panel.harvest.captured, 2);
   assert.ok(!JSON.stringify(panel).includes('img_v3') && !JSON.stringify(panel).includes('blob:'));
   fire(byClass(overlay, 'shl-back')[0], 'click');
   // 原生包底栏封面用原生页签上的图标
   const navImgs = findAll(byClass(overlay, 'shl-nav-tabs')[0], (n) => n.tagName === 'IMG');
   assert.ok(navImgs.some((n) => n.src === 'blob:file:///set-icon'));
-  // Emoji 页签点的是 😀（第 2 个），不是最左边的 ＋ 或 ❤️
+  // Emoji 页签点的是 😀，不是 ＋ 商店或 ❤️
   const [bar] = byClass(panelRoot, 'shl-bar');
   clicks.length = 0;
   fire(byClass(bar, 'shl-mode')[0], 'click');
-  assert.deepEqual(clicks, [1]);
-  // 右键删除收藏的退路切到 ❤️（第 3 个）
+  assert.deepEqual(clicks, ['t-emoji']);
+  // 右键删除收藏的退路切到 ❤️
   fire(byClass(bar, 'shl-mode')[1], 'click');
   const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
   clicks.length = 0;
   fire(favRow.children[1], 'contextmenu');
   fire(byClass(overlay, 'shl-menu')[0].children[2], 'click');
-  assert.deepEqual(clicks, [2]);
+  assert.deepEqual(clicks, ['t-fav']);
 
   inst.dispose();
   env.body.removeChild(panelRoot);
   assert.deepEqual(env.counts(), ZERO);
 });
 
-test('the automatic native tab tour is bound to one opening: user takeover or reopening cancels it', () => {
-  const { env, panelRoot, clicks, fireTimeout, tick } = nativeFixture();
+test('conflicting class hints and set data never click a native tab, and the reason is in diagnostics', async () => {
+  // 小黄脸页签带收藏提示（第 0 项）：与组件数据推断冲突；❤️ 页签也带小黄脸提示（与 t-emoji 两处命中）：有歧义；
+  // 原生包页签带收藏提示：与组件数据冲突
+  const cases = [
+    [['custom-fav-icon'], 'class_conflict'],
+    [[undefined, 'icon-emoji'], 'class_ambiguous'],
+    [[undefined, undefined, 'custom-heart'], 'class_conflict'],
+  ];
+  for (const [extraClass, reason] of cases) {
+    const { env, panelRoot, clicks } = nativeFixture({ extraClass });
+    const inst = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc).boot(env.win, env.doc, {});
+    env.runFrames();
+    const [bar] = byClass(panelRoot, 'shl-bar');
+    fire(byClass(bar, 'shl-mode')[0], 'click'); // Emoji
+    fire(byClass(bar, 'shl-mode')[1], 'click'); // 表情
+    const [overlay] = byClass(panelRoot, 'shl-overlay');
+    const panel = await collectStickerPanel(env, panelRoot);
+    assert.deepEqual([panel.tabs.emoji, panel.tabs.favorites, panel.tabs.reason], [-1, -1, reason]);
+    fire(byClass(overlay, 'shl-back')[0], 'click');
+    const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
+    fire(favRow.children[1], 'contextmenu');
+    fire(byClass(overlay, 'shl-menu')[0].children[2], 'click'); // 删除收藏的退路
+    assert.equal(clicks.length, 0, String(extraClass));
+    inst.dispose();
+    env.body.removeChild(panelRoot);
+    assert.deepEqual(env.counts(), ZERO);
+  }
+});
+
+test('review fixture: swapped class hints with only the last pack recognised never click, reason kept', async () => {
+  // 4 个页签、2 个原生包，前两个类名提示对调（收藏提示在第 0 项、小黄脸提示在第 1 项），只有最后一个包读到标识
+  const { env, panelRoot, clicks } = nativeFixture({ names: ['t-a favorite-ico', 't-b icon-emoji', 't-set0', 't-set'], extraSet: true });
+  const inst = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc).boot(env.win, env.doc, {});
+  env.runFrames();
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  fire(byClass(bar, 'shl-mode')[0], 'click'); // Emoji
+  fire(byClass(bar, 'shl-mode')[1], 'click'); // 表情
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const panel = await collectStickerPanel(env, panelRoot);
+  assert.deepEqual([panel.tabs.emoji, panel.tabs.favorites, panel.tabs.method, panel.tabs.reason], [-1, -1, 'none', 'class_conflict']);
+  fire(byClass(overlay, 'shl-back')[0], 'click');
+  const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
+  fire(favRow.children[1], 'contextmenu');
+  fire(byClass(overlay, 'shl-menu')[0].children[2], 'click'); // 删除收藏的退路
+  assert.deepEqual(clicks, []);
+  inst.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('opening never switches native tabs by itself, and uncertain recognition never clicks', async () => {
+  const { env, panelRoot, clicks, fireTimeout, tick } = nativeFixture({ leading: true });
   const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
   const inst = exp.boot(env.win, env.doc, {});
   env.runFrames();
+  // 打开后不再自动切原生页签（1.8.5 自动切页点到了商店 / 管理入口）
+  for (let i = 0; i < 6; i++) { fireTimeout(800); fireTimeout(700); tick(); }
+  assert.deepEqual(clicks, []);
+  // scroller 最前面多了一个认不出的页签：包页签不在第 3 个，识别不确定，Emoji 不点任何东西
   const [bar] = byClass(panelRoot, 'shl-bar');
-  // 打开后自动切到 ❤️（收藏格子还没有原图），700ms 后才会点下一个
-  fireTimeout(800);
-  assert.deepEqual(clicks, [2]);
-  // 用户切到 Emoji 再切回表情：旧队列取消，旧计时器不再点击
   fire(byClass(bar, 'shl-mode')[0], 'click');
   fire(byClass(bar, 'shl-mode')[1], 'click');
-  clicks.length = 0;
-  fireTimeout(700);
-  fireTimeout(700);
   assert.deepEqual(clicks, []);
-
-  // 关闭后重新打开：上一次打开的队列也不会点到新面板上
-  const panels = env.doc.__testPanels;
-  const exp2 = inst; // 同一实例
-  exp2.dispose();
-  const inst2 = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc).boot(env.win, env.doc, {});
-  env.runFrames();
-  fireTimeout(800);
-  assert.deepEqual(clicks, [2]);
-  env.doc.__testPanels = [];
-  tick(); // 面板关闭
-  env.doc.__testPanels = panels;
-  tick(); // 重新打开（新挂载）
-  clicks.length = 0;
-  fireTimeout(700);
-  assert.deepEqual(clicks, []);
-  inst2.dispose();
+  const panel = await collectStickerPanel(env, panelRoot);
+  assert.deepEqual([panel.tabs.emoji, panel.tabs.favorites, panel.tabs.reason], [-1, -1, 'count_mismatch']);
+  assert.equal(panel.tabs.toolbar.scroller, true);
+  assert.ok(Array.isArray(panel.gif.native) && Array.isArray(panel.gif.chat));
+  inst.dispose();
   env.body.removeChild(panelRoot);
   assert.deepEqual(env.counts(), ZERO);
 });
