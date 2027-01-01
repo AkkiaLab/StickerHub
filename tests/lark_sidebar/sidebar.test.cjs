@@ -4513,17 +4513,42 @@ test('pack use ids and merge keep only valid entries, newest first, capped', () 
   assert.deepEqual(merged[0], { id: 'pack:0', at: 99999 });
 });
 
-test('native toolbar tabs are read in display order without the more button', () => {
-  const items = [
-    dom('div', { class: 'toolbar-item' }), dom('div', { class: 'toolbar-item' }), dom('div', { class: 'toolbar-item' }),
-    dom('div', { class: 'toolbar-item toolbar-item-more-button screen-button-group' }),
-  ];
-  const root = dom('div', { class: 'emoji' }, [dom('div', { class: 'emoji-panel-body' }), dom('div', { class: 'sticker-set-toolbar' }, items)]);
-  assert.deepEqual(SHL.nativeToolbarItems(root), items.slice(0, 3));
+// 1.8.5 实机底栏结构（虚构类名后缀）：＋ 商店 | 页签滚动区（😀、❤️、原生包）| 齿轮管理
+function realToolbar(tabCount, opts) {
+  const o = opts || {};
+  const store = dom('div', { class: 'sticker-store' }, [dom('svg', {})]);
+  const setting = dom('div', { class: 'sticker-setting' }, [dom('svg', {})]);
+  const tabs = Array.from({ length: tabCount }, (_, i) => dom('div', { class: 'sticker-set-item item-' + i }, [dom('img', {})]));
+  const inner = o.extra ? tabs.concat(o.extra) : tabs;
+  const scroller = dom('div', { class: 'sticker-sets-scroller' }, [dom('div', { class: 'scroll-inner' }, inner)]);
+  const root = dom('div', { class: 'emoji' }, [
+    dom('div', { class: 'emoji-panel-body' }),
+    dom('div', { class: 'sticker-set-toolbar' }, [store, scroller, setting]),
+  ]);
+  return { root, store, setting, scroller, tabs };
+}
+
+test('native tabs are read only inside .sticker-sets-scroller; store and setting entries are never tabs', () => {
+  const t = realToolbar(3, { extra: [dom('div', { class: 'sticker-add-btn' })] });
+  assert.deepEqual(SHL.nativeToolbarItems(t.root), t.tabs);
   assert.equal(SHL.NATIVE_TAB_EMOJI, 'emoji');
   assert.equal(SHL.NATIVE_TAB_FAVORITES, 'favorites');
+  // 只有 ＋ / 齿轮、没有 scroller：不再按结构猜，返回空
+  const bare = dom('div', {}, [dom('div', { class: 'sticker-set-toolbar' }, [
+    dom('div', { class: 'sticker-store' }), dom('div', { class: 'a' }, [dom('div', {}), dom('div', {}), dom('div', {}), dom('div', {})]),
+    dom('div', { class: 'sticker-setting' }),
+  ])]);
+  assert.deepEqual(SHL.nativeToolbarItems(bare), []);
   assert.deepEqual(SHL.nativeToolbarItems(dom('div', {})), []);
   assert.deepEqual(SHL.nativeToolbarItems(null), []);
+  // 点击前的安全检查：只有 scroller 内的页签可点
+  assert.equal(SHL.isSafeNativeTab(t.tabs[0], t.root), true);
+  for (const bad of [t.store, t.setting, t.scroller, t.store.children[0], null]) assert.equal(SHL.isSafeNativeTab(bad, t.root), false);
+  const nested = dom('div', { class: 'sticker-manage-entry' }, [dom('span', {})]);
+  t.scroller.children[0].children.push(nested);
+  nested.parentElement = t.scroller.children[0];
+  assert.equal(SHL.isSafeNativeTab(nested.children[0], t.root), false);
+  assert.equal(SHL.isSafeNativeTab(t.tabs[0], dom('div', {})), false);
 });
 
 test('sticker panel diagnostics only report counts and image source distribution', () => {
@@ -4604,40 +4629,64 @@ test('native data is read from the committed tree even when the DOM node still p
   assert.equal(SHL.nativeDataFromTree(panelFiber({}, { tag: 3, children: [host2] }), el).favorites, before);
 });
 
-test('tab recognition does not rely on positions: a leading ＋ tab, set tabs from fibers or the set count', () => {
-  // 实机布局：＋ 添加表情包、😀、❤️、原生包（类名没有提示）
-  const plain = [{ cls: 'a' }, { cls: 'b' }, { cls: 'c' }, { cls: 'd', setId: '9001' }];
-  assert.deepEqual(SHL.pickNativeTabs(plain, 1), { emoji: 1, favorites: 2, method: 'set_fiber' });
-  // 读不到包标识：按读到的原生包数量（原生包排在末尾）
+test('tab recognition is certain-only: 😀 and ❤️ lead the scroller, confirmed by set data, otherwise nothing', () => {
+  // scroller 内：😀、❤️、原生包；包页签由 Fiber 认出且从第 3 个开始
+  const plain = [{ cls: 'a' }, { cls: 'b' }, { cls: 'c', setId: '9001' }];
+  assert.deepEqual(SHL.pickNativeTabs(plain, 1), { emoji: 0, favorites: 1, method: 'set_fiber', reason: '' });
+  // 读不到包标识：页签数必须恰好等于原生包数 + 2
   const noIds = plain.map((t) => ({ cls: t.cls }));
-  assert.deepEqual(SHL.pickNativeTabs(noIds, 1), { emoji: 1, favorites: 2, method: 'set_count' });
-  // 没有 ＋ 的布局
-  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'x' }, { cls: 'y' }, { cls: 'z', setId: '1' }, { cls: 'w', setId: '2' }], 2),
-    { emoji: 0, favorites: 1, method: 'set_fiber' });
-  // 没有原生包
-  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'plus' }, { cls: 'x' }, { cls: 'y' }], 0), { emoji: 1, favorites: 2, method: 'set_count' });
-  // 类名提示唯一命中时直接用
-  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'tab add-btn' }, { cls: 'tab icon-emoji' }, { cls: 'tab custom-sticker' }], -1),
-    { emoji: 1, favorites: 2, method: 'class' });
-  // 只剩 ＋ 与 ❤️：＋ 不会被认成小黄脸
-  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'toolbar-add' }, { cls: 'y' }], 0), { emoji: -1, favorites: 1, method: 'set_count' });
-  // 认不出
-  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'x' }], -1), { emoji: -1, favorites: -1, method: 'none' });
-  assert.deepEqual(SHL.pickNativeTabs([], 0), { emoji: -1, favorites: -1, method: 'none' });
+  assert.deepEqual(SHL.pickNativeTabs(noIds, 1), { emoji: 0, favorites: 1, method: 'set_count', reason: '' });
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'x' }, { cls: 'y' }], 0), { emoji: 0, favorites: 1, method: 'set_count', reason: '' });
+  // 对不上时不认（不按相对位置推）
+  assert.deepEqual(SHL.pickNativeTabs(noIds, 2), { emoji: -1, favorites: -1, method: 'none', reason: 'count_mismatch' });
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'x' }, { cls: 'y', setId: '1' }, { cls: 'z' }], 1),
+    { emoji: -1, favorites: -1, method: 'none', reason: 'set_position' });
+  assert.deepEqual(SHL.pickNativeTabs(noIds, -1), { emoji: -1, favorites: -1, method: 'none', reason: 'no_set_data' });
+  // 类名提示各自唯一命中时直接用
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'tab icon-emoji' }, { cls: 'tab custom-sticker' }], -1),
+    { emoji: 0, favorites: 1, method: 'class', reason: '' });
+  assert.deepEqual(SHL.pickNativeTabs([], 0), { emoji: -1, favorites: -1, method: 'none', reason: 'no_tabs' });
 });
 
-test('native toolbar tabs are found by structure when there is no .toolbar-item (1.8.4 device layout)', () => {
-  const tabs = [dom('div', { class: 'set-item' }), dom('div', { class: 'set-item' }), dom('div', { class: 'set-item' }), dom('div', { class: 'set-item' })];
-  const root = dom('div', { class: 'emoji' }, [
-    dom('div', { class: 'emoji-panel-body' }),
-    dom('div', { class: 'sticker-set-toolbar' }, [dom('div', { class: 'scroll' }, [dom('div', { class: 'list' }, tabs)]), dom('div', { class: 'settings-more' })]),
-  ]);
-  assert.deepEqual(SHL.nativeToolbarItems(root), tabs);
-  const d = SHL.describeNativeToolbar(root);
+test('toolbar diagnostics list bar and scroller children without addresses', () => {
+  const t = realToolbar(3);
+  const d = SHL.describeNativeToolbar(t.root);
   assert.equal(d.found, true);
-  assert.equal(d.tabs.length, 4);
-  assert.deepEqual(Object.keys(d.tabs[0]).sort(), ['cls', 'h', 'img', 'svg', 'w']);
+  assert.equal(d.scroller, true);
+  assert.equal(d.children.length, 3);
+  assert.equal(d.tabs.length, 3);
+  assert.deepEqual(Object.keys(d.tabs[0]).sort(), ['children', 'cls', 'h', 'img', 'svg', 'w']);
+  assert.equal(d.tabs[0].img, true);
   assert.deepEqual(SHL.describeNativeToolbar(dom('div', {})), { found: false, tabs: [] });
+});
+
+test('GIF source diagnostics report image state and url shape without keys, hosts or tokens', () => {
+  const img = dom('img', {});
+  img.src = 'blob:app://x/1';
+  img.complete = true;
+  img.naturalWidth = 40;
+  const cells = [
+    dom('div', { class: 'sticker-img-wrapper' }, [img]),
+    dom('div', { class: 'sticker-img-wrapper' }, [dom('canvas', {})]),
+  ];
+  const out = SHL.probeStickerCells(cells, () => ({ backgroundImage: 'none' }), 5);
+  assert.deepEqual(out[0], { cls: 'sticker-img-wrapper', img: true, complete: true, loaded: true, scheme: 'blob', background: false, canvas: false });
+  assert.equal(out[1].scheme, 'no_img');
+  assert.equal(out[1].canvas, true);
+  const key = 'img_v3_fictional_0001';
+  const shape = SHL.urlShape('https://cdn.feishucdn.example/static/' + key + '~noop.image?image_size=72x72&cut_type=default&token=SECRETTOKEN', key);
+  assert.equal(shape.scheme, 'https');
+  assert.equal(shape.hostKind, 'lark');
+  assert.deepEqual(shape.params, { image_size: '72x72', cut_type: 'default', token: '*' });
+  const text = JSON.stringify(shape);
+  assert.ok(!text.includes('fictional') && !text.includes('SECRETTOKEN') && !text.includes('example'));
+  assert.ok(shape.path.includes('<key>'));
+  assert.deepEqual(SHL.urlShape('', ''), { scheme: 'none' });
+  const probe = SHL.gifDataProbe([fakeNativeSticker(key)]);
+  assert.equal(probe.smallUrl.length, 1);
+  assert.ok(Array.isArray(probe.fields.sticker));
+  assert.ok(!JSON.stringify(probe).includes('fictional'));
+  assert.deepEqual(SHL.gifDataProbe(null), { smallUrl: [], fields: null });
 });
 
 test('set ids of toolbar tabs and keys of rendered native cells are read from the committed tree', () => {
