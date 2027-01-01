@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { ApiError, api } from "../api";
 import { errorMessage } from "../components/common";
@@ -7,8 +7,9 @@ import { formatUserCode, isCompleteUserCode } from "../util";
 type Phase =
   | { kind: "input" }
   | { kind: "checking" }
-  | { kind: "confirm"; clientLabel: string }
-  | { kind: "submitting"; clientLabel: string }
+  // 确认与提交都绑定到同一次成功查询的确认码与设备名，与输入框后续的改动无关
+  | { kind: "confirm"; code: string; clientLabel: string }
+  | { kind: "submitting"; code: string; clientLabel: string }
   | { kind: "approved" }
   | { kind: "denied" };
 
@@ -24,22 +25,38 @@ export function DeviceAuthPage({ initialCode, username }: { initialCode: string;
   const [phase, setPhase] = useState<Phase>({ kind: "input" });
   const [error, setError] = useState("");
 
+  // 每次查询或改码都递增；迟到的旧查询结果一律丢弃
+  const lookupSeq = useRef(0);
+
   const lookup = useCallback(async (value: string) => {
+    const seq = ++lookupSeq.current;
     setError("");
     setPhase({ kind: "checking" });
     try {
       const result = await api.lookupDevice(value);
+      if (seq !== lookupSeq.current) return;
       setLabel(result.client_label);
-      setPhase({ kind: "confirm", clientLabel: result.client_label });
+      setPhase({ kind: "confirm", code: value, clientLabel: result.client_label });
     } catch (err) {
+      if (seq !== lookupSeq.current) return;
       setError(errorMessage(err));
       setPhase({ kind: "input" });
     }
   }, []);
 
+  function onCodeChange(value: string) {
+    lookupSeq.current++;
+    setCode(formatUserCode(value));
+    setError("");
+    setPhase({ kind: "input" });
+  }
+
   useEffect(() => {
     const prefilled = formatUserCode(initialCode);
     if (isCompleteUserCode(prefilled)) void lookup(prefilled);
+    return () => {
+      lookupSeq.current++;
+    };
   }, [initialCode, lookup]);
 
   async function onLookup(event: FormEvent) {
@@ -48,26 +65,27 @@ export function DeviceAuthPage({ initialCode, username }: { initialCode: string;
       setError("请输入飞书侧边栏中显示的 8 位确认码");
       return;
     }
-    await lookup(code);
+    await lookup(formatUserCode(code));
   }
 
   async function decide(approve: boolean) {
     if (phase.kind !== "confirm") return;
+    const confirmed = phase;
     setError("");
-    setPhase({ kind: "submitting", clientLabel: phase.clientLabel });
+    setPhase({ kind: "submitting", code: confirmed.code, clientLabel: confirmed.clientLabel });
     try {
       if (approve) {
-        await api.approveDevice(code, label.trim());
+        await api.approveDevice(confirmed.code, label.trim());
         setPhase({ kind: "approved" });
       } else {
-        await api.denyDevice(code);
+        await api.denyDevice(confirmed.code);
         setPhase({ kind: "denied" });
       }
     } catch (err) {
       setError(errorMessage(err));
       // 确认码已失效时回到输入状态；其他错误（如设备数已满、限流）保留确认界面便于重试
       if (err instanceof ApiError && err.status === 404) setPhase({ kind: "input" });
-      else setPhase({ kind: "confirm", clientLabel: phase.clientLabel });
+      else setPhase(confirmed);
     }
   }
 
@@ -114,7 +132,7 @@ export function DeviceAuthPage({ initialCode, username }: { initialCode: string;
             <input
               name="user_code"
               value={code}
-              onChange={(e) => setCode(formatUserCode(e.target.value))}
+              onChange={(e) => onCodeChange(e.target.value)}
               placeholder="XXXX-XXXX"
               autoComplete="off"
               spellCheck={false}
@@ -134,7 +152,7 @@ export function DeviceAuthPage({ initialCode, username }: { initialCode: string;
           <dl className="kv">
             <dt>确认码</dt>
             <dd>
-              <code className="user-code">{code}</code>
+              <code className="user-code">{phase.code}</code>
             </dd>
             <dt>设备自报名称</dt>
             <dd>{phase.clientLabel}</dd>

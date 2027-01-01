@@ -2880,9 +2880,158 @@ test('settings wire browser one-click login with open/copy fallbacks and keep ma
   assert.ok(/el\('a', \{[^}]*href: st\.verifyUrl, target: '_blank', rel: 'noopener noreferrer'/.test(paint));
   assert.ok(paint.includes('copyLink(st.verifyUrl') && paint.includes('deviceLogin().cancel()'));
   assert.ok(body('openExternal').includes("win.open(url, '_blank', 'noopener,noreferrer')"));
-  // 授权成功后保存本设备令牌并立即同步；「重新登录」会尽力吊销本设备旧令牌
+  // 设置变更全部经 createLoginController：登录发起时不改设置，手动保存与退出登录先作废进行中的流程
   const flow = body('deviceLogin');
-  assert.ok(flow.includes('applySettings(') && flow.includes('syncPacks(true)') && flow.includes('revokeOwnToken('));
-  assert.ok(body('logout').includes('revokeOwnToken('));
+  assert.ok(flow.includes('SHL.createLoginController(') && flow.includes('applySettings: applySettings'));
+  assert.ok(flow.includes('revoke: revokeOwnToken') && flow.includes('syncPacks(true)'));
+  assert.ok(!body('startLogin').includes('applySettings('));
+  assert.ok(body('logout').includes('deviceLogin().logout()'));
+  assert.ok(settings.includes('deviceLogin().saveManual('));
   assert.ok(body('revokeOwnToken').includes("method: 'DELETE'"));
+});
+
+
+// 用真实的 createLoginController + createDeviceLogin，替换掉网络与定时器，模拟设置页的操作顺序
+function loginHarness(initial, pollResponses) {
+  const settingsLog = [];
+  const revoked = [];
+  const timers = [];
+  let loggedIn = 0;
+  let settings = { ...initial };
+  const queue = [START_OK, ...pollResponses];
+  const ctrl = SHL.createLoginController({
+    flow: {
+      fetch: () => {
+        const next = queue.shift();
+        return Promise.resolve({ status: next.status || 200, json: () => Promise.resolve(next.json) });
+      },
+      setTimeout: (fn) => { timers.push(fn); return timers.length; },
+      clearTimeout: () => {},
+      now: () => 0,
+      openUrl: () => {},
+      onChange: () => {},
+    },
+    getSettings: () => settings,
+    applySettings: (next) => { settings = next; settingsLog.push(next); },
+    revoke: (server, token) => revoked.push([server, token]),
+    onLoggedIn: () => { loggedIn++; },
+  });
+  return {
+    ctrl, revoked, timers, settingsLog,
+    settings: () => settings,
+    loggedIn: () => loggedIn,
+    async firePending() {
+      // 定时器触发后，允许 fetch / json 的 Promise 链走完
+      timers.shift()();
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    },
+  };
+}
+
+const OLD_SERVER = 'https://old.example.com';
+const LOGGED_IN_OLD = { server: OLD_SERVER, token: 'shst_old_fake', deviceLabel: '旧设备', closeAfterSend: false };
+const APPROVED = { json: { status: 'approved', sync_token: 'shst_new_fake', device: { label: '飞书侧边栏 · macOS' } } };
+
+test('starting login against another server keeps current settings until approval; cancel / deny / expire keep them', async () => {
+  for (const outcome of ['cancel', 'denied', 'expired', 'error']) {
+    const h = loginHarness(LOGGED_IN_OLD, outcome === 'cancel' ? [] : [
+      outcome === 'error' ? { status: 400, json: { detail: '设备已满' } } : { json: { status: outcome } },
+    ]);
+    await h.ctrl.start(DEVICE_SERVER);
+    assert.equal(h.ctrl.flow.state().phase, 'waiting');
+    assert.deepEqual(h.settingsLog, [], outcome); // 发起登录不改设置
+    if (outcome === 'cancel') h.ctrl.cancel(); else await h.firePending();
+    assert.deepEqual(h.settings(), LOGGED_IN_OLD, outcome);
+    assert.deepEqual(h.revoked, [], outcome);
+    assert.equal(h.loggedIn(), 0, outcome);
+  }
+});
+
+test('approval switches server and token together and does not revoke the token of another server', async () => {
+  const h = loginHarness(LOGGED_IN_OLD, [APPROVED]);
+  await h.ctrl.start(DEVICE_SERVER);
+  await h.firePending();
+  assert.deepEqual(h.settings(), {
+    server: DEVICE_SERVER, token: 'shst_new_fake', deviceLabel: '飞书侧边栏 · macOS', closeAfterSend: false,
+  });
+  assert.deepEqual(h.revoked, []);
+  assert.equal(h.loggedIn(), 1);
+});
+
+test('re-login on the same server revokes only this device\'s previous token', async () => {
+  const h = loginHarness({ ...LOGGED_IN_OLD, server: DEVICE_SERVER }, [APPROVED]);
+  await h.ctrl.start(DEVICE_SERVER);
+  await h.firePending();
+  assert.deepEqual(h.revoked, [[DEVICE_SERVER, 'shst_old_fake']]);
+  assert.equal(h.settings().token, 'shst_new_fake');
+});
+
+test('manual save during a pending login invalidates it: a late approval neither overwrites nor revokes the saved token', async () => {
+  const h = loginHarness({ server: DEVICE_SERVER, token: '' }, [APPROVED]);
+  await h.ctrl.start(DEVICE_SERVER);
+  const manual = { server: DEVICE_SERVER, token: 'shst_manual_fake', closeAfterSend: true, deviceLabel: '' };
+  h.ctrl.saveManual(manual);
+  assert.equal(h.ctrl.flow.state().phase, 'idle');
+  // 已排队的轮询回调仍然触发：流程已作废，不再请求，也不改设置
+  h.timers.shift()();
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert.deepEqual(h.settings(), manual);
+  assert.deepEqual(h.revoked, []);
+  assert.equal(h.loggedIn(), 0);
+});
+
+test('logout cancels a pending login and revokes the current token', async () => {
+  const h = loginHarness({ ...LOGGED_IN_OLD, server: DEVICE_SERVER }, [APPROVED]);
+  await h.ctrl.start(DEVICE_SERVER);
+  h.ctrl.logout();
+  assert.deepEqual(h.revoked, [[DEVICE_SERVER, 'shst_old_fake']]);
+  assert.deepEqual(h.settings(), { server: DEVICE_SERVER, token: '', deviceLabel: '', closeAfterSend: false });
+  h.timers.shift()();
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(h.settings().token, '');
+  assert.equal(h.loggedIn(), 0);
+});
+
+test('login success keeps other local settings such as the hot update switch', async () => {
+  const h = loginHarness({ ...LOGGED_IN_OLD, server: DEVICE_SERVER, hotUpdate: false }, [APPROVED]);
+  await h.ctrl.start(DEVICE_SERVER);
+  await h.firePending();
+  assert.equal(h.settings().hotUpdate, false);
+  assert.equal(h.settings().token, 'shst_new_fake');
+  assert.equal(h.loggedIn(), 1);
+});
+
+test('login is not reported as done when settings cannot be persisted', async () => {
+  let applied = 0;
+  let loggedIn = 0;
+  const queue = [START_OK, APPROVED];
+  const timers = [];
+  const ctrl = SHL.createLoginController({
+    flow: {
+      fetch: () => {
+        const next = queue.shift();
+        return Promise.resolve({ status: 200, json: () => Promise.resolve(next.json) });
+      },
+      setTimeout: (fn) => { timers.push(fn); return 1; },
+      clearTimeout: () => {}, now: () => 0, openUrl: () => {}, onChange: () => {},
+    },
+    getSettings: () => ({ server: DEVICE_SERVER, token: '' }),
+    applySettings: () => { applied++; return { ok: false, clearedHot: false }; },
+    revoke: () => {},
+    onLoggedIn: () => { loggedIn++; },
+  });
+  await ctrl.start(DEVICE_SERVER);
+  timers.shift()();
+  for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+  assert.equal(applied, 1);
+  assert.equal(loggedIn, 0);
+  assert.deepEqual(ctrl.saveManual({ server: DEVICE_SERVER, token: 'x' }), { ok: false, clearedHot: false });
+});
+
+test('all settings writes go through applySettings, which persists via persistSettings', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const apply = /function applySettings\(next\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(apply.includes('SHL.persistSettings(win.localStorage, next)') && apply.includes('return stored;'));
+  assert.ok(!/save\(LS_SETTINGS/.test(js));
 });

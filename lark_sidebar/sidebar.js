@@ -33,7 +33,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.6.0';
+var STICKERHUB_LARK_VERSION = '1.7.0';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -361,6 +361,51 @@ var SHL = (function () {
         stopTimer();
         flow = null;
         set({ phase: 'idle', userCode: '', verifyUrl: '', expiresAt: 0, message: '' });
+      },
+    };
+  }
+
+  // 登录状态与本机设置的衔接：授权成功前不改动任何已保存的设置，候选后端地址只存在于本次登录流程里；
+  // 手动保存或退出登录会先作废进行中的流程，迟到的授权结果既不会覆盖新设置，也不会吊销新凭据。
+  // deps：flow（createDeviceLogin 所需的 fetch / setTimeout / clearTimeout / now / openUrl / onChange）、
+  // getSettings()、applySettings(next)、revoke(server, token)、onLoggedIn()。
+  function createLoginController(deps) {
+    var flowDeps = {};
+    Object.keys(deps.flow || {}).forEach(function (k) { flowDeps[k] = deps.flow[k]; });
+    flowDeps.onSuccess = function (r) {
+      var cur = deps.getSettings() || {};
+      var prevToken = String(cur.token || '').trim();
+      // 「重新登录」同一后端时尽力吊销本设备旧令牌；切换到其他后端时旧后端的令牌不归新后端管，不吊销
+      if (prevToken && prevToken !== r.token && normalizeServer(cur.server) === r.server) deps.revoke(r.server, prevToken);
+      // 保留其他本机设置（如热更新开关），只替换登录相关字段；写入失败时不算登录成功
+      var next = {};
+      Object.keys(cur).forEach(function (k) { next[k] = cur[k]; });
+      next.server = r.server;
+      next.token = r.token;
+      next.deviceLabel = r.label;
+      next.closeAfterSend = closeAfterSendEnabled(cur);
+      var stored = deps.applySettings(next);
+      if (stored && stored.ok === false) return;
+      if (typeof deps.onLoggedIn === 'function') deps.onLoggedIn();
+    };
+    var flow = createDeviceLogin(flowDeps);
+    return {
+      flow: flow,
+      start: function (server) { return flow.start(server); },
+      cancel: function () { flow.cancel(); },
+      saveManual: function (next) {
+        flow.cancel();
+        return deps.applySettings(next);
+      },
+      logout: function () {
+        flow.cancel();
+        var cur = deps.getSettings() || {};
+        deps.revoke(cur.server, String(cur.token || '').trim());
+        var next = {};
+        Object.keys(cur).forEach(function (k) { next[k] = cur[k]; });
+        next.token = '';
+        next.deviceLabel = '';
+        return deps.applySettings(next);
       },
     };
   }
@@ -2818,6 +2863,7 @@ var SHL = (function () {
     parseDevicePoll: parseDevicePoll,
     nextPollInterval: nextPollInterval,
     createDeviceLogin: createDeviceLogin,
+    createLoginController: createLoginController,
   };
 })();
 
@@ -3914,21 +3960,19 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function deviceLogin() {
     if (!login.flow) {
-      login.flow = SHL.createDeviceLogin({
-        fetch: function (url, init) { return win.fetch(url, init); },
-        setTimeout: function (fn, ms) { return win.setTimeout(fn, ms); },
-        clearTimeout: function (id) { win.clearTimeout(id); },
-        now: function () { return Date.now(); },
-        openUrl: openExternal,
-        onChange: paintLogin,
-        onSuccess: function (r) {
-          // 「重新登录」拿到新令牌后，尽力吊销本设备之前的令牌，避免在控制台留下失效设备
-          var prevToken = String(state.settings.token || '').trim();
-          if (prevToken && prevToken !== r.token && state.settings.server === r.server) revokeOwnToken(r.server, prevToken);
-          applySettings({
-            server: r.server, token: r.token, deviceLabel: r.label,
-            closeAfterSend: SHL.closeAfterSendEnabled(state.settings),
-          });
+      login.flow = SHL.createLoginController({
+        flow: {
+          fetch: function (url, init) { return win.fetch(url, init); },
+          setTimeout: function (fn, ms) { return win.setTimeout(fn, ms); },
+          clearTimeout: function (id) { win.clearTimeout(id); },
+          now: function () { return Date.now(); },
+          openUrl: openExternal,
+          onChange: paintLogin,
+        },
+        getSettings: function () { return state.settings; },
+        applySettings: applySettings,
+        revoke: revokeOwnToken,
+        onLoggedIn: function () {
           toast('登录成功，正在同步贴纸', 2600);
           state.view = 'grid';
           render();
@@ -3955,10 +3999,7 @@ function stickerhubLarkBoot(win, doc, config) {
   function startLogin(serverInput) {
     var s = SHL.normalizeServer(serverInput.value);
     if (!s) { toast('后端地址无效：只填 http(s)://主机[:端口]'); return; }
-    // 先记住地址（不改凭据），授权成功前不影响当前登录状态
-    if (s !== state.settings.server) {
-      applySettings(Object.assign({}, state.settings, { server: s, token: '', deviceLabel: '' }));
-    }
+    // 候选地址只交给本次登录流程，授权成功后才连同新令牌一起保存；取消、失败或过期都保留原设置
     deviceLogin().start(s);
   }
 
@@ -3969,8 +4010,7 @@ function stickerhubLarkBoot(win, doc, config) {
       return;
     }
     login.logoutArmed = false;
-    revokeOwnToken(state.settings.server, String(state.settings.token || '').trim());
-    applySettings(Object.assign({}, state.settings, { token: '', deviceLabel: '' }));
+    deviceLogin().logout();
     toast('已退出登录', 2000);
     render();
   }
@@ -3994,7 +4034,7 @@ function stickerhubLarkBoot(win, doc, config) {
     var box = root.loginBox;
     if (!box) return;
     clear(box);
-    var st = login.flow ? login.flow.state() : { phase: 'idle' };
+    var st = login.flow ? login.flow.flow.state() : { phase: 'idle' };
     if (loggedIn()) {
       box.appendChild(el('div', {
         text: '已登录' + (state.settings.deviceLabel ? '（本设备：' + state.settings.deviceLabel + '）' : ''),
@@ -4080,7 +4120,8 @@ function stickerhubLarkBoot(win, doc, config) {
         };
         // 注入时锁定关闭的情况下保留用户原有选择，不写入被禁用复选框的状态
         nextSettings.hotUpdate = CONFIG.hotUpdate === false ? state.settings.hotUpdate !== false : hotBox.checked;
-        var stored = applySettings(nextSettings);
+        // 手动保存优先：先作废进行中的一键登录，迟到的授权结果不会覆盖或吊销这里保存的令牌
+        var stored = deviceLogin().saveManual(nextSettings);
         if (!stored.ok) return;
         if (!stored.clearedHot && SHL.hotUpdateEnabled(state.settings, CONFIG) !== prevHot) {
           toast(prevHot ? '已关闭热更新：重新打开飞书后只运行内置版本' : '已开启热更新：新版本下载后重新打开飞书生效', 3500);

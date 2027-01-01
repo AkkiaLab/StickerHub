@@ -390,6 +390,100 @@ describe("浏览器一键登录确认页", () => {
   });
 });
 
+describe("一键登录与设备管理的竞态", () => {
+  it("查询中改码会丢弃旧结果，确认与提交都用同一次查询的码", async () => {
+    let releaseA: (() => void) | null = null;
+    const labels: Record<string, string> = { "AAAA-AAAA": "设备 A", "BBBB-BBBB": "设备 B" };
+    const { calls } = fakeServer({
+      ...loggedIn,
+      "POST /api/auth/device/lookup": (body) => {
+        const code = (body as { user_code: string }).user_code;
+        const result = { json: { client_label: labels[code] } };
+        if (code !== "AAAA-AAAA") return result;
+        return new Promise((resolve) => {
+          releaseA = () => resolve(result);
+        });
+      },
+      "POST /api/auth/device/approve": () => ({ json: { status: "approved" } }),
+    });
+    window.location.hash = "#/device?code=AAAA-AAAA";
+    render(<App />);
+    const user = userEvent.setup();
+
+    const input = await screen.findByLabelText("确认码");
+    await waitFor(() => expect(releaseA).not.toBeNull());
+    await user.clear(input);
+    await user.type(input, "bbbbbbbb");
+    releaseA!();
+    // A 的迟到结果不会进入确认界面
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.queryByTestId("device-confirm")).not.toBeInTheDocument();
+    expect(input).toHaveValue("BBBB-BBBB");
+
+    await user.click(screen.getByRole("button", { name: "下一步" }));
+    const confirm = await screen.findByTestId("device-confirm");
+    expect(confirm).toHaveTextContent("BBBB-BBBB");
+    expect(confirm).toHaveTextContent("设备 B");
+    await user.click(screen.getByRole("button", { name: "授权" }));
+    await screen.findByTestId("device-result");
+    expect(calls.find((c) => c.path === "/api/auth/device/approve")?.body).toEqual({
+      user_code: "BBBB-BBBB",
+      label: "设备 B",
+    });
+  });
+
+  it("同页切换到另一个确认码链接时重新查询并重置确认界面", async () => {
+    fakeServer({
+      ...loggedIn,
+      "POST /api/auth/device/lookup": (body) => ({
+        json: {
+          client_label: (body as { user_code: string }).user_code === "AAAA-AAAA" ? "设备 A" : "设备 B",
+        },
+      }),
+    });
+    window.location.hash = "#/device?code=AAAA-AAAA";
+    render(<App />);
+    expect(await screen.findByTestId("device-confirm")).toHaveTextContent("设备 A");
+
+    window.location.hash = "#/device?code=BBBB-BBBB";
+    await waitFor(() => expect(screen.getByTestId("device-confirm")).toHaveTextContent("BBBB-BBBB"));
+    expect(screen.getByTestId("device-confirm")).toHaveTextContent("设备 B");
+    expect(screen.getByLabelText(/设备名称/)).toHaveValue("设备 B");
+  });
+
+  it("吊销刚手动签发的设备时一并清除页面上的明文与配置片段", async () => {
+    let tokens: { id: number; label: string; source: string; hint: string; created_at: number; last_used_at: null }[] = [];
+    fakeServer({
+      ...loggedIn,
+      "GET /api/sync-tokens": () => ({ json: { tokens, max: 20 } }),
+      "POST /api/sync-tokens": () => {
+        tokens = [
+          { id: 9, label: "", source: "manual", hint: "shst_abcd…wxyz", created_at: 1_700_000_000, last_used_at: null },
+        ];
+        return { status: 201, json: { token: tokens[0], plaintext: "shst_revoked_fake_token" } };
+      },
+      "DELETE /api/sync-tokens/9": () => {
+        tokens = [];
+        return undefined;
+      },
+    });
+    vi.spyOn(window, "confirm").mockReturnValue(true);
+    window.location.hash = "#/token";
+    render(<App />);
+    const user = userEvent.setup();
+    await screen.findByText("还没有授权任何设备。");
+    await user.click(screen.getByText("高级：手动签发 Sync Token"));
+    await user.click(screen.getByRole("button", { name: "签发 Sync Token" }));
+    await screen.findByTestId("token-plaintext");
+
+    const [row] = await screen.findAllByTestId("device-row");
+    await user.click(within(row).getByRole("button", { name: "吊销" }));
+    await screen.findByText("还没有授权任何设备。");
+    expect(screen.queryByTestId("token-plaintext")).not.toBeInTheDocument();
+    expect(screen.queryByText(/shst_revoked_fake_token/)).not.toBeInTheDocument();
+  });
+});
+
 describe("Telegram 绑定", () => {
   it("生成绑定码并展示绑定命令", async () => {
     fakeServer({

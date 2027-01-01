@@ -13,8 +13,9 @@ export function SyncTokenPage() {
   const [tokens, setTokens] = useState<SyncTokenInfo[] | null>(null);
   const [max, setMax] = useState(0);
   const [label, setLabel] = useState("");
-  // 明文只在签发响应中出现一次，仅保存在组件内存中，离开页面即丢弃
-  const [plaintext, setPlaintext] = useState<string | null>(null);
+  // 明文只在签发响应中出现一次，仅保存在组件内存中，离开页面即丢弃；记住所属设备，吊销该设备时一并清除
+  const [issued, setIssued] = useState<{ id: number; plaintext: string } | null>(null);
+  const plaintext = issued?.plaintext ?? null;
   const [busy, setBusy] = useState(false);
 
   const reload = useCallback(async () => {
@@ -35,7 +36,7 @@ export function SyncTokenPage() {
     setBusy(true);
     try {
       const result = await api.issueSyncToken(label.trim());
-      setPlaintext(result.plaintext);
+      setIssued({ id: result.token.id, plaintext: result.plaintext });
       setLabel("");
       notify("已签发新的 Sync Token", "success");
       await reload();
@@ -51,6 +52,7 @@ export function SyncTokenPage() {
     setBusy(true);
     try {
       await api.revokeSyncToken(token.id);
+      setIssued((current) => (current && current.id === token.id ? null : current));
       notify("已吊销", "success");
       await reload();
     } catch (err) {
@@ -152,7 +154,7 @@ export function SyncTokenPage() {
               <code className="secret">{plaintext}</code>
               <CopyButton text={plaintext} label="复制 Token" />
             </div>
-            <button type="button" className="btn-link" onClick={() => setPlaintext(null)}>
+            <button type="button" className="btn-link" onClick={() => setIssued(null)}>
               我已保存，隐藏明文
             </button>
           </div>

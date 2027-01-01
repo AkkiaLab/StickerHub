@@ -45,7 +45,9 @@ function Console({
   let page;
   const detail = /^\/packs\/(\d+)$/.exec(route);
   if (routePath(route) === "/device") {
-    page = <DeviceAuthPage initialCode={routeQuery(route, "code")} username={session.user.username} />;
+    const code = routeQuery(route, "code");
+    // 同页切换到另一个确认码链接时整页重建，丢弃旧码的查询结果
+    page = <DeviceAuthPage key={code} initialCode={code} username={session.user.username} />;
   } else if (detail) {
     page = <PackDetailPage key={detail[1]} packId={Number(detail[1])} />;
   } else if (route === "/telegram") {
