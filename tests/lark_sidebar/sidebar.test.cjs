@@ -4480,3 +4480,54 @@ test('native data signature ignores new array identities with the same content',
   assert.notEqual(SHL.nativeDataSignature(changed), SHL.nativeDataSignature(make()));
   assert.notEqual(SHL.nativeDataSignature({ favorites: null, sets: [] }), SHL.nativeDataSignature({ favorites: [], sets: [] }));
 });
+
+test('flow height lets tail sections reach the top: jumps and scrolling to the bottom keep the right highlight', () => {
+  const big = { id: 1, name: 'A', coverUrl: '', items: Array.from({ length: 30 }, (_, i) => ({ id: i + 1, emoji: 'x', thumbUrl: 'u' })) };
+  const small = { id: 2, name: 'B', coverUrl: '', items: [{ id: 99, emoji: 'y', thumbUrl: 'u' }] };
+  // 只有 A、B 两个分区的滚动流（复现评审用例：列表高 616px，B 起点 508px）
+  const sections = SHL.buildSections({ recent: [], favorites: [], packs: [big, small] }).filter((s) => s.kind === 'pack');
+  const layout = SHL.layoutRows(sections, { cellSize: 80, headerHeight: 28 });
+  assert.equal(layout.height, 616);
+  assert.equal(layout.offsets['pack:2'], 508);
+  const view = 400;
+  const height = SHL.flowHeight(layout, view);
+  assert.equal(height, 508 + view);
+  const maxScroll = height - view;
+  // 点 B：滚动位置没有被截住，滚动事件后仍高亮 B；手动滚到底同样是 B
+  assert.equal(SHL.sectionAt(layout, Math.min(layout.offsets['pack:2'], maxScroll)), 'pack:2');
+  assert.equal(SHL.sectionAt(layout, maxScroll), 'pack:2');
+  // 旧的高度（不补空白）会把 B 截到 216px，高亮回退到 A
+  assert.equal(SHL.sectionAt(layout, Math.min(508, layout.height - view)), 'pack:1');
+  // 内容已经超过需要时不额外补空白；视口高度缺失时不补
+  assert.equal(SHL.flowHeight({ height: 2000, offsets: { a: 0, b: 100 } }, 400), 2000);
+  assert.equal(SHL.flowHeight(layout, undefined), 616);
+  assert.equal(SHL.flowHeight(null, 400), 400);
+});
+
+test('native data is read from the committed tree even when the DOM node still points at the stale fiber', () => {
+  const el = { tagName: 'DIV' };
+  const before = [fakeNativeSticker('img_v3_fav_a')];
+  // 上一次渲染（alternate）：DOM 上的 Fiber 指针仍指向它，收藏 1 条
+  const staleHost = panelFiber({}, { tag: 5 });
+  staleHost.stateNode = el;
+  const staleContainer = panelFiber({}, { hooks: [[{ customizedStickers: before, userStickerSets: [] }]], children: [staleHost] });
+  // 当前提交树：删除后收藏为 0 条，DOM 节点不变
+  const host = panelFiber({}, { tag: 5 });
+  host.stateNode = el;
+  const container = panelFiber({}, { hooks: [[{ customizedStickers: [], userStickerSets: [] }]], children: [host] });
+  const current = panelFiber({}, { tag: 3, children: [container] });
+  host.return = staleContainer; // return 指针也可能指向旧树
+  // 旧路径：从 DOM 上的 Fiber 读，拿到删除前的 1 条
+  assert.equal(SHL.findNativeStickerData(staleHost).favorites.length, 1);
+  // 新路径：在当前提交树定位同一面板再读，拿到 0 条
+  const found = SHL.nativeDataFromTree(current, el);
+  assert.deepEqual(found.favorites, []);
+  assert.deepEqual(found.sets, []);
+  // 当前树里找不到这个面板：不返回任何数据
+  assert.deepEqual(SHL.nativeDataFromTree(current, { tagName: 'DIV' }), { favorites: null, sets: null });
+  assert.deepEqual(SHL.nativeDataFromTree(null, el), { favorites: null, sets: null });
+  // 面板子树里的数据同样从当前树读取
+  const host2 = panelFiber({}, { tag: 5, children: [panelFiber({ customizedStickers: before, userStickerSets: [] })] });
+  host2.stateNode = el;
+  assert.equal(SHL.nativeDataFromTree(panelFiber({}, { tag: 3, children: [host2] }), el).favorites, before);
+});

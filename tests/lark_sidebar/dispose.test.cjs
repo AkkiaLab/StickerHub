@@ -652,18 +652,24 @@ function panelSticker(key) {
   return { image: { key, origin: { key, urls: ['https://cdn.example.test/o/' + key + '.gif'], width: 100, height: 100 } }, smallUrl: '' };
 }
 
-test('the unified sticker panel renders, jumps, opens the context menu, switches tabs and disposes cleanly', () => {
-  const token = 'fake-token';
+// 模拟的原生面板环境：宿主 Fiber 挂在 HostRoot.current 下（读取走当前提交树）；Cats 包 30 张，后面两个包各 1 张
+function panelEnv(opts) {
+  const o = opts || {};
+  const token = o.token === undefined ? 'fake-token' : o.token;
   const fp = SHL.configFingerprint(HOT_SERVER, token);
   const parsed = SHL.parseSyncResponse({
     version: 1, packs: [
-      { id: 1, name: 'Cats', cover_url: HOT_SERVER + '/api/media/1', items: [{ id: 10, emoji: '😺', url: HOT_SERVER + '/api/media/10' }] },
+      {
+        id: 1, name: 'Cats', cover_url: HOT_SERVER + '/api/media/1',
+        items: Array.from({ length: 30 }, (_, i) => ({ id: 100 + i, emoji: '😺', url: HOT_SERVER + '/api/media/' + (100 + i) })),
+      },
       { id: 2, name: 'A very long pack name that should be truncated', cover_url: null, items: [{ id: 20, emoji: '🐶', url: HOT_SERVER + '/api/media/20' }] },
     ],
   });
-  const env = browserEnv(Object.assign(settingsStorage({ token }), {
+  const storage = token ? Object.assign(settingsStorage({ token }), {
     stickerhub_lark_cache: JSON.stringify({ fp, fetchedAt: Date.now(), packs: parsed.packs, latestSidebar: '' }),
-  }));
+  }) : settingsStorage();
+  const env = browserEnv(storage);
   // 原生面板：根容器下是原生内容区与原生底栏；根容器的 Fiber 上能读到 ❤️ 收藏与原生贴纸包
   const nativeBody = env.doc.createElement('div');
   nativeBody.className = 'emoji-panel-body';
@@ -673,16 +679,41 @@ test('the unified sticker panel renders, jumps, opens the context menu, switches
   panelRoot.className = 'emoji';
   panelRoot.appendChild(nativeBody);
   panelRoot.appendChild(nativeBar);
-  panelRoot['__reactFiber$test'] = {
-    tag: 5, return: null, child: null, memoizedState: null,
+  const host = {
+    tag: 5, stateNode: panelRoot, child: null, sibling: null, memoizedState: null,
     memoizedProps: {
       customizedStickers: [panelSticker('img_v3_fav_a'), panelSticker('img_v3_fav_b')],
       userStickerSets: [{ stickerSetId: '9001', title: '飞书测试包', icon: 'https://cdn.example.test/icon.png', stickers: [panelSticker('img_v3_set_a')] }],
     },
   };
+  const current = { tag: 3, child: host, sibling: null, return: null };
+  const hostRoot = { tag: 3, stateNode: { current }, return: null };
+  host.return = current;
+  current.stateNode = hostRoot.stateNode;
+  panelRoot['__reactFiber$test'] = host;
   env.body.appendChild(panelRoot);
   env.doc.__testPanels = [{ root: panelRoot, popup: panelRoot, scroller: nativeBody, rect: { x: 0, y: 0, w: 420, h: 364 }, reaction: false, geometry: true }];
-  const nativeChildren = panelRoot.children.slice();
+  return { env, panelRoot, nativeChildren: panelRoot.children.slice() };
+}
+
+// 内容区：视口 400px，scrollTop 受滚动上限约束（列表高度 - 视口高度），与浏览器一致
+function clampScroll(content) {
+  let top = 0;
+  Object.defineProperty(content, 'clientHeight', { configurable: true, get: () => 400 });
+  Object.defineProperty(content, 'clientWidth', { configurable: true, get: () => 416 });
+  Object.defineProperty(content, 'scrollTop', {
+    configurable: true,
+    get: () => top,
+    set: (v) => {
+      const list = content.children.find((c) => String(c.attrs.class || '').includes('shl-vlist'));
+      const height = list ? parseFloat(list.style.height) || 0 : 0;
+      top = Math.max(0, Math.min(Number(v) || 0, height - 400));
+    },
+  });
+}
+
+test('the unified sticker panel renders, jumps, opens the context menu, switches tabs and disposes cleanly', () => {
+  const { env, panelRoot, nativeChildren } = panelEnv();
 
   const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
   const inst = exp.boot(env.win, env.doc, {});
@@ -699,10 +730,9 @@ test('the unified sticker panel renders, jumps, opens the context menu, switches
   assert.match(byClass(bar, 'shl-mode')[1].className, /active/);
 
   // 滚动流：分区标题依次为最近使用、飞书收藏、同步包、飞书原生包（按需渲染，可见区域附近的行都在）
-  const headers = byClass(overlay, 'shl-row-h').map((h) => textOf(h));
-  assert.deepEqual(headers.map((t) => t.replace(/\d+$/, '')), ['🕘 最近使用', '❤️ 飞书收藏', 'Cats', 'A very long pack name that should be truncated', '飞书测试包']);
-  const longHeader = byClass(overlay, 'shl-row-h')[3];
-  assert.equal(longHeader.attrs.title, 'A very long pack name that should be truncated'); // 悬停显示全名
+  // 按需渲染：只有视口附近的分区标题已渲染（Cats 有 30 张，后面的包还没渲染）
+  const headers = byClass(overlay, 'shl-row-h').map((h) => textOf(h).replace(/\d+$/, ''));
+  assert.deepEqual(headers, ['🕘 最近使用', '❤️ 飞书收藏', 'Cats']);
   assert.equal(byClass(overlay, 'shl-add').length, 1); // ❤️ 第一格 ＋
   // 底栏：⚙ | 🕘 ❤️ Cats 长名包 飞书测试包
   const navButtons = byClass(byClass(overlay, 'shl-nav-tabs')[0], 'shl-navbtn');
@@ -713,6 +743,28 @@ test('the unified sticker panel renders, jumps, opens the context menu, switches
   const content = byClass(overlay, 'shl-content')[0];
   assert.ok(content.scrollTop > 0);
   assert.match(byClass(byClass(overlay, 'shl-nav-tabs')[0], 'shl-navbtn')[2].className, /active/);
+
+  // 有滚动上限时：点尾部的短分区，滚动事件到来后高亮不回退；手动滚到底高亮最后一个分区
+  clampScroll(content);
+  fire(byClass(bar, 'shl-mode')[1], 'click'); // 按 400px 视口重新排版
+  const activeNav = () => byClass(byClass(overlay, 'shl-nav-tabs')[0], 'shl-navbtn').findIndex((b) => /active/.test(b.className));
+  for (const idx of [3, 4]) {
+    fire(byClass(byClass(overlay, 'shl-nav-tabs')[0], 'shl-navbtn')[idx], 'click');
+    fire(content, 'scroll');
+    assert.equal(activeNav(), idx, '点击第 ' + idx + ' 个分区后滚动');
+  }
+  fire(byClass(byClass(overlay, 'shl-nav-tabs')[0], 'shl-navbtn')[0], 'click');
+  fire(content, 'scroll');
+  assert.equal(activeNav(), 0);
+  content.scrollTop = 1e9;
+  fire(content, 'scroll');
+  assert.equal(activeNav(), 4);
+  // 包名超长时标题行悬停显示全名
+  const longHeader = byClass(overlay, 'shl-row-h').find((h) => textOf(h).startsWith('A very long'));
+  assert.equal(longHeader.attrs.title, 'A very long pack name that should be truncated');
+  fire(byClass(byClass(overlay, 'shl-nav-tabs')[0], 'shl-navbtn')[1], 'click'); // 回到飞书收藏
+  fire(content, 'scroll');
+  assert.equal(activeNav(), 1);
 
   // 右键飞书收藏：发送、复制为图片、从飞书收藏删除…
   const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
@@ -742,6 +794,22 @@ test('the unified sticker panel renders, jumps, opens the context menu, switches
 
   inst.dispose();
   assert.deepEqual(panelRoot.children, nativeChildren); // 原生面板恢复原样
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+test('status hints sit above the scroll area so jump offsets start at the list', () => {
+  const { env, panelRoot } = panelEnv({ token: '' });
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const [content] = byClass(overlay, 'shl-content');
+  const [msg] = byClass(overlay, 'shl-msg');
+  assert.match(textOf(msg), /登录/);
+  assert.ok(!content.contains(msg)); // 提示不在滚动区里
+  assert.match(String(content.children[0].attrs.class), /shl-vlist/);
+  inst.dispose();
   env.body.removeChild(panelRoot);
   assert.deepEqual(env.counts(), ZERO);
 });

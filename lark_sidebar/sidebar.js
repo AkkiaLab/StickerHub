@@ -1333,8 +1333,16 @@ var SHL = (function () {
       return Boolean(out.favorites && out.sets);
     };
     var maxUp = (options && options.ancestors) || NATIVE_DATA_ANCESTORS;
-    for (var up = fiber, d = 0; up && d < maxUp; up = up.return, d++) {
-      if (visit(up)) return out;
+    var path = options && Array.isArray(options.path) ? options.path : null;
+    if (path) {
+      // 已在当前提交树里定位：沿这条路径向上（不用可能指向旧 Fiber 的 return 指针）
+      for (var p = path.length - 1, k = 0; p >= 0 && k < maxUp; p--, k++) {
+        if (visit(path[p])) return out;
+      }
+    } else {
+      for (var up = fiber, d = 0; up && d < maxUp; up = up.return, d++) {
+        if (visit(up)) return out;
+      }
     }
     var limit = (options && options.subtree) || NATIVE_DATA_SUBTREE;
     var stack = fiber.child ? [fiber.child] : [];
@@ -1345,6 +1353,19 @@ var SHL = (function () {
       if (node.child) stack.push(node.child);
     }
     return out;
+  }
+
+  /*
+   * 从当前提交的 Fiber 树（FiberRoot.current）读取原生面板数据：先在树里找到 stateNode 正好是面板根节点的
+   * 宿主 Fiber，再沿这条路径向上、在它的子树里找。DOM 节点上的 Fiber 指针可能还指向上一次渲染的旧 Fiber
+   * （React 双缓冲），直接从它读会拿到删除 / 添加收藏之前的数据。定位不到时返回 { favorites: null, sets: null }。
+   */
+  function nativeDataFromTree(treeRoot, el, options) {
+    var path = treeRoot && el ? hostPathOf(treeRoot, el, options && options.limit) : null;
+    if (!path || !path.length) return { favorites: null, sets: null };
+    return findNativeStickerData(path[path.length - 1], {
+      path: path, ancestors: options && options.ancestors, subtree: options && options.subtree,
+    });
   }
 
   // 原生数据的内容指纹（条目标识与显示图、包名与封面），用于判断是否需要重画
@@ -1466,6 +1487,18 @@ var SHL = (function () {
       }
     });
     return { rows: rows, height: top, offsets: offsets };
+  }
+
+  /*
+   * 滚动流的总高度：在行布局高度之外补足底部空白，保证最后一个分区（以及其他尾部短分区）也能滚到视口顶部，
+   * 点底栏跳转后滚动位置不会被滚动上限截住、高亮回退到前一个分区；手动滚到底时高亮最后一个分区。
+   */
+  function flowHeight(layout, viewHeight) {
+    var offsets = (layout && layout.offsets) || {};
+    var last = 0;
+    Object.keys(offsets).forEach(function (k) { if (offsets[k] > last) last = offsets[k]; });
+    var h = (layout && layout.height) || 0;
+    return Math.max(h, last + Math.max(0, Number(viewHeight) || 0));
   }
 
   // 可见区域（上下各多渲染 overscan 像素）内的行下标范围 [start, end)
@@ -4057,7 +4090,7 @@ var SHL = (function () {
       '.shl-overlay .shl-menu button{display:block;width:100%;text-align:left;padding:5px 10px}',
       '.shl-overlay .shl-menu .danger{color:var(--function-danger-500,#f54a45)}',
       '.shl-overlay .shl-back{align-self:flex-start;padding:2px 8px!important}',
-      '.shl-overlay .shl-msg{padding:16px;grid-column:1/-1;white-space:pre-wrap;color:var(--text-caption,#646a73)}',
+      '.shl-overlay .shl-msg{padding:8px 12px;grid-column:1/-1;white-space:pre-wrap;color:var(--text-caption,#646a73)}',
       '.shl-overlay .shl-update{display:flex;gap:6px;align-items:center;flex:0 0 auto;padding:4px 8px;',
       'background:var(--fill-selected,rgba(51,112,255,.1));',
       'border-bottom:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
@@ -4659,6 +4692,8 @@ var SHL = (function () {
     favoriteEntries: favoriteEntries,
     nativeStickerSets: nativeStickerSets,
     findNativeStickerData: findNativeStickerData,
+    nativeDataFromTree: nativeDataFromTree,
+    flowHeight: flowHeight,
     orderByUse: orderByUse,
     packTouchOf: packTouchOf,
     buildSections: buildSections,
@@ -5202,7 +5237,10 @@ function stickerhubLarkBoot(win, doc, config) {
   function refreshNativeData() {
     var raw = { favorites: null, sets: null };
     if (root.att) {
-      try { raw = SHL.findNativeStickerData(SHL.fiberOf(root.att.root)); } catch (e) { raw = { favorites: null, sets: null }; }
+      try {
+      var tree = SHL.currentRootOf(SHL.nearestFiber(root.att.root));
+      raw = SHL.nativeDataFromTree(tree, root.att.root);
+    } catch (e) { raw = { favorites: null, sets: null }; }
     }
     var nat = state.native;
     if (raw.favorites === nat.favRaw && raw.sets === nat.setsRaw) return false;
@@ -5280,7 +5318,7 @@ function stickerhubLarkBoot(win, doc, config) {
   function syncPacks(force) {
     var fp = currentFp();
     if (!fp) {
-      state.error = '请先点右下角 ⚙ 填写后端地址并点「浏览器一键登录」';
+      state.error = '请先点左下角 ⚙ 填写后端地址并点「浏览器一键登录」';
       render();
       return Promise.resolve();
     }
@@ -5301,7 +5339,7 @@ function stickerhubLarkBoot(win, doc, config) {
       referrerPolicy: 'no-referrer',
     }).then(function (resp) {
       if (resp.status === 401) {
-        var err = new Error('登录已失效或本设备已在 Web 控制台吊销，请点右下角 ⚙ 重新「浏览器一键登录」');
+        var err = new Error('登录已失效或本设备已在 Web 控制台吊销，请点左下角 ⚙ 重新「浏览器一键登录」');
         err.unauthorized = true;
         throw err;
       }
@@ -6143,10 +6181,17 @@ function stickerhubLarkBoot(win, doc, config) {
     var grid = state.view === 'grid';
     root.search.className = 'shl-search' + (grid ? ' open' : '');
     if (root.searchInput.value !== state.query) root.searchInput.value = state.query;
-    clear(root.banner);
-    var banner = grid ? renderUpdateBanner() : null;
-    if (banner) root.banner.appendChild(banner);
     renderContent();
+  }
+
+  // 内容区上方：更新横幅与状态提示（未登录、同步中、出错）。不放进滚动区，滚动流坐标从 0 开始
+  function paintBanner() {
+    clear(root.banner);
+    if (!state.overlayOpen || state.view !== 'grid') return;
+    var banner = renderUpdateBanner();
+    if (banner) root.banner.appendChild(banner);
+    var msg = statusMessage();
+    if (msg) root.banner.appendChild(el('div', { class: 'shl-msg', text: msg }));
   }
 
   // 顶栏：当前显示的是 StickerHub 面板时「表情」高亮，否则「Emoji」高亮；有新版本时「表情」带红点
@@ -6208,18 +6253,18 @@ function stickerhubLarkBoot(win, doc, config) {
     flow.rendered = {};
     flow.list = null;
     flow.layout = null;
+    paintBanner();
     if (state.view === 'settings') {
       content.appendChild(renderSettings());
       renderNav(currentSections(''));
       return;
     }
-    var msg = statusMessage();
-    if (msg) content.appendChild(el('div', { class: 'shl-msg', text: msg }));
     flow.sections = currentSections(state.query);
     var width = content.clientWidth || (SHL.rectOf(root.overlay) || {}).w || 420;
     var cellSize = Math.max(40, Math.floor((width - CELL_GAP_PX) / SHL.GRID_COLUMNS));
     flow.layout = SHL.layoutRows(flow.sections, { cellSize: cellSize });
-    flow.list = el('div', { class: 'shl-vlist', style: 'height:' + flow.layout.height + 'px' });
+    flow.list = el('div', { class: 'shl-vlist' });
+    flow.list.style.height = px(SHL.flowHeight(flow.layout, content.clientHeight));
     content.appendChild(flow.list);
     content.scrollTop = keep;
     paintRows();
@@ -6230,6 +6275,9 @@ function stickerhubLarkBoot(win, doc, config) {
   function paintRows() {
     if (!flow.list || !flow.layout) return;
     var c = root.content;
+    // 视口高度可能在面板重新定位后变化：同步补足底部空白
+    var h = px(SHL.flowHeight(flow.layout, c.clientHeight));
+    if (flow.list.style.height !== h) flow.list.style.height = h;
     var range = SHL.visibleRows(flow.layout, c.scrollTop, c.clientHeight || 400);
     Object.keys(flow.rendered).forEach(function (k) {
       var i = Number(k);
