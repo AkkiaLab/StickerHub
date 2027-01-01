@@ -39,6 +39,8 @@ BUNDLE_FILES = (
     (os.path.join(HERE, "sidebar.js"), "sidebar.js", 0o644),
     (os.path.join(HERE, INSTALLER_NAME), INSTALLER_NAME, 0o755),
     (os.path.join(REPO_ROOT, "LICENSE"), "LICENSE", 0o644),
+    # 第三方代码与数据的来源和许可（sidebar.js 内置的拼音表等）
+    (os.path.join(REPO_ROOT, "NOTICE"), "NOTICE", 0o644),
 )
 # 2020-01-01T00:00:00Z，避免 tar 中出现构建时间
 FIXED_MTIME = 1577836800

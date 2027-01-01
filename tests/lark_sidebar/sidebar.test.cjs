@@ -5185,6 +5185,48 @@ test('favorites shown after a native change follow the pushed list, not the stal
   store.dispatch({ type: SHL.FAVORITES_CHANGE_ACTION, payload: pushed });
   const shown = SHL.favoriteEntries(latest || stale).map((e) => e.item.key);
   assert.deepEqual(shown, ['img_v3_a']);
+// ---- Emoji 搜索：中文名、英文 key、全拼与首字母（以下名称与 key 为测试用例）
+test('emojiPinyin converts Han characters to full pinyin and initials', () => {
+  assert.deepEqual(SHL.emojiPinyin('微笑'), { full: 'weixiao', initials: 'wx' });
+  assert.deepEqual(SHL.emojiPinyin('吃瓜群众'), { full: 'chiguaqunzhong', initials: 'cgqz' });
+  // 字母数字原样保留，Emoji 与标点作为分隔
+  assert.deepEqual(SHL.emojiPinyin('OK！点赞😀'), { full: 'ok dianzan ', initials: 'ok dz ' });
+  assert.deepEqual(SHL.emojiPinyin(''), { full: '', initials: '' });
+});
+
+test('normalizeEmojiQuery lowercases and strips tones and separators', () => {
+  assert.deepEqual(SHL.normalizeEmojiQuery('  Wēi Xiào '), { raw: 'wei xiao', compact: 'weixiao' });
+  assert.deepEqual(SHL.normalizeEmojiQuery('lǜ'), { raw: 'lv', compact: 'lv' });
+  assert.deepEqual(SHL.normalizeEmojiQuery("xi'an"), { raw: "xi'an", compact: 'xian' });
+});
+
+test('searchEmojis matches name, key, full pinyin and initials, ranked by match quality', () => {
+  const entries = [
+    { key: 'LAUGH', name: '大笑' },
+    { key: 'SMILE', name: '微笑' },
+    { key: 'WATERMELON', name: '吃瓜群众' },
+    { key: 'THUMBSUP', name: '赞' },
+    { key: 'FINGERHEART', name: 'Fingerheart' },
+  ];
+  const keys = (q) => SHL.searchEmojis(entries, q, (e) => [e.name, e.key]).map((e) => e.key);
+  assert.deepEqual(keys('微'), ['SMILE']);
+  assert.deepEqual(keys('smile'), ['SMILE']);
+  assert.deepEqual(keys('wx'), ['SMILE']);
+  assert.deepEqual(keys('weixiao'), ['SMILE']);
+  assert.deepEqual(keys('Wēi Xiào'), ['SMILE']);
+  assert.deepEqual(keys('cgqz'), ['WATERMELON']);
+  assert.deepEqual(keys('finger heart'), ['FINGERHEART']);
+  // 完全相等优先于前缀，前缀优先于包含；同档保持原顺序
+  assert.deepEqual(keys('xiao'), ['LAUGH', 'SMILE']);
+  assert.deepEqual(keys('zan'), ['THUMBSUP']);
+  assert.deepEqual(keys('不存在'), []);
+  // 空搜索词原样返回（拷贝）
+  assert.deepEqual(keys(''), ['LAUGH', 'SMILE', 'WATERMELON', 'THUMBSUP', 'FINGERHEART']);
+  // 非 ASCII 搜索词不走拼音
+  assert.deepEqual(SHL.emojiMatchRank(['微笑'], 'ｗｘ'), -1);
+  assert.equal(SHL.emojiMatchRank(['SMILE'], 'SMILE'), 0);
+  assert.equal(SHL.emojiMatchRank(['SMILE'], 'sm'), 1);
+  assert.equal(SHL.emojiMatchRank(null, 'sm'), -1);
 });
 
 test('findNativeAddButton only returns the single native ＋ outside StickerHub nodes', () => {

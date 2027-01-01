@@ -69,6 +69,7 @@ def test_bundle_contents_and_version(tmp_path: Path) -> None:
             f"{prefix}/sidebar.js",
             f"{prefix}/install.sh",
             f"{prefix}/LICENSE",
+            f"{prefix}/NOTICE",
         }
         for member in members.values():
             assert member.uid == 0 and member.gid == 0 and member.mtime == build_bundle.FIXED_MTIME

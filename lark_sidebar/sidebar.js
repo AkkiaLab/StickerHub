@@ -441,6 +441,156 @@ var SHL = (function () {
     return out;
   }
 
+  // ---------------------------------------------------------------- Emoji 搜索（中文名、英文 key、全拼与首字母）
+  /*
+   * 常用汉字拼音表（GB2312 常用字与表情名用字），按「音节 + 汉字串」以空格分隔。数据取自
+   * Juns-g/lark-inline-emoji（MIT License，Copyright (c) 2026 Juns）内置的表，其读音由 Unicode ICU Han-Latin
+   * 数据转写而来（Copyright © 1991-2022 Unicode, Inc.，Unicode License V3）。许可全文见仓库 NOTICE。
+   * 多音字只取一个读音；不在表里的汉字不参与拼音匹配（仍可按中文原文匹配）。
+   */
+  var EMOJI_PINYIN_TABLE = [
+    'a啊阿 ai哀哎唉埃挨捱欸爱癌皑矮碍艾蔼隘 an俺埯安岸按揞暗案氨胺谙鞍 ang昂盎肮 ao傲凹坳奥懊拗敖澳熬翱袄 ba八叭吧坝巴扒把拔捌爸疤笆罢耙芭茇菝跋霸靶 bai佰拜捭摆柏白百稗败 ban伴办半坂扮扳拌搬斑板版班瓣绊般阪颁 bang傍帮梆棒榜磅绑膀蒡蚌谤邦镑 ',
+    'bao保勹包堡宝报抱暴爆胞苞葆薄褒豹雹饱鲍 bei倍北卑呗备孛悲惫杯焙狈碑背蓓被贝辈邶钡陂 ben坌奔本畚笨苯 beng崩泵甭绷蹦迸 bi俾匕吡哔壁币庇弊彼必敝比毕毖毙痹碧笔臂荜荸萆蓖蔽薜逼避鄙闭陛鼻 bian便匾卞变弁扁编苄贬辨辩辫边遍鞭 biao彪标膘表 ',
+    'bie别憋瘪鳖 bin傧宾彬摈斌滨濒 bing丙兵冫冰并摒柄炳病禀秉邴饼 bo亳伯剥勃博卜帛拨搏播波渤玻箔脖膊舶菠钵铂驳 bu不卟哺埔埠布怖捕步簿补部 ca擦 cai彩才材猜睬菜蔡裁财踩采 can参惨惭掺残灿蚕餐 cang仓伧沧舱苍藏 cao操曹槽糙艹草 ce侧册厕测策 ',
+    'ceng层曾蹭 cha叉察岔差插搽查碴茬茶诧 chai侪拆柴豺 chan产冁搀缠蒇蝉谄谗铲阐颤馋 chang伥倡偿厂唱场尝常敞昌猖畅肠苌菖鬯 chao吵嘲巢抄朝潮炒超钞 che坼彻扯掣撤澈车 chen尘忱抻晨沉臣衬谌谶趁辰郴陈 ',
+    'cheng丞乘呈城埕惩成承撑橙澄秤称程诚逞骋 chi侈傺叱吃哧坻墀尺弛彳持斥池炽痴翅耻茌赤迟驰齿 chong充冲宠崇茺虫 chou丑仇俦愁抽畴瞅稠筹绸臭踌酬 chu亍储出刍初厨处搐楚橱滁畜矗础触躇锄除雏 chuai揣搋 chuan串传喘川椽穿船 chuang创幢床疮窗闯 ',
+    'chui吹垂捶椎炊锤陲 chun唇春椿淳纯莼蠢醇 chuo戳绰 ci伺刺呲慈次此瓷疵磁茈茨词赐辞雌 cong丛从匆囱聪苁葱 cou凑 cu促簇粗蔟醋 cuan撺汆窜篡蹿 cui催啐崔摧淬瘁粹翠脆萃 cun存寸村 cuo厝挫措搓撮磋错 da哒大打搭瘩答耷达 ',
+    'dai代傣呆呔埭带待怠戴歹殆甙袋贷逮 dan丹但儋单弹惮担掸旦氮淡耽胆萏蛋诞郸 dang党凼宕当挡档荡菪谠 dao倒刀刂到叨导岛悼捣盗祷稻蹈道 de地得德的 deng凳灯登瞪等蹬邓 di低堤嫡帝底弟抵敌氐涤滴狄笛第籴缔翟荻蒂诋谛迪递邸 ',
+    'dian佃典坫垫奠店惦掂殿淀滇点电甸碘阽靛颠 diao凋刁叼吊掉碉调钓雕 die叠垤堞揲爹碟蝶谍跌迭 ding丁仃叮定盯订钉锭顶鼎 diu丢 dong东侗冬冻动咚垌恫懂栋洞董 dou兜抖斗痘蔸豆逗都陡 du嘟堵妒度杜毒渡犊独督睹肚芏读赌镀 duan断段短端缎锻 ',
+    'dui兑堆对队 dun吨囤墩敦盾蹲遁钝顿 duo剁咄哆哚垛堕多夺惰掇朵舵跺躲 e俄厄呃噩垩娥峨恶扼苊莪萼蛾讹谔遏鄂额饿鹅 ei诶 en恩摁蒽 er二佴儿尔洱而耳贰饵 fa乏伐发垡法珐筏罚阀 fan凡反帆樊泛烦犯番矾繁翻范蕃藩蘩贩返钒饭 fang仿匚坊妨房放方纺肪芳访邡防 ',
+    'fei匪吠啡废沸肥肺芾菲诽费非飞 fen份偾分吩坟奋忿愤氛汾焚粉粪纷芬酚 feng丰俸冯凤唪奉封峰枫烽疯缝葑蜂讽逢酆锋风 fou否 fu付伏佛俘俯傅凫副匐呋呒咐复夫妇孵富幅府弗扶抚拂拊敷斧服氟浮涪父甫福符缚肤腐腑腹芙苻茯莩菔袱覆讣负赋赴辅辐郛釜阜阝附 ga呷嘎噶尬 ',
+    'gai丐垓改概溉盖该钙陔 gan坩尴干感擀敢杆柑甘秆竿肝苷赣赶 gang冈刚岗杠港纲缸肛钢 gao告搞皋睾稿篙糕羔膏藁诰郜镐高 ge个仡割各咯哥哿圪塥戈搁格歌疙胳葛铬阁隔革鬲鸽 gei给 gen亘哏根茛跟 geng哽埂庚更梗羹耕耿 ',
+    'gong供公共功宫工巩廾弓恭拱攻汞贡躬龚 gou佝勾垢够构沟狗苟诟购钩 gu估古呱咕嘏固姑孤故沽箍股菇菰蛊诂谷辜雇顾骨鼓 gua刮剐卦寡挂瓜褂诖 guai乖怪拐掴 guan倌关冠官惯掼棺灌管罐莞观贯馆 guang光咣广逛 gui傀刽刿匦圭归柜桂炔瑰癸硅规诡贵跪轨闺鬼龟 ',
+    'gun丨棍滚衮辊 guo呙国埚果裹过郭锅馘 ha哈蛤 hai亥咳嗨孩害氦海还骇骸 han函含喊寒悍憨憾捍撖撼旱汉汗涵焊罕翰菡邗邯酣韩 hang夯杭航 hao号嚎壕好毫浩耗蒿薅豪貉郝 he何劾合呵和喝壑核河涸盒禾荷菏褐诃贺赫阂鹤 hei嘿黑 hen很恨狠痕 ',
+    'heng亨哼恒横蘅衡 hong哄宏弘洪烘红荭蕻薨虹訇讧轰鸿黉 hou侯候厚后吼喉堠猴 hu乎互冱呼唬唿壶弧忽户护沪湖狐瑚糊胡葫虎蝴 hua划化华哗滑猾画花话 huai坏徊怀槐淮 huan唤奂宦幻患换擐桓欢涣焕环痪缓萑豢郇 huang凰幌恍惶慌晃煌皇磺簧荒蝗谎隍黄 ',
+    'hui会卉咴哕回徽恢悔惠慧挥晦毁汇灰烩秽绘茴荟蕙蛔讳诙诲贿辉 hun婚昏浑混荤诨魂 huo伙劐惑或攉活火祸获藿豁货霍 ji丌乩亟伎佶偈冀几击剂剞即及叽吉咭哜唧圾基墼妓姬嫉季寂寄己忌急悸技挤掎既机极棘汲济激畸疾祭积稽箕籍级纪继绩缉肌脊芨芰荠蒺蓟蕺藉计讥记诘辑迹际集饥鸡 ',
+    'jia价伽佳假加嘉夹嫁家架枷甲稼茄荚葭贾郏钾颊驾 jian件俭健僭兼减剑剪坚奸尖建拣捡搛柬检歼涧渐溅煎监硷碱笺简箭缄肩舰艰茧荐菅蒹见谏谫贱践鉴键间饯 jiang僵匠奖姜将桨江浆疆茳蒋讲酱降 jiao交佼侥僬剿叫娇挢搅教椒浇焦狡矫礁窖绞缴胶脚艽茭蕉角轿较郊酵铰饺骄 ',
+    'jie介借劫卩姐届戒截拮捷接揭杰洁界疥皆睫秸竭结节芥街解讦诫阶 jin仅今劲卺堇尽巾斤晋津浸烬禁筋紧荩襟谨近进金锦靳 jing井京儆兢净刭境径惊敬景晶痉睛竞竟粳精经茎荆菁警镜阱靓靖静颈鲸 jiong冂炯窘 jiu久九僦厩咎就揪救旧灸玖疚究纠臼舅酒韭 ',
+    'ju举俱倨具剧句咀局居巨惧拒拘据掬桔沮炬狙疽矩聚苣苴莒菊菹讵距踞锯鞠驹 juan倦卷娟捐眷绢鄄鹃 jue倔决劂厥嚼抉掘撅攫爵矍绝蕨觉诀谲 jun俊军君均峻捃浚竣菌郡钧骏 ka佧卡咔咖喀 kai凯剀垲开慨揩楷蒈 kan侃刊勘坎堪槛看砍莰 kang亢伉康慷扛抗炕糠 ',
+    'kao拷烤考靠 ke克刻可嗑坷壳客柯棵渴磕科苛课颗 ken啃垦恳肯 keng吭坑 kong倥孔恐控空 kou口叩寇扣抠芤蔻 ku刳哭堀库枯窟苦裤酷骷 kua侉垮夸挎胯跨 kuai侩哙块快筷蒯郐 kuan宽款 kuang况匡哐圹夼旷框狂眶矿筐诓诳邝 ',
+    'kui亏匮夔奎岿愧揆溃盔窥葵蒉隗馈馗魁 kun困坤捆昆 kuo廓扩括阔 la剌啦喇垃拉腊蜡辣 lai来莱赖 lan兰婪懒拦揽栏滥澜烂篮缆蓝览谰阑 lang廊朗榔浪狼琅莨蒗郎 lao佬劳唠姥捞涝潦烙牢老酪 le乐了仂叻肋 lei儡勒垒擂泪磊类累羸蕾诔镭雷 leng冷塄棱楞 ',
+    'li丽例俐俚俪傈利力励历厉厘吏呖哩坜李栗梨沥漓犁狸理璃痢砾礼离立篱粒苈荔莅莉蓠藜郦里隶鲤黎 lia俩 lian奁帘廉怜恋敛涟炼练联脸莲蔹连链镰 liang两亮凉墚晾梁粮粱良谅辆量 liao僚寥尥廖撂撩料燎疗聊蓼辽镣 lie冽列劣咧埒捩烈猎裂 ',
+    'lin临凛吝啉拎林淋琳磷蔺赁邻霖鳞 ling令伶凌另呤岭灵玲羚苓菱酃铃陵零领龄 liu六刘柳榴流溜琉留瘤硫馏 long咙垄垅拢窿笼聋茏陇隆龙 lou偻娄搂楼漏篓蒌陋髅 lu侣卢卤吕垆屡履庐录律戮捋掳撸旅氯滤潞炉率碌禄绿缕芦虏虑赂路铝陆露颅驴鲁鹿麓 luan乱卵孪峦挛滦脔 ',
+    'lun仑伦抡沦纶论轮 luo倮摞洛箩络罗荦萝落螺蠃裸逻锣骆骡 lve掠略 ma吗唛嘛妈玛码蚂马骂麻 mai买劢卖埋脉荬迈麦 man墁慢曼满漫瞒蔓蛮谩馒 mang忙氓盲芒茫莽邙 mao冒卯帽毛猫矛茂茅茆袤貌贸铆锚 me么 mei妹媒媚寐昧枚梅每没煤玫眉美莓酶镁霉 ',
+    'men们扪门闷 meng勐孟梦檬猛甍盟瞢萌蒙锰 mi冖咪密幂弥泌眯秘米糜芈蘼蜜觅谜谧迷醚靡 mian免冕勉娩棉眠绵缅面 miao喵妙庙描渺瞄秒苗藐 mie乜咩灭蔑 min悯抿敏民皿苠闽 ming冥名命明茗螟铭鸣 miu谬 mo墨寞抹摩摸摹末模沫漠磨膜茉莫蓦蘑谟陌魔默 ',
+    'mou侔哞某牟谋 mu亩仫募坶墓姆幕慕拇暮木母牡牧目睦穆苜 n嗯 na呐哪娜拿捺纳那钠 nai乃奈奶氖耐艿萘鼐 nan南男难 nang囊攮 nao呶垴孬恼挠淖脑闹 ne呢讷 nei内馁 nen嫩 neng能 ni伲你倪匿坭妮尼拟泥溺腻逆霓 nian埝年廿念拈捻撵碾蔫辗 ',
+    'niang娘酿 niao尿茑鸟 nie啮孽捏涅聂蘖镊镍陧 nin您 ning佞凝咛宁拧柠泞狞 niu扭牛纽钮 nong侬农哝弄浓脓 nu努女奴怒 nuan暖 nuo傩喏懦挪搦糯诺 nve疟虐 o哦 ou偶呕欧殴沤藕讴鸥 pa啪帕怕爬琶葩趴 pai俳哌徘拍排派湃牌蒎 ',
+    'pan判叛拚攀潘畔盘盼磐 pang乓庞旁耪胖 pao刨匏咆抛泡炮袍跑 pei佩呸培沛胚裴赔配陪 pen喷盆 peng堋彭抨捧朋棚澎烹砰硼碰篷膨蓬鹏 pi丕仳僻劈匹啤圮坯埤屁批披擗毗琵疲痞皮砒脾芘譬辟邳郫陴霹鼙 pian偏片篇谝骗 piao剽漂瓢票飘 pie丿撇瞥苤 ',
+    'pin品拼聘贫频 ping乒俜凭坪屏平瓶苹萍评 po叵坡婆泊泼破粕迫鄱颇魄 pou剖掊裒 pu仆匍圃扑普曝朴浦瀑脯莆菩葡蒲谱铺 qi七乞亓企俟其凄启器圻奇契妻岂崎弃戚旗期柒栖棋欺歧气汽沏泣淇漆畦砌祁祈脐芑芪萁萋葺蕲讫起迄骑齐 qia恰掐洽葜 ',
+    'qian乾仟佥倩凵前千堑嵌扦掮欠歉浅潜牵签芊芡茜谦谴迁遣钎钱钳铅阡黔 qiang呛墙强抢枪羌腔蔷 qiao乔侨俏劁峭巧悄撬敲桥橇瞧窍翘荞诮谯锹鞘 qie且切怯窃郄 qin亲侵勤吣寝揿擒沁琴禽秦芩芹钦 qing倾卿庆情擎晴氢氰清苘请轻青顷 qiong琼穷芎茕邛 ',
+    'qiu丘俅囚巯求泅球秋邱酋 qu劬区去取娶屈曲渠蕖蘧蛆诎趋趣躯驱龋 quan全券劝圈拳权泉犬痊荃诠醛颧 que却榷瘸确缺雀鹊 qun群裙 ran冉染然燃苒 rang嚷壤攘瓤让 rao扰绕荛饶 re惹热 ren人亻仁仞任刃壬妊忍纫荏葚认韧 reng仍扔 ri日 ',
+    'rong冗容戎溶熔绒茸荣蓉融 rou揉柔肉 ru乳儒入如孺汝茹蓐薷蠕褥辱 ruan软阮 rui瑞芮蕊蕤锐 run润闰 ruo偌弱若 sa仨卅撒洒萨 sai塞腮赛鳃 san三伞叁散 sang丧嗓搡桑 sao埽嫂扫搔骚 se啬涩瑟色 sen森 seng僧 ',
+    'sha傻刹厦唼啥杀沙煞砂纱莎 shai晒筛 shan删剡善埏山扇擅杉汕煽珊缮膳芟苫衫讪赡鄯闪陕 shang上伤商垧墒尚晌裳赏 shao劭勺哨少捎梢烧稍绍芍苕邵韶 she佘厍奢射慑摄涉社舌舍蛇设赊赦 shei谁 shen什伸呻哂娠婶审慎沈深渗甚申砷神绅肾莘诜谂身 ',
+    'sheng剩升圣声牲生甥盛省绳胜 shi世事仕似使侍势匙十史嗜噬埘士失始实室尸屎市师式弑恃拭拾施时是柿氏湿狮矢石示莳蓍虱蚀视誓识试诗谥适逝释食饰驶 shou兽受售守寿手扌授收瘦首 shu书倏叔塾墅孰属庶恕戍抒摅数暑曙术束枢树梳殊淑漱熟疏竖署舒菽蔬薯蜀赎输述黍鼠 ',
+    'shua刷耍 shuai帅摔甩衰 shuan拴栓 shuang双爽霜 shui水睡税 shun吮瞬舜顺 shuo搠朔烁硕蒴说 si丝兕厮厶司咝嗣嘶四寺巳思撕斯死私肆饲 song凇宋怂松耸菘讼诵送颂 sou叟嗽搜擞艘薮 su俗僳塑夙宿溯粟素肃苏蔌诉谡速酥 suan算蒜酸 ',
+    'sui岁碎祟穗绥荽虽谇遂隋随隧髓 sun孙损笋荪 suo唆唢所梭琐索缩蓑锁 ta他塌塔她它拓挞獭踏蹋 tai台太态抬汰泰胎苔薹邰酞 tan叹坍坛坦探摊檀毯滩潭炭痰瘫碳袒谈谭贪郯 tang倘傥唐堂塘搪棠汤淌烫糖膛趟躺 tao啕套掏桃涛淘滔绦萄讨逃陶鼗 te忒特 ',
+    'teng疼腾藤誊 ti体倜剃剔啼嚏屉惕提替梯涕荑踢蹄锑题 tian填天恬掭添甜田腆舔 tiao佻挑条眺跳迢 tie帖萜贴铁 ting亭停厅听庭廷挺汀烃艇莛葶 tong仝佟僮同彤捅桐桶痛瞳童筒统茼通酮铜 tou亠偷头投透 tu兔凸吐图土堍屠徒涂秃突荼菟途 tuan团抟湍 ',
+    'tui推腿蜕褪退颓 tun吞屯氽臀 tuo乇佗唾坨妥托拖椭脱陀驮驼鸵 wa佤哇娃挖洼瓦蛙袜 wai外歪 wan万丸剜婉完宛弯惋挽晚湾烷玩皖碗腕芄菀豌顽 wang亡妄往忘旺望枉汪王网罔 wei为伟伪位偎卫危味唯喂围圩委威尉尾巍微惟慰未桅渭潍畏纬维胃苇萎葳蔚薇诿谓违隈韦魏 ',
+    'wen刎吻文温瘟稳紊纹蚊问闻 weng嗡瓮翁蓊蕹 wo倭卧我挝握斡沃涡窝莴蜗 wu乌五仵伍侮兀务勿午吴吾呜唔圬坞屋巫悟戊捂无晤梧武毋污物舞芜芴诬误邬钨阢雾 xi习僖兮吸唏喜嘻夕奚媳希席息悉惜戏昔晰析檄汐洗溪烯熄熙牺犀矽硒稀系细膝菥葸蓰袭西郗铣锡隙隰 ',
+    'xia下侠匣吓夏峡暇狭瞎虾辖霞 xian仙先冼县咸嫌宪弦掀显涎献现纤线羡腺舷苋莶藓衔贤锨闲限险陷馅鲜 xiang乡享像厢向响巷想橡湘相祥箱翔芗葙襄详象镶项香 xiao哓哮啸嚣孝宵小效晓校消淆硝笑肖萧销霄 xie些亵偕写勰协卸屑懈挟携撷斜械楔歇泄泻燮胁薤蝎蟹谐谢邪鞋 ',
+    'xin信囟心忻新欣芯薪衅辛锌馨 xing兴刑型姓幸形性惺擤星杏猩腥荇荥行邢醒陉 xiong兄凶匈汹熊胸雄 xiu休修咻嗅朽秀绣羞袖锈 xu勖叙吁嘘墟婿序徐恤戌旭絮绪续蓄蓿虚许诩酗需须 xuan儇喧宣悬揎旋炫玄癣眩绚萱谖轩选 xue削学穴薛血谑雪靴 ',
+    'xun勋埙寻巡巽循旬殉汛熏荀荨蕈薰训讯询迅逊驯 ya丫亚伢压吖呀哑垭崖押揠涯牙芽蚜衙讶轧雅鸦鸭 yan严俨偃兖厌厣咽唁堰奄宴岩延彦掩沿淹演炎烟焉焰燕盐眼研砚艳芫菸蜒衍言讠谚谳赝郾鄢阉阎雁颜验 yang仰佯养央扬杨样殃氧洋漾疡痒秧羊阳鸯 ',
+    'yao吆咬夭妖姚尧摇爻瑶窑耀腰舀药要谣遥邀钥 ye业也冶叶噎夜掖揶曳椰液爷耶腋谒邺野靥页 yi一义乙亦亿以仪伊佚佾依倚刈劓医呓咦咿圯埸壹夷奕姨宜屹已异弈弋彝役忆意懿抑挹揖易椅毅沂溢疑疫益矣移绎翌翼肄胰臆艺苡薏蚁衣裔议译诒诣谊逸遗邑铱颐 ',
+    'yin印吟吲因垠堙姻寅尹廴引殷淫胤茚茵荫鄞银阴隐音饮 ying嘤婴嬴应影撄映樱盈硬缨英茔荧莹莺萤营萦蓥蝇赢迎郢颖鹰 yo哟 yong佣俑勇咏墉壅庸恿拥永泳涌用痈臃蛹踊雍 you优佑侑卣又友右呦尢尤幼幽忧悠攸有油游犹由莜莠莸诱邮酉釉铀 ',
+    'yu与予于伛余俞俣喻域娱宇寓屿峪御愈愉愚揄榆欲毓浴淤渔渝煜狱玉盂禹禺羽育舆芋萸蓣虞裕誉语谀谕豫迂逾遇郁隅雨预驭鱼 yuan元冤原员园圆垣垸塬怨愿掾援渊源猿缘苑袁辕远院鸳 yue岳悦曰月粤约越跃阅龠 yun云允匀孕晕耘芸蕴运郓郧酝陨韵 za匝咂咋拶杂砸 ',
+    'zai再哉在宰栽灾载 zan咱攒暂赞 zang奘脏葬赃 zao凿唣噪早枣澡灶燥皂糟藻蚤躁造遭 ze仄则啧择泽责赜 zei贼 zen怎谮 zeng增憎赠 zha乍吒咤哳喳扎揸札柞栅榨渣炸眨诈铡闸 zhai债宅寨摘斋窄 zhan占展崭战搌斩栈毡沾湛盏瞻站粘绽蘸詹谵 ',
+    'zhang丈仉仗帐张彰掌杖樟涨漳瘴章胀账鄣长障 zhao兆召啁找招昭沼照爪罩肇诏赵 zhe哲折摺浙着者著蔗蛰谪辙这遮锗 zhen侦圳振斟枕珍甄疹真砧臻蓁诊贞针镇阵震 zheng争帧征怔拯挣政整正狰症睁蒸证诤郑 ',
+    'zhi之侄值制卮只吱址埴峙帜志执指挚掷摭支旨智枝植止殖汁治滞炙痔直知秩稚窒纸织置职肢脂至致芝芷蜘质趾郅陟 zhong中仲众冢忠盅种终肿衷重钟 zhou周咒宙州帚昼洲皱粥肘舟荮诌轴骤 zhu丶主伫住侏助嘱拄朱柱株注烛煮猪珠瞩祝竹筑苎茱蛀蛛诛诸贮逐邾铸驻 zhua抓 ',
+    'zhuai拽 zhuan专啭撰砖篆赚转 zhuang壮妆庄撞桩状装 zhui坠缀赘追锥 zhun准谆 zhuo倬卓啄拙捉擢桌浊灼茁诼酌 zi仔兹咨姿子字孜淄渍滋滓籽紫自谘资龇 zong偬宗总棕粽纵综踪鬃 zou奏揍诹走邹鄹陬 zu俎卒族祖租组诅足阻 zuan攥纂钻 ',
+    'zui嘴最罪蕞醉 zun尊撙遵 zuo佐作做唑坐左座昨琢阼',
+  ].join('');
+  var emojiPinyinMap = null;
+  var CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+
+  function emojiPinyinChars() {
+    if (emojiPinyinMap) return emojiPinyinMap;
+    emojiPinyinMap = Object.create(null);
+    EMOJI_PINYIN_TABLE.split(' ').forEach(function (entry) {
+      var m = /^[a-z]+/.exec(entry);
+      if (!m) return;
+      var chars = entry.slice(m[0].length);
+      for (var i = 0; i < chars.length; i++) {
+        if (!emojiPinyinMap[chars[i]]) emojiPinyinMap[chars[i]] = m[0];
+      }
+    });
+    return emojiPinyinMap;
+  }
+
+  /*
+   * 文本的拼音：{ full: 全拼串, initials: 首字母串 }，小写。字母数字原样保留，其余字符（标点、未收录的汉字、
+   * Emoji）作为分隔（连续的只记一个空格），避免跨词误配。
+   */
+  function emojiPinyin(text) {
+    var map = emojiPinyinChars();
+    var full = '';
+    var initials = '';
+    var s = String(text || '').toLowerCase();
+    for (var i = 0; i < s.length; i++) {
+      var ch = s[i];
+      var py = map[ch];
+      if (py) { full += py; initials += py[0]; }
+      else if (/[a-z0-9]/.test(ch)) { full += ch; initials += ch; }
+      else if (!/[\s'_-]/.test(ch) && full.slice(-1) !== ' ') { full += ' '; initials += ' '; }
+    }
+    return { full: full, initials: initials };
+  }
+
+  // 搜索词规范化：小写、去声调（ü 记作 v）、去掉空格与隔音符
+  function normalizeEmojiQuery(query) {
+    var q = String(query || '').trim().toLowerCase();
+    if (typeof q.normalize === 'function') q = q.normalize('NFD').replace(/u\u0308/g, 'v').replace(/[\u0300-\u036f]/g, '');
+    return { raw: q, compact: q.replace(/[\s'’_-]+/g, '') };
+  }
+
+  /*
+   * 一个 Emoji 与搜索词的匹配度：0 完全相等、1 前缀、2 包含、-1 不匹配。
+   * fields：中文名、英文 key、别名等字符串；只有 ASCII 搜索词才按拼音（全拼、首字母）匹配含汉字的字段。
+   */
+  function emojiMatchRank(fields, query) {
+    var q = typeof query === 'string' ? normalizeEmojiQuery(query) : query;
+    if (!q || !q.raw) return 0;
+    var ascii = /^[a-z0-9]+$/.test(q.compact);
+    var best = -1;
+    var consider = function (text, needle) {
+      if (!text || !needle) return;
+      var at = text.indexOf(needle);
+      if (at === -1) return;
+      var rank = text === needle ? 0 : at === 0 ? 1 : 2;
+      if (best === -1 || rank < best) best = rank;
+    };
+    (fields || []).forEach(function (f) {
+      if (f == null || f === '') return;
+      var text = String(f).toLowerCase();
+      consider(text, q.raw);
+      if (ascii) {
+        consider(text.replace(/[\s_-]+/g, ''), q.compact);
+        if (CJK_RE.test(text)) {
+          var py = emojiPinyin(text);
+          consider(py.full.replace(/ /g, ''), q.compact);
+          consider(py.initials.replace(/ /g, ''), q.compact);
+        }
+      }
+    });
+    return best;
+  }
+
+  /*
+   * 过滤并排序 Emoji：entries 为任意对象，fieldsOf(entry) 返回参与匹配的字符串数组。
+   * 按匹配度（相等、前缀、包含）分档，同档内保持原有顺序；搜索词为空时原样返回。
+   */
+  function searchEmojis(entries, query, fieldsOf) {
+    var list = Array.isArray(entries) ? entries : [];
+    var q = normalizeEmojiQuery(query);
+    if (!q.raw) return list.slice();
+    var ranked = [];
+    list.forEach(function (entry, i) {
+      var rank = emojiMatchRank(fieldsOf(entry), q);
+      if (rank !== -1) ranked.push({ entry: entry, rank: rank, i: i });
+    });
+    ranked.sort(function (a, b) { return a.rank - b.rank || a.i - b.i; });
+    return ranked.map(function (r) { return r.entry; });
+  }
+
   function recentId(packId, itemId) {
     return String(packId) + ':' + String(itemId);
   }
@@ -5369,6 +5519,10 @@ var SHL = (function () {
     packsForConfig: packsForConfig,
     shouldApplySync: shouldApplySync,
     searchItems: searchItems,
+    emojiPinyin: emojiPinyin,
+    normalizeEmojiQuery: normalizeEmojiQuery,
+    emojiMatchRank: emojiMatchRank,
+    searchEmojis: searchEmojis,
     recentId: recentId,
     recentEntryId: recentEntryId,
     nativeRecent: nativeRecent,
