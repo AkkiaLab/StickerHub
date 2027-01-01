@@ -5242,3 +5242,218 @@ test('findNativeAddButton only returns the single native ＋ outside StickerHub 
   assert.equal(SHL.findNativeAddButton(null), null);
   assert.equal(SHL.NATIVE_ADD_FAVORITE_SEL, '.customized-sticker-item.add-sticker-btn');
 });
+
+// ---- AKKIA-868 Emoji 页：原生 Emoji、后端 Emoji 包、分区、插入回退链、最近使用编解码（以下数据均为虚构）
+function fakeEmojis() {
+  return {
+    OK: { key: 'OK', text: 'OK', imageKey: 'emoji_ok_v2.png', isDeleted: false, skinKeys: [] },
+    THUMBSUP: { key: 'THUMBSUP', text: '赞', imageKey: 'emoji_thumbsup_v2.png', isDeleted: false, skinKeys: ['LightThumbsup'] },
+    LightThumbsup: { key: 'LightThumbsup', text: '赞', imageKey: 'emoji_lightthumbsup_v2.png', isDeleted: false, skinKeys: [] },
+    FACEPALM: { key: 'FACEPALM', text: '捂脸', imageKey: 'emoji_facepalm.png', isDeleted: false, skinKeys: [] },
+    GONE: { key: 'GONE', text: '下线', imageKey: 'emoji_gone.png', isDeleted: true, skinKeys: [] },
+    BAD: { key: 'BAD', text: '坏图', imageKey: '../x.png', isDeleted: false, skinKeys: [] },
+  };
+}
+
+test('emojiRecord validates key and image key and skips deleted emojis', () => {
+  assert.deepEqual(SHL.emojiRecord({ key: 'OK', text: ' O  K ', imageKey: 'emoji_ok.png' }), { key: 'OK', text: 'O K', imageKey: 'emoji_ok.png' });
+  assert.deepEqual(SHL.emojiRecord({ key: 'X1', imageKey: 'v3_fake' }), { key: 'X1', text: 'X1', imageKey: 'v3_fake' });
+  assert.equal(SHL.emojiRecord({ key: 'A', imageKey: 'a.png', isDeleted: true }), null);
+  assert.equal(SHL.emojiRecord({ key: 'a b', imageKey: 'a.png' }), null);
+  assert.equal(SHL.emojiRecord({ key: 'A', imageKey: 'a/../b' }), null);
+  assert.equal(SHL.emojiRecord(null), null);
+});
+
+test('nativeEmojiSet keeps native order, drops unknown keys and reads frequent list', () => {
+  const emojis = fakeEmojis();
+  const set = SHL.nativeEmojiSet(
+    [{ type: 1, title: '默认表情', keys: ['OK', 'THUMBSUP', 'GONE', 'MISSING', 'BAD', 'FACEPALM', 'OK'], emojis }],
+    { keys: ['FACEPALM', 'NOPE'], emojis },
+  );
+  assert.deepEqual(set.groups, [{ title: '默认表情', keys: ['OK', 'THUMBSUP', 'FACEPALM'] }]);
+  assert.deepEqual(set.frequent, ['FACEPALM']);
+  assert.equal(set.emojis.THUMBSUP.text, '赞');
+  assert.equal(set.source, 'panel');
+  assert.equal(SHL.nativeEmojiSet([], null), null);
+  assert.equal(SHL.nativeEmojiSet([{ title: 'x', keys: ['NOPE'], emojis: {} }], null), null);
+  // 本机缓存往返
+  const restored = SHL.restoreNativeEmojiSet(JSON.parse(JSON.stringify(set)));
+  assert.deepEqual(restored.groups, set.groups);
+  assert.deepEqual(restored.frequent, ['FACEPALM']);
+  assert.equal(SHL.restoreNativeEmojiSet({ groups: 'x' }), null);
+});
+
+test('nativeEmojiFromSdk drops deleted emojis and skin variants, keeps map order', () => {
+  const set = SHL.nativeEmojiFromSdk({ contextId: 'c', data: { emojis: fakeEmojis(), version: 5 } });
+  assert.deepEqual(set.groups, [{ title: '飞书表情', keys: ['OK', 'THUMBSUP', 'FACEPALM'] }]);
+  assert.equal(set.source, 'sdk');
+  assert.deepEqual(SHL.nativeEmojiFromSdk({ emojis: { OK: fakeEmojis().OK } }).groups[0].keys, ['OK']);
+  assert.equal(SHL.nativeEmojiFromSdk({ data: {} }), null);
+  assert.equal(SHL.nativeEmojiFromSdk(null), null);
+});
+
+// 虚构的 Fiber 树：弹层组件（类组件，addEmoji + props.editor）> 面板宿主 > 分组 hooks / 最常使用 hooks
+function fakeEmojiTree(opts) {
+  const o = opts || {};
+  const calls = [];
+  const editor = { execCommand(name, data) { calls.push(['execCommand', name, data]); return o.execResult; } };
+  const owner = {
+    props: { editor, onEmojiClick(e, t, k, l) { calls.push(['onEmojiClick', t, k, l]); } },
+    addEmoji(t, k, l) { calls.push(['addEmoji', t, k, l, this === owner]); if (o.addThrows) throw new Error('x'); },
+  };
+  const emojis = fakeEmojis();
+  const hook = (value, next) => ({ memoizedState: value, next: next || null });
+  const groupsFiber = { tag: 0, memoizedProps: {}, memoizedState: hook(0, hook([{ type: 1, title: '默认表情', keys: ['OK', 'FACEPALM'], emojis }])) };
+  const frequentFiber = { tag: 0, memoizedProps: {}, memoizedState: hook([{ keys: ['FACEPALM'], emojis }, () => {}]) };
+  groupsFiber.sibling = frequentFiber;
+  const host = { tag: 5, memoizedProps: {}, child: groupsFiber };
+  const popup = { tag: 1, stateNode: owner, memoizedProps: owner.props };
+  const mid = { tag: 0, memoizedProps: {} };
+  return { host, path: [popup, mid, host], calls, editor, owner };
+}
+
+test('findNativeEmojiData finds groups, frequent list and the inserter without calling anything', () => {
+  const t = fakeEmojiTree();
+  const found = SHL.findNativeEmojiData(t.host, { path: t.path });
+  assert.equal(found.groups[0].title, '默认表情');
+  assert.deepEqual(found.frequent.keys, ['FACEPALM']);
+  assert.equal(found.inserter.owner, t.owner);
+  assert.equal(found.inserter.editor, t.editor);
+  assert.equal(typeof found.inserter.onEmojiClick, 'function');
+  assert.deepEqual(t.calls, []);
+  const set = SHL.nativeEmojiSet(found.groups, found.frequent);
+  assert.deepEqual(set.groups[0].keys, ['OK', 'FACEPALM']);
+  assert.deepEqual(SHL.findNativeEmojiData(null), { groups: null, frequent: null, inserter: null });
+  assert.equal(SHL.findNativeEmojiData(t.host, { path: [t.host] }).inserter, null);
+});
+
+test('insertEmoji tries addEmoji, then execCommand, then onEmojiClick', () => {
+  const emoji = { key: 'FACEPALM', text: '捂脸' };
+  let t = fakeEmojiTree();
+  let ins = SHL.findNativeEmojiData(t.host, { path: t.path }).inserter;
+  assert.equal(SHL.insertEmoji(ins, emoji), 'addEmoji');
+  assert.deepEqual(t.calls, [['addEmoji', '[捂脸]', 'FACEPALM', 'FACEPALM', true]]);
+
+  t = fakeEmojiTree({ addThrows: true });
+  ins = SHL.findNativeEmojiData(t.host, { path: t.path }).inserter;
+  assert.equal(SHL.insertEmoji(ins, emoji), 'execCommand');
+  assert.deepEqual(t.calls[1], ['execCommand', 'emoji', { text: '[捂脸]', key: 'FACEPALM', larkEmojiKey: 'FACEPALM' }]);
+
+  t = fakeEmojiTree({ addThrows: true, execResult: false });
+  ins = SHL.findNativeEmojiData(t.host, { path: t.path }).inserter;
+  assert.equal(SHL.insertEmoji(ins, emoji), 'onEmojiClick');
+  assert.deepEqual(t.calls[2], ['onEmojiClick', '[捂脸]', 'FACEPALM', 'FACEPALM']);
+
+  assert.equal(SHL.insertEmoji({ addEmoji: null, editor: null, onEmojiClick: null }, emoji), '');
+  assert.equal(SHL.insertEmoji(null, emoji), '');
+  assert.equal(SHL.insertEmoji(ins, { key: 'bad key', text: 'x' }), '');
+  // 没有名称时用 key
+  t = fakeEmojiTree();
+  ins = SHL.findNativeEmojiData(t.host, { path: t.path }).inserter;
+  SHL.insertEmoji(ins, { key: '7000000000000000001' });
+  assert.equal(t.calls[0][1], '[7000000000000000001]');
+});
+
+test('emoji image sources are limited to the native channel and our own signed media URLs', () => {
+  assert.equal(SHL.nativeEmojiSrc('emoji_ok_v2.png'), 'native-resource://sdk/image?key=emoji_ok_v2.png');
+  assert.equal(SHL.nativeEmojiSrc('../x'), '');
+  const server = 'https://sticker.example.com';
+  const good = server + '/api/emoji-media/12?u=3&exp=1700000000&sig=abcdef0123';
+  assert.equal(SHL.emojiMediaUrl(good, server + '/'), good);
+  assert.equal(SHL.emojiMediaUrl('https://evil.example.com/api/emoji-media/12?sig=a', server), '');
+  assert.equal(SHL.emojiMediaUrl(server + '/api/media/12?sig=a', server), '');
+  assert.equal(SHL.emojiMediaUrl(server + '/api/emoji-media/12/../x', server), '');
+  assert.equal(SHL.emojiMediaUrl(good, ''), '');
+});
+
+function fakeEmojiPacks(server) {
+  return {
+    version: 1, revision: 5,
+    packs: [
+      {
+        id: 'fake-cats', name: '猫猫', groups: [{ id: 'cats', name: '猫猫日常' }],
+        items: [
+          { key: '7000000000000000001', label: '猫猫点头', group: 'cats', url: server + '/api/emoji-media/1?u=1&exp=2&sig=ab' },
+          { key: '7000000000000000002', label: '猫猫摇头', group: 'cats', url: 'https://evil.example.com/x.png' },
+          { key: 'bad key', label: 'x', url: server + '/api/emoji-media/3?u=1&exp=2&sig=ab' },
+          { key: 'FACEPALM', label: '猫猫捂脸', url: server + '/api/emoji-media/4?u=1&exp=2&sig=ab' },
+        ],
+      },
+      { id: 'empty', name: '空包', items: [] },
+      { id: '../bad', name: 'x', items: [{ key: 'A', url: server + '/api/emoji-media/5?u=1&exp=2&sig=ab' }] },
+    ],
+  };
+}
+
+test('parseEmojiPacks keeps valid items with our own image URLs', () => {
+  const server = 'https://sticker.example.com';
+  const packs = SHL.parseEmojiPacks(fakeEmojiPacks(server), server);
+  assert.equal(packs.length, 1);
+  assert.deepEqual(packs[0].items.map((i) => [i.key, i.text, i.group]), [
+    ['7000000000000000001', '猫猫点头', 'cats'],
+    ['FACEPALM', '猫猫捂脸', ''],
+  ]);
+  assert.deepEqual(packs[0].groups, { cats: '猫猫日常' });
+  assert.equal(SHL.parseEmojiPacks({}, server), null);
+});
+
+test('buildEmojiSections orders recent, native groups and packs, and searches across both', () => {
+  const server = 'https://sticker.example.com';
+  const emojis = fakeEmojis();
+  const native = SHL.nativeEmojiSet([{ title: '默认表情', keys: ['OK', 'THUMBSUP', 'FACEPALM'], emojis }], null);
+  const packs = SHL.parseEmojiPacks(fakeEmojiPacks(server), server);
+  const sections = SHL.buildEmojiSections({ recent: ['7000000000000000001', 'UNKNOWN', 'OK'], native, packs, query: '' });
+  assert.deepEqual(sections.map((s) => [s.key, s.kind, s.entries.length]), [
+    ['e-recent', 'emoji-recent', 2],
+    ['e-native:0', 'emoji-native', 3],
+    ['e-pack:fake-cats', 'emoji-pack', 2],
+  ]);
+  assert.deepEqual(sections[0].entries.map((e) => [e.key, e.source]), [['7000000000000000001', 'pack'], ['OK', 'native']]);
+  assert.equal(sections[1].entries[0].src, 'native-resource://sdk/image?key=emoji_ok_v2.png');
+  assert.equal(sections[2].cover, sections[2].entries[0].src);
+  // 同一 key 在原生与后端包里都有时，最近使用按原生显示
+  const recent = SHL.buildEmojiSections({ recent: ['FACEPALM'], native, packs })[0].entries;
+  assert.deepEqual(recent.map((e) => [e.text, e.source]), [['捂脸', 'native']]);
+  // 搜索：中文、拼音首字母、英文 key；同一 key 只出现一次
+  const search = (q) => SHL.buildEmojiSections({ native, packs, query: q })[0].entries.map((e) => e.key);
+  assert.deepEqual(search('wl'), ['FACEPALM']);
+  assert.deepEqual(search('猫猫'), ['7000000000000000001']);
+  assert.deepEqual(search('mmdt'), ['7000000000000000001']);
+  assert.deepEqual(search('thumbs'), ['THUMBSUP']);
+  // 读不到原生 Emoji 时保留一个标记为不可用的分区
+  const none = SHL.buildEmojiSections({ recent: [], native: null, packs: [] });
+  assert.deepEqual(none.map((s) => [s.key, Boolean(s.unavailable)]), [['e-recent', false], ['e-native:none', true]]);
+});
+
+test('emoji recents reuse the recent store with their own codec and endpoint', () => {
+  const codec = SHL.EMOJI_RECENT_CODEC;
+  let store = SHL.recordRecentOp(null, { op: 'use', entry: 'OK' }, 'fp1', 1000, codec);
+  store = SHL.recordRecentOp(store, { op: 'use', entry: 'FACEPALM' }, 'fp1', 2000, codec);
+  store = SHL.recordRecentOp(store, { op: 'use', entry: '1:2' }, 'fp1', 3000, codec);
+  store = SHL.recordRecentOp(store, { op: 'pack', id: 'pack:1' }, 'fp1', 4000, codec);
+  assert.deepEqual(SHL.recentView(store, 'fp1'), ['FACEPALM', 'OK']);
+  store = SHL.recordRecentOp(store, { op: 'remove', id: 'OK' }, 'fp1', 5000, codec);
+  assert.deepEqual(SHL.recentView(store, 'fp1'), ['FACEPALM']);
+  const migrated = SHL.migrateRecentStore(JSON.parse(JSON.stringify(store)), codec);
+  assert.deepEqual(SHL.recentView(migrated, 'fp1'), ['FACEPALM']);
+  assert.equal(codec.url('https://sticker.example.com/'), 'https://sticker.example.com/api/sync/recent-emoji');
+});
+
+test('emoji recent sync posts to the emoji endpoint and adopts the server list', async () => {
+  const requests = [];
+  let store = SHL.recordRecentOp(null, { op: 'use', entry: 'FACEPALM' }, 'fp1', 1000, SHL.EMOJI_RECENT_CODEC);
+  const sync = SHL.createRecentSync({
+    codec: SHL.EMOJI_RECENT_CODEC,
+    fetch: async (url, init) => {
+      requests.push([url, init.method, init.body && JSON.parse(init.body)]);
+      return { ok: true, status: 200, json: async () => ({ account: '7', items: [{ id: 'FACEPALM', used_at: 1000 }, { id: 'OK', used_at: 900 }, { id: 'native:x', used_at: 1 }] }) };
+    },
+    now: () => 5000,
+    context: () => ({ server: 'https://sticker.example.com', fp: 'fp1', token: 'shst_fake' }),
+    getStore: () => store,
+    setStore: (s) => { store = s; },
+  });
+  assert.equal(await sync.sync(), 'ok');
+  assert.deepEqual(requests[0], ['https://sticker.example.com/api/sync/recent-emoji', 'POST', { used: [{ id: 'FACEPALM', used_at: 1000 }], removed: [] }]);
+  assert.deepEqual(SHL.recentView(store, 'fp1'), ['FACEPALM', 'OK']);
+});
