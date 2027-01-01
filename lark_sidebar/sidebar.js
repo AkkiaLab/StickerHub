@@ -669,6 +669,8 @@ var SHL = (function () {
     'chrome-untrusted', 'devtools', 'ws', 'wss', 'ftp', 'mailto', 'tel', 'sms', 'intent', 'jar',
   ];
   var LEARNED_SCHEMES_MAX = 4;
+  // 借用地址只在内存使用，长度上限放宽（飞书地址可能带较长的播放 / 解密参数）
+  var CAPTURE_SRC_MAX = 16384;
 
   // 地址的协议名（小写）；不是合法协议前缀时返回空串
   function imageScheme(src) {
@@ -693,7 +695,7 @@ var SHL = (function () {
   // 可以借用 / 缓存的格子图片地址：blob: 与 http(s)，以及本次会话从飞书贴纸 <img> 学到的协议
   function nativeCaptureSrc(src, schemes) {
     var s = typeof src === 'string' ? src.trim() : '';
-    if (!s || s.length > PREVIEW_MAX) return '';
+    if (!s || s.length > CAPTURE_SRC_MAX) return '';
     if (/^(https?:|blob:)/i.test(s)) return s;
     var scheme = learnableScheme(s);
     return scheme && Array.isArray(schemes) && schemes.indexOf(scheme) !== -1 ? s : '';
@@ -4489,19 +4491,25 @@ var SHL = (function () {
     });
   }
 
-  // 诊断用的只读拷贝：只读自身数据属性（不触发 getter），限深度与条数，函数只记为 '[function]'
-  function plainCopy(value, depth) {
+  // 诊断用的只读拷贝：原样保留字符串、数组与字段（不截断，总量由上传上限约束）；只读自身数据属性（不触发 getter），
+  // 函数记为 '[function]'，循环引用记为 '[cycle]'，超过 8 层记为 '[depth]'
+  function plainCopy(value, depth, seen) {
     var d = depth || 0;
-    if (value === null || typeof value !== 'object') {
-      if (typeof value === 'function') return '[function]';
-      return typeof value === 'string' ? value.slice(0, 2000) : value;
+    if (value === null || typeof value !== 'object') return typeof value === 'function' ? '[function]' : value;
+    var stack = seen || [];
+    if (stack.indexOf(value) !== -1) return '[cycle]';
+    if (d >= 8) return '[depth]';
+    stack.push(value);
+    var out;
+    if (Array.isArray(value)) {
+      out = value.map(function (v) { return plainCopy(v, d + 1, stack); });
+    } else {
+      out = {};
+      var keys;
+      try { keys = Object.keys(value); } catch (e) { stack.pop(); return '[unreadable]'; }
+      keys.forEach(function (k) { out[k] = plainCopy(dataProp(value, k), d + 1, stack); });
     }
-    if (d >= 5) return '[depth]';
-    if (Array.isArray(value)) return value.slice(0, 20).map(function (v) { return plainCopy(v, d + 1); });
-    var out = {};
-    var keys;
-    try { keys = Object.keys(value).slice(0, 40); } catch (e) { return '[unreadable]'; }
-    keys.forEach(function (k) { out[k] = plainCopy(dataProp(value, k), d + 1); });
+    stack.pop();
     return out;
   }
 
@@ -5866,16 +5874,20 @@ function stickerhubLarkBoot(win, doc, config) {
     var own = [att && att.root, root.overlay, root.bar].filter(Boolean);
     var list = Array.prototype.filter.call(cells, function (n) { return !SHL.isOwnTarget(n, own); }).slice(-CHAT_HARVEST_MAX);
     var imgs = list.map(function (n) { try { return n.querySelector('img'); } catch (e) { return null; } });
-    var sig = list.length + '|' + imgs.map(function (i) {
-      return i ? (i.complete && i.naturalWidth ? 1 : 0) + ':' + String(i.currentSrc || i.src || '') : '-';
+    // key 每轮都重新判定（Fiber 两侧可能在下一次提交才一致，地址不变也要能从「跳过」恢复到借用），
+    // 判定结果计入签名：地址、加载状态与 key 都没变时才跳过
+    var keys = list.map(function (cell) {
+      try { return SHL.chatCellKey(cell); } catch (e) { return ''; }
+    });
+    var sig = list.length + '|' + imgs.map(function (i, n) {
+      return keys[n] + '=' + (i ? (i.complete && i.naturalWidth ? 1 : 0) + ':' + String(i.currentSrc || i.src || '') : '-');
     }).join('\n');
     if (sig === harvest.chatSig) return;
     harvest.chatSig = sig;
     harvest.chatCells = list.length;
     var keyed = 0;
     list.forEach(function (cell, i) {
-      var key = '';
-      try { key = SHL.chatCellKey(cell); } catch (e) { key = ''; }
+      var key = keys[i];
       if (!key) return;
       keyed++;
       var anim = SHL.nativeCellAnimHint(SHL.classOf(cell));

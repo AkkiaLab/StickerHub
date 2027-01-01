@@ -4827,20 +4827,31 @@ test('GIF source diagnostics report raw image addresses, scheme names and keys (
   assert.deepEqual(SHL.gifDataProbe(null), { smallUrl: [], image: [] });
 });
 
-test('plainCopy reads own data properties only, with depth and size limits', () => {
+test('plainCopy keeps strings, arrays and fields whole, reads own data properties only and survives cycles', () => {
   let called = false;
-  const src = { a: 1, s: 'x', f() {}, nested: { crypto: { type: 1, key: 'fictional' } } };
+  const longUrl = 'lark-fictional://resource/img_v3_fictional?' + 'p'.repeat(2000) + '&play=loop';
+  const src = { a: 1, s: longUrl, f() {}, nested: { crypto: { type: 1, key: 'fictional' } } };
   Object.defineProperty(src, 'g', { enumerable: true, get() { called = true; return 'secret'; } });
+  for (let i = 0; i < 60; i++) src['k' + i] = i;
+  src.list = Array.from({ length: 50 }, (_, i) => i);
+  src.self = src;
   const out = SHL.plainCopy(src);
   assert.equal(called, false);
   assert.equal(out.g, undefined);
   assert.equal(out.f, '[function]');
+  assert.equal(out.s, longUrl); // 不截断，末尾参数保留
+  assert.ok(out.s.endsWith('&play=loop'));
+  assert.equal(out.k59, 59); // 第 41 个以后的字段照常保留
+  assert.equal(out.list.length, 50); // 第 21 项以后照常保留
   assert.deepEqual(out.nested, { crypto: { type: 1, key: 'fictional' } });
+  assert.equal(out.self, '[cycle]');
   let deep = {};
   const top = deep;
-  for (let i = 0; i < 8; i++) { deep.n = {}; deep = deep.n; }
-  assert.equal(SHL.plainCopy(top).n.n.n.n.n, '[depth]');
-  assert.equal(SHL.plainCopy(Array.from({ length: 50 }, (_, i) => i)).length, 20);
+  for (let i = 0; i < 12; i++) { deep.n = {}; deep = deep.n; }
+  assert.equal(SHL.plainCopy(top).n.n.n.n.n.n.n.n, '[depth]');
+  // 经本机上传载荷后仍完整（只去掉登录凭据）
+  const body = SHL.buildDiagnosticUpload({ report: { stickerPanel: { gif: { data: { image: [out.s] } } } }, secrets: [] }).body;
+  assert.equal(body.diagnostics.stickerPanel.gif.data.image[0], longUrl);
 });
 
 test('image schemes: only schemes seen on loaded Feishu stickers are allowed, script and local schemes never', () => {
@@ -4862,7 +4873,10 @@ test('image schemes: only schemes seen on loaded Feishu stickers are allowed, sc
   assert.equal(SHL.nativeCaptureSrc('other-fictional://res/k', ['lark-fictional']), '');
   assert.equal(SHL.nativeCaptureSrc(' lark-fictional://res/k ', ['lark-fictional']), 'lark-fictional://res/k');
   assert.equal(SHL.nativeCaptureSrc('javascript:alert(1)', ['javascript']), '');
-  assert.equal(SHL.nativeCaptureSrc('lark-fictional://' + 'x'.repeat(3000), ['lark-fictional']), '');
+  // 长地址（带播放 / 解密参数）照常借用，超过上限才丢弃
+  const longSrc = 'lark-fictional://' + 'x'.repeat(3000) + '&play=loop';
+  assert.equal(SHL.nativeCaptureSrc(longSrc, ['lark-fictional']), longSrc);
+  assert.equal(SHL.nativeCaptureSrc('lark-fictional://' + 'x'.repeat(17000), ['lark-fictional']), '');
 });
 
 test('isAnimatedImage tells animated GIF, WebP and APNG from still images by their headers', () => {

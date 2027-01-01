@@ -48,6 +48,8 @@ ALLOWED_DIAGNOSTIC_SECTIONS = frozenset(
 )
 # 诊断中最长的合法字符串是 CSP <meta> 原文（侧边栏截断到 2000）
 MAX_DIAGNOSTIC_STRING = 2000
+# 原样保留字符串的分区：stickerPanel 里是排查用的完整图片地址与原生数据字段（总量仍受单条上限约束）
+UNTRUNCATED_DIAGNOSTIC_SECTIONS = frozenset({"stickerPanel"})
 MAX_DIAGNOSTICS_PER_USER = 20
 DIAGNOSTIC_RETENTION_SECONDS = 7 * 24 * 3600
 DIAGNOSTIC_CODE_LENGTH = 8
@@ -74,15 +76,30 @@ def redact_text(text: str, secrets: list[str] | None = None) -> str:
     return out
 
 
-def redact_value(value: Any, secrets: list[str] | None = None) -> Any:
-    """递归脱敏 JSON 值中的字符串（键名与取值都处理），超长字符串截断。"""
+def redact_value(
+    value: Any, secrets: list[str] | None = None, max_string: int | None = MAX_DIAGNOSTIC_STRING
+) -> Any:
+    """递归脱敏 JSON 值中的字符串（键名与取值都处理）；max_string 为 None 时不截断字符串。"""
     if isinstance(value, str):
-        return redact_text(value[:MAX_DIAGNOSTIC_STRING], secrets)
+        return redact_text(value if max_string is None else value[:max_string], secrets)
     if isinstance(value, list):
-        return [redact_value(v, secrets) for v in value]
+        return [redact_value(v, secrets, max_string) for v in value]
     if isinstance(value, dict):
-        return {redact_text(str(k), secrets): redact_value(v, secrets) for k, v in value.items()}
+        return {
+            redact_text(str(k), secrets): redact_value(v, secrets, max_string)
+            for k, v in value.items()
+        }
     return value
+
+
+def redact_diagnostics(diagnostics: dict[str, Any], secrets: list[str] | None = None) -> dict:
+    """按分区脱敏：stickerPanel 原样保留完整字符串，其余分区照常截断超长字符串。"""
+    return {
+        redact_text(str(k), secrets): redact_value(
+            v, secrets, None if k in UNTRUNCATED_DIAGNOSTIC_SECTIONS else MAX_DIAGNOSTIC_STRING
+        )
+        for k, v in diagnostics.items()
+    }
 
 
 def filter_diagnostics(diagnostics: dict[str, Any]) -> dict[str, Any]:
@@ -151,7 +168,7 @@ class DiagnosticsService:
         ts = int(time.time()) if now is None else now
         content = json.dumps(
             {
-                "diagnostics": redact_value(filter_diagnostics(diagnostics), secrets),
+                "diagnostics": redact_diagnostics(filter_diagnostics(diagnostics), secrets),
                 # 只有计数与布尔值（调用方已按模型校验），不含任何文本
                 "console": dict(console) if console else None,
             },

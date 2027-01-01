@@ -1025,6 +1025,40 @@ test('custom image schemes of loaded Feishu stickers are learned and animated ch
   inst.dispose();
 });
 
+test('a chat sticker whose fiber sides disagree at first is borrowed once they agree, even if its address never changes', () => {
+  const { env, panelRoot, cell, cellImg, tick } = nativeFixture();
+  cell.className = 'base-image sticker-img-wrapper sticker-wrapper-static';
+  cellImg.currentSrc = 'lark-fictional://resource/img_v3_fav_a?frame=first';
+  const chatImg = env.doc.createElement('img');
+  Object.assign(chatImg, { complete: true, naturalWidth: 240, currentSrc: 'lark-fictional://resource/img_v3_fav_a?frame=all' });
+  const chatCell = env.doc.createElement('div');
+  chatCell.className = 'base-image sticker-img-wrapper';
+  chatCell.appendChild(chatImg);
+  env.body.appendChild(chatCell);
+  withQuery(chatCell);
+  const comp = (key) => ({ tag: 11, memoizedProps: { imageSource: { source: { key } } }, return: null });
+  const alt = { tag: 5, stateNode: chatCell, memoizedProps: {}, return: comp('img_v3_other') }; // 上一轮提交的副本
+  const hostFiber = { tag: 5, stateNode: chatCell, memoizedProps: {}, return: comp('img_v3_fav_a'), alternate: alt };
+  chatCell['__reactFiber$test'] = hostFiber;
+  env.doc.querySelectorAll = (sel) => (/sticker-img-wrapper/.test(sel) ? queryAll(env.body, sel) : []);
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const shown = () => findAll(overlay, (n) => n.tagName === 'IMG' && n.attrs['data-shl-native-key'] === 'img_v3_fav_a')[0];
+  const redraw = () => fire(byClass(panelRoot, 'shl-bar')[0].children[1], 'click');
+  tick();
+  redraw();
+  // 两侧不一致：不借聊天地址，只用面板格子的静态首帧
+  assert.equal(shown().src, 'lark-fictional://resource/img_v3_fav_a?frame=first');
+  // 下一次提交后两侧一致；图片地址与加载状态都没变，仍要重新判定并借到动图
+  alt.return = comp('img_v3_fav_a');
+  tick();
+  redraw();
+  assert.equal(shown().src, 'lark-fictional://resource/img_v3_fav_a?frame=all');
+  inst.dispose();
+});
+
 test('conflicting class hints and set data never click a native tab, and the reason is in diagnostics', async () => {
   // 小黄脸页签带收藏提示（第 0 项）：与组件数据推断冲突；❤️ 页签也带小黄脸提示（与 t-emoji 两处命中）：有歧义；
   // 原生包页签带收藏提示：与组件数据冲突

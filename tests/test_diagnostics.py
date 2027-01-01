@@ -550,3 +550,27 @@ def test_overlong_strings_are_truncated(tmp_path: Path) -> None:
     code = _upload(client, token, diagnostics={"runtimeProbe": {"csp": "x" * 5000}})["code"]
     report = client.get(f"/api/admin/diagnostics/{code}", headers=_bearer(ADMIN_TOKEN)).json()
     assert len(report["content"]["diagnostics"]["runtimeProbe"]["csp"]) == 2000
+
+
+def test_sticker_panel_strings_are_kept_whole_through_admin_read(tmp_path: Path) -> None:
+    """stickerPanel 里的完整图片地址不截断（其他分区照常截断到 2000），管理接口读回含末尾参数。"""
+    client, *_ = _build(tmp_path)
+    token = _user_token(client, "alice")
+    long_url = "lark-fictional://resource/img_v3_fictional?" + "p" * 2000 + "&play=loop"
+    data = _upload(
+        client,
+        token,
+        diagnostics={
+            "stickerPanel": {
+                "gif": {"native": [{"src": long_url}], "data": {"image": [{"k": long_url}]}}
+            },
+            "runtimeProbe": {"note": long_url},
+        },
+    )
+    report = client.get(
+        f"/api/admin/diagnostics/{data['code']}", headers=_bearer(ADMIN_TOKEN)
+    ).json()
+    diag = report["content"]["diagnostics"]
+    assert diag["stickerPanel"]["gif"]["native"][0]["src"] == long_url
+    assert diag["stickerPanel"]["gif"]["data"]["image"][0]["k"].endswith("&play=loop")
+    assert len(diag["runtimeProbe"]["note"]) == 2000
