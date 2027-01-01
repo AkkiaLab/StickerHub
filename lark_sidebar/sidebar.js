@@ -33,7 +33,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.7.0';
+var STICKERHUB_LARK_VERSION = '1.7.1';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -457,6 +457,65 @@ var SHL = (function () {
     return s.length <= PREVIEW_MAX && /^(https?:|blob:)/i.test(s) ? s : '';
   }
 
+  /*
+   * 原生贴纸的持久预览：记录时把格子里已加载的 <img> 缩放绘制成小尺寸 data:image 缩略图保存。
+   * 飞书原生贴纸格的图片地址通常是会话内的 blob: 或带时效的地址，重启或过期后无法再加载，
+   * 因此只保存这种自带像素的小图（限定 png / jpeg / webp、base64、长度上限），不保存其他 data: 内容。
+   */
+  var NATIVE_THUMB_SIDE = 72;
+  var NATIVE_THUMB_MAX = 16384;
+  var NATIVE_THUMB_RE = /^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/;
+
+  function safeThumb(url) {
+    return typeof url === 'string' && url.length <= NATIVE_THUMB_MAX && NATIVE_THUMB_RE.test(url) ? url : '';
+  }
+
+  // 把已校验的缩略图 data URL 转成 Blob（渲染时再生成 blob: 地址，兼容不放行 data: 图片的页面 CSP）
+  function dataUrlToBlob(url, atobFn, BlobCtor) {
+    if (!safeThumb(url) || typeof atobFn !== 'function' || typeof BlobCtor !== 'function') return null;
+    var comma = url.indexOf(',');
+    var mime = url.slice(5, url.indexOf(';'));
+    try {
+      var bin = atobFn(url.slice(comma + 1));
+      var bytes = new Uint8Array(bin.length);
+      for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new BlobCtor([bytes], { type: mime });
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // 可保存的原生贴纸预览：持久缩略图优先，其次 http(s) / blob: 地址
+  function nativePreview(url) {
+    return safeThumb(url) || safePreview(url);
+  }
+
+  /*
+   * 从已加载完成的 <img> 生成缩略图；图片未加载、跨域被污染（toDataURL 抛错）、编码结果过大或格式不符时返回空串。
+   * 先尝试 webp（保留透明且体积小），不支持时浏览器会退回 png。
+   */
+  function nativeThumbnail(img, doc, side) {
+    if (!img || !doc || typeof doc.createElement !== 'function') return '';
+    var w = toInt(img.naturalWidth, 0);
+    var h = toInt(img.naturalHeight, 0);
+    if (!img.complete || !w || !h) return '';
+    var max = side || NATIVE_THUMB_SIDE;
+    var scale = Math.min(1, max / Math.max(w, h));
+    var cw = Math.max(1, Math.round(w * scale));
+    var ch = Math.max(1, Math.round(h * scale));
+    try {
+      var canvas = doc.createElement('canvas');
+      canvas.width = cw;
+      canvas.height = ch;
+      var ctx = canvas.getContext && canvas.getContext('2d');
+      if (!ctx) return '';
+      ctx.drawImage(img, 0, 0, cw, ch);
+      return safeThumb(canvas.toDataURL('image/webp', 0.8));
+    } catch (e) {
+      return '';
+    }
+  }
+
   // 规范化一条飞书原生贴纸记录；缺少有效 key 时返回 null
   function nativeRecent(raw) {
     if (!raw || typeof raw !== 'object') return null;
@@ -467,7 +526,7 @@ var SHL = (function () {
       key: key,
       width: toInt(raw.width, 0),
       height: toInt(raw.height, 0),
-      preview: safePreview(raw.preview),
+      preview: nativePreview(raw.preview),
     };
   }
 
@@ -733,7 +792,8 @@ var SHL = (function () {
       key: found.key,
       width: found.width || toInt(dom.width, 0),
       height: found.height || toInt(dom.height, 0),
-      preview: found.urls[0] || safePreview(domPreview),
+      // 持久缩略图优先；没有时退回 props 中的 http(s) 地址或格子 DOM 上的地址（可能随会话失效）
+      preview: safeThumb(options && options.thumbnail) || found.urls[0] || safePreview(domPreview),
     });
   }
 
@@ -2793,6 +2853,9 @@ var SHL = (function () {
     CONSOLE_LINE_MAX: CONSOLE_LINE_MAX,
     nativeStickerLookup: nativeStickerLookup,
     nativeCellOf: nativeCellOf,
+    nativeThumbnail: nativeThumbnail,
+    safeThumb: safeThumb,
+    dataUrlToBlob: dataUrlToBlob,
     resolveNativeRecord: resolveNativeRecord,
     NATIVE_PENDING_MS: NATIVE_PENDING_MS,
     probeNativeStickers: probeNativeStickers,
@@ -3179,6 +3242,7 @@ function stickerhubLarkBoot(win, doc, config) {
         entry = SHL.nativeStickerFromTree(treeRoot, cell, image ? image.currentSrc || image.src : '', {
           trace: lookup,
           domSize: image ? { width: image.naturalWidth, height: image.naturalHeight } : null,
+          thumbnail: image ? SHL.nativeThumbnail(image, doc) : '',
         });
       } catch (e) { entry = null; lookup.reason = 'error'; }
     }
@@ -3795,7 +3859,7 @@ function stickerhubLarkBoot(win, doc, config) {
     return node;
   }
 
-  var NATIVE_PREVIEW_HINT = '这张飞书原生贴纸的预览图已失效，点击仍会发送原来那张贴纸。\n' +
+  var NATIVE_PREVIEW_HINT = '这张飞书原生贴纸暂时没有可用的预览图，点击仍会发送原来那张贴纸。\n' +
     '在飞书原生面板（❤️ 收藏或原生贴纸包）里再发送一次这张贴纸，即可刷新预览；不需要的记录可点右上角 × 移除。';
 
   // 飞书原生贴纸的预览图：地址缺失或已过期时换成「预览失效」占位（带悬停说明，不触发同步刷新）
@@ -3811,8 +3875,29 @@ function stickerhubLarkBoot(win, doc, config) {
     node.addEventListener('error', function () {
       if (node.parentNode) node.parentNode.replaceChild(ph(), node);
     });
-    node.src = src;
+    node.src = thumbSrc(src);
     return node;
+  }
+
+  // 持久缩略图按内容复用 blob: 地址（页面 CSP 通常放行 blob: 图片）；无法转换时直接使用 data: 地址
+  var thumbUrls = {};
+  var thumbOrder = [];
+  function thumbSrc(src) {
+    if (!SHL.safeThumb(src)) return src;
+    if (thumbUrls[src]) return thumbUrls[src];
+    var U = win.URL;
+    var blob = U && typeof U.createObjectURL === 'function' ? SHL.dataUrlToBlob(src, win.atob, win.Blob) : null;
+    if (!blob) return src;
+    var url;
+    try { url = U.createObjectURL(blob); } catch (e) { return src; }
+    thumbUrls[src] = url;
+    thumbOrder.push(src);
+    while (thumbOrder.length > 80) {
+      var old = thumbOrder.shift();
+      try { U.revokeObjectURL(thumbUrls[old]); } catch (e) { /* ignore */ }
+      delete thumbUrls[old];
+    }
+    return url;
   }
 
   // 「最近使用」格子右上角的移除按钮：阻止冒泡（不发送），只删这条最近记录并持久化
