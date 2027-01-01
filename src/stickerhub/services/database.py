@@ -12,6 +12,8 @@ schema 版本记录在 ``PRAGMA user_version``：
   授权请求表 ``device_auth_requests``（只存设备码与确认码的哈希，不存任何令牌明文）。
 - 版本 4：新增飞书侧边栏「最近使用」按账号同步表 ``recent_stickers``：每个账号每条记录一行，
   分别记录最近一次使用与最近一次移除的时间（毫秒），两者取较新者决定记录是否可见（移除即墓碑）。
+- 版本 5：新增飞书侧边栏一键上传的脱敏诊断 ``diagnostic_reports``（按账号隔离，短编号唯一，
+  服务端定期清理超过保留期的记录）。
 
 迁移只增不删：旧表与旧列保持原样，已有绑定数据在迁移中补齐 ``user_id``。唯一例外是 v3 的
 ``sync_tokens``：SQLite 不能修改主键，只能在同一事务内重建该表并原样搬迁已有令牌（哈希、脱敏提示、
@@ -26,7 +28,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS platform_bindings (
@@ -198,6 +200,26 @@ ON recent_stickers (user_id, used_at);
 """
 
 
+# 诊断内容是侧边栏上传的脱敏 JSON 文本；code 为展示给用户的短编号（唯一），token_id 不设外键：
+# 设备令牌吊销后诊断仍按账号保留到过期清理
+_V5_DIAGNOSTICS = """
+CREATE TABLE IF NOT EXISTS diagnostic_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_id INTEGER,
+    device_label TEXT NOT NULL DEFAULT '',
+    sidebar_version TEXT NOT NULL DEFAULT '',
+    size INTEGER NOT NULL,
+    content TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_diagnostic_reports_user ON diagnostic_reports (user_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_diagnostic_reports_created ON diagnostic_reports (created_at);
+"""
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -230,6 +252,8 @@ def initialize_database(db_path: Path) -> None:
             _migrate_to_v3(conn)
         if version < 4:
             _migrate_to_v4(conn)
+        if version < 5:
+            _migrate_to_v5(conn)
         conn.commit()
 
 
@@ -357,3 +381,10 @@ def _migrate_to_v4(conn: sqlite3.Connection) -> None:
     conn.executescript(_V4_RECENT_STICKERS)
     conn.execute("PRAGMA user_version = 4")
     logger.info("数据库已迁移到 schema v4")
+
+
+def _migrate_to_v5(conn: sqlite3.Connection) -> None:
+    """只新增 diagnostic_reports 表，不改动已有表与数据。"""
+    conn.executescript(_V5_DIAGNOSTICS)
+    conn.execute("PRAGMA user_version = 5")
+    logger.info("数据库已迁移到 schema v5")

@@ -104,6 +104,25 @@ class SyncTokenInfo:
 
 
 @dataclass(slots=True)
+class DiagnosticSummary:
+    """一条已上传诊断的元信息（不含内容）；user_id / username 只在管理端返回。"""
+
+    code: str
+    user_id: int
+    username: str
+    device_label: str
+    sidebar_version: str
+    size: int
+    created_at: int
+
+
+@dataclass(slots=True)
+class DiagnosticReport:
+    summary: DiagnosticSummary
+    content: str
+
+
+@dataclass(slots=True)
 class DeviceAuthStart:
     """浏览器一键登录发起结果；device_code 与 user_code 明文只在此返回一次。"""
 

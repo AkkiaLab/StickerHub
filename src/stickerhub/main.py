@@ -16,6 +16,7 @@ from stickerhub.config import Settings
 from stickerhub.core.errors import UserFacingError
 from stickerhub.services.auth import AuthService
 from stickerhub.services.binding import BindingService, BindingStore
+from stickerhub.services.diagnostics import DiagnosticsService
 from stickerhub.services.media_converter import FfmpegMediaNormalizer
 from stickerhub.services.pack_library import PackLibraryService, default_sticker_storage_dir
 from stickerhub.services.pack_store import PackStore
@@ -181,6 +182,8 @@ async def _build_web_server(
 
     recents = RecentStickerService(settings.binding_db_path)
     await recents.initialize()
+    diagnostics_service = DiagnosticsService(settings.binding_db_path)
+    await diagnostics_service.initialize()
 
     app = create_web_app(
         auth=auth_service,
@@ -195,11 +198,14 @@ async def _build_web_server(
         pack_source=pack_source,
         lark_sidebar=load_lark_sidebar_bundle(settings.web_lark_sidebar_dir),
         recents=recents,
+        diagnostics=diagnostics_service,
+        diagnostics_admin_token=settings.web_diagnostics_admin_token,
     )
     logger.info(
-        "Web 控制台与同步 API 已启用: registration=%s cors_origins=%s",
+        "Web 控制台与同步 API 已启用: registration=%s cors_origins=%s diagnostics_admin=%s",
         settings.web_registration_enabled,
         len(settings.web_cors_allowed_origins or []),
+        bool(settings.web_diagnostics_admin_token),
     )
     return serve_web_app(
         app,

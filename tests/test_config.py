@@ -57,6 +57,7 @@ def test_web_settings_parsed(monkeypatch: pytest.MonkeyPatch) -> None:
         ("WEB_BASE_URL", "https://sticker.example.test/console"),
         ("WEB_CORS_ALLOWED_ORIGINS", '["*"]'),
         ("WEB_PORT", "70000"),
+        ("WEB_DIAGNOSTICS_ADMIN_TOKEN", "too-short-fake-token"),
     ],
 )
 def test_invalid_web_settings_rejected(
@@ -70,3 +71,10 @@ def test_pack_feishu_upload_disabled_by_default(monkeypatch: pytest.MonkeyPatch)
     assert _settings(monkeypatch).pack_feishu_upload_enabled is False
     enabled = _settings(monkeypatch, PACK_FEISHU_UPLOAD_ENABLED="true")
     assert enabled.pack_feishu_upload_enabled is True
+
+
+def test_diagnostics_admin_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert _settings(monkeypatch).web_diagnostics_admin_token == ""
+    fake = "fake-admin-token-" + "x" * 32  # 虚构测试值
+    settings = _settings(monkeypatch, WEB_DIAGNOSTICS_ADMIN_TOKEN=f"  {fake}  ")
+    assert settings.web_diagnostics_admin_token == fake

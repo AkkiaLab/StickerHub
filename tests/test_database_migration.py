@@ -272,7 +272,7 @@ def test_v1_database_upgrades_to_v2(tmp_path: Path) -> None:
 
     initialize_database(db_path)
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
         assert {
             "web_sessions",
             "sync_tokens",
@@ -390,6 +390,7 @@ def _create_v3_db(path: Path) -> None:
         conn.executescript(
             """
             DROP TABLE recent_stickers;
+            DROP TABLE diagnostic_reports;
             INSERT INTO users (id, hub_id, username, created_at, updated_at)
             VALUES (201, 'hub_v3_a', 'alice', 1, 1);
             INSERT INTO sync_tokens (user_id, token_hash, token_hint, label, source, created_at)
@@ -412,8 +413,8 @@ def test_v3_database_upgrades_to_v4_and_keeps_data(tmp_path: Path) -> None:
         assert "recent_stickers" not in _tables(backup_conn)
 
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 4
-        assert "recent_stickers" in _tables(conn)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+        assert {"recent_stickers", "diagnostic_reports"} <= _tables(conn)
         token = conn.execute("SELECT user_id, label, source FROM sync_tokens").fetchall()
         assert token == [(201, "办公室 Mac", "device")]
         columns = {row[1] for row in conn.execute("PRAGMA table_info(recent_stickers)")}

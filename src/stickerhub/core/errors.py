@@ -20,3 +20,11 @@ def format_user_error(prefix: str, exc: BaseException) -> str:
     if isinstance(exc, UserFacingError) and str(exc):
         return f"{prefix}: {exc}"
     return f"{prefix}: {GENERIC_USER_ERROR_HINT}"
+
+
+class DiagnosticsTooLargeError(UserFacingError):
+    """上传的诊断内容超过单条大小上限。"""
+
+
+class DiagnosticsQuotaError(UserFacingError):
+    """账号已保存的诊断条数达到上限。"""

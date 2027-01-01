@@ -765,7 +765,7 @@ test('peekSenderStatus matches resolveSender outcomes without touching the send 
 test('diagnostics UI uses the read-only sender check, never resolveSender', () => {
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
-  const body = /function diagnosticsText\(runtime\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const body = /function diagnosticsReport\(runtime\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(body.includes('peekSender('));
   assert.ok(!body.includes('resolveSender('));
   const peek = /function peekSender\(editor\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
@@ -2574,7 +2574,7 @@ test('settings diagnostics wire the external link tests, async probe and native 
   const open = /function testWindowOpen\(url\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(open.includes("win.open(url, '_blank', 'noopener,noreferrer')"));
   assert.ok(open.includes('SHL.windowOpenOutcome('));
-  const text = /function diagnosticsText\(runtime\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const text = /function diagnosticsReport\(runtime\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(text.includes('nativeClick: state.nativeClick') && text.includes('runtimeProbe: runtime'));
   assert.ok(!text.includes('state.settings')); // 不把后端地址与 Token 放进诊断
   const capture = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
@@ -3637,4 +3637,258 @@ test('settings logout button only reports success after the controller cleared l
   const okAt = body.indexOf("toast('已退出登录'");
   assert.ok(failAt !== -1 && okAt > failAt);
   assert.match(body, /退出登录失败[\s\S]*请清理后重试/);
+});
+
+// ---- 一键上传诊断：脱敏载荷（以下令牌、地址与 key 均为虚构） ----
+
+test('redactText removes sync tokens, bearer, cookies, query strings and given secrets', () => {
+  const token = 'shst_FAKEtoken1234567890';
+  const out = SHL.redactText(
+    `t=${token} Authorization: Bearer fakeBearer123456 cookie: sid=fake; x=1\n` +
+      'see https://sticker.example.com/api/media/1?u=1&sig=fake end https://sticker.example.com',
+    [token, 'https://sticker.example.com'],
+  );
+  assert.ok(!out.includes('FAKEtoken') && !out.includes('fakeBearer123456'));
+  assert.ok(!out.includes('sid=fake') && !out.includes('sig=fake'));
+  assert.ok(!out.includes('sticker.example.com'));
+  assert.ok(out.includes('[REDACTED]'));
+  // 短于 8 位的「秘密」不按原文替换，避免误伤
+  assert.equal(SHL.redactText('abc', ['abc']), 'abc');
+});
+
+test('buildDiagnosticUpload keeps only allowed sections and a numeric console summary', () => {
+  const token = 'shst_FAKEtoken1234567890';
+  const chat = '虚构聊天正文：明天下午三点在会议室见';
+  const runner = SHL.createConsoleRunner({ FunctionCtor: Function, maxLines: 3 });
+  runner.console.log(chat);
+  runner.console.warn('warn ' + chat);
+  runner.console.error(token);
+  runner.console.info('latest ' + chat); // 超过 maxLines，最早一行被丢弃
+  const report = {
+    version: '1.7.2',
+    runtimeProbe: { nested: [{ note: `x ${token}` }], n: 3, flag: true },
+    consoleText: chat, // 白名单外的分区一律丢弃
+    messages: [{ text: chat }],
+  };
+  const p = SHL.buildDiagnosticUpload({
+    report, consoleLines: runner.lines(), consoleDropped: runner.dropped(), version: '1.7.2', secrets: [token, ''],
+  });
+  assert.deepEqual(Object.keys(p.body.diagnostics).sort(), ['runtimeProbe', 'version']);
+  assert.deepEqual(p.body.diagnostics.runtimeProbe, { nested: [{ note: 'x shst_[REDACTED]' }], n: 3, flag: true });
+  assert.deepEqual(p.body.console, {
+    lines: 3, dropped: 1, csp_blocked: false, input: 0, result: 0, info: 1, log: 0, warn: 1, error: 1,
+  });
+  const text = JSON.stringify(p.body);
+  assert.ok(!text.includes(chat.slice(0, 8)) && !text.includes('FAKEtoken'));
+  assert.equal(p.bytes, Buffer.byteLength(text));
+  assert.equal(report.runtimeProbe.nested[0].note, `x ${token}`, '不修改原对象');
+  assert.equal(SHL.buildDiagnosticUpload({ report, version: 'bad' }).body.sidebar_version, '');
+});
+
+test('summarizeConsole counts levels and flags CSP blocking without text', () => {
+  const out = SHL.summarizeConsole([
+    { level: 'input', text: '› 1' }, { level: 'result', text: '← 1' },
+    { level: 'error', text: SHL.CONSOLE_CSP_HINT }, { level: 'weird', text: 'x' }, null,
+  ], 'bad');
+  assert.deepEqual(out, { lines: 4, dropped: 0, csp_blocked: true, input: 1, result: 1, info: 0, log: 0, warn: 0, error: 1 });
+  assert.deepEqual(SHL.summarizeConsole(undefined, 0).lines, 0);
+});
+
+test('upload sections match the backend allowlist', () => {
+  const fs = require('node:fs');
+  const py = fs.readFileSync(path.join(__dirname, '..', '..', 'src', 'stickerhub', 'services', 'diagnostics.py'), 'utf8');
+  const block = /ALLOWED_DIAGNOSTIC_SECTIONS = frozenset\(\s*\{([\s\S]*?)\}\s*\)/.exec(py)[1];
+  const backend = [...block.matchAll(/"([A-Za-z]+)"/g)].map((m) => m[1]).sort();
+  assert.deepEqual([...SHL.DIAG_UPLOAD_SECTIONS].sort(), backend);
+});
+
+test('diagnosticsUrl and response parsers validate codes', () => {
+  assert.equal(SHL.diagnosticsUrl('https://sticker.example.com/'), 'https://sticker.example.com/api/sync/diagnostics');
+  assert.equal(SHL.diagnosticsUrl('https://sticker.example.com', 'abcd-efgh'),
+    'https://sticker.example.com/api/sync/diagnostics/ABCD-EFGH');
+  assert.equal(SHL.diagnosticsUrl('https://sticker.example.com', '../x'), '');
+  assert.equal(SHL.diagnosticsUrl('not a url'), '');
+  assert.deepEqual(SHL.parseDiagnosticUpload({ code: 'ABCD-EFGH', created_at: 10, expires_at: 20 }),
+    { code: 'ABCD-EFGH', createdAt: 10, expiresAt: 20 });
+  assert.throws(() => SHL.parseDiagnosticUpload({ code: '<b>' }));
+  assert.deepEqual(SHL.parseDiagnosticList({ diagnostics: [
+    { code: 'ABCD-EFGH', created_at: 1, size: 2048, sidebar_version: '1.7.2' }, { code: 'bad' }, null,
+  ] }), [{ code: 'ABCD-EFGH', createdAt: 1, size: 2048, version: '1.7.2' }]);
+});
+
+// ---- 面板改版原生能力探测 ----
+
+test('classifyFnName and classifyCommand map names to capabilities', () => {
+  assert.deepEqual(SHL.classifyFnName('onDeleteSticker'), ['deleteFavorite']);
+  assert.deepEqual(SHL.classifyFnName('removeFromCollection'), ['deleteFavorite']);
+  assert.deepEqual(SHL.classifyFnName('handleAddToFavorite'), ['addFavorite']);
+  assert.deepEqual(SHL.classifyFnName('fetchCustomStickers'), ['readFavorites']);
+  assert.deepEqual(SHL.classifyFnName('loadStickerSets'), ['readFavorites', 'listStickerSets']);
+  assert.deepEqual(SHL.classifyFnName('onClick'), []);
+  assert.deepEqual(SHL.classifyCommand('PULL_USER_STICKERS'), ['readFavorites']);
+  assert.deepEqual(SHL.classifyCommand('GET_STICKER_SETS'), ['listStickerSets']);
+  assert.deepEqual(SHL.classifyCommand('DELETE_STICKERS'), ['deleteFavorite']);
+  assert.deepEqual(SHL.classifyCommand('ADD_STICKERS'), ['addFavorite']);
+});
+
+function fakeFiber(tag, type, props, extra) {
+  return Object.assign({ tag, type, memoizedProps: props, memoizedState: null, child: null, sibling: null }, extra || {});
+}
+
+function fakeCapabilityEnv() {
+  const sticker = (k) => ({ imageSource: { source: { key: `img_v3_fake_${k}` }, urls: ['https://cdn.example.com/x?sig=1'] } });
+  const FavoritePanel = function FavoritePanel() {};
+  const StickerStore = function StickerStore() {};
+  // 函数组件：hooks 里有收藏列表；props 上有删除入口
+  const fav = fakeFiber(0, FavoritePanel, { onDeleteSticker() {}, onClick() {} }, {
+    memoizedState: { memoizedState: { favoriteStickers: [sticker(1), sticker(2), sticker(3)] }, next: null },
+  });
+  // Provider：Redux 形态的 store，state 里有贴纸包列表（元素带贴纸数组）
+  const state = { stickerSets: [{ stickerSetId: 's1', title: 'fake pack', cover: { key: 'img_v3_fake_cover' }, stickers: [sticker(9)] }] };
+  const store = { getState: () => state, dispatch() {}, subscribe() {} };
+  const provider = fakeFiber(10, { displayName: 'Provider' }, { store }, { sibling: fav });
+  const host = fakeFiber(5, 'div', { className: 'x' }, { child: provider });
+  const cls = fakeFiber(1, StickerStore, {}, { stateNode: { addStickerToCollection() {} }, sibling: host });
+  const root = fakeFiber(3, null, null, { child: cls });
+  const moduleFactory = function () {
+    const CMD = '2110|sticker.v1.GetStickersRequest|sticker.v1.GetStickersResponse|1|GET_USER_STICKERS';
+    const DEL = "'DELETE_USER_STICKERS'";
+    return CMD + DEL;
+  };
+  const win = {
+    webpackChunk_fake: [[[1], { 101: moduleFactory, 102: function () { return 'nothing'; } }]],
+    LarkAPI: { sticker: { removeSticker() {}, openUrl() {} } },
+    ShellAPI: {},
+  };
+  return { win, roots: [root], panelOpen: false };
+}
+
+test('probeNativeCapabilities reports entries for all four capabilities without values', () => {
+  const env = fakeCapabilityEnv();
+  const out = SHL.probeNativeCapabilities(env);
+  const caps = out.capabilities;
+  assert.equal(out.panelOpen, false);
+
+  assert.equal(caps.readFavorites.status, 'available');
+  const list = caps.readFavorites.entries.find((e) => e.kind === 'sticker_list');
+  assert.equal(list.path, 'FavoritePanel.hook0.favoriteStickers');
+  assert.equal(list.length, 3);
+  assert.equal(list.hasKey, true);
+  assert.equal(list.hasThumb, true);
+  assert.ok(caps.readFavorites.entries.some((e) => e.kind === 'sdk_command' && e.path.endsWith('|GET_USER_STICKERS')));
+
+  assert.equal(caps.deleteFavorite.status, 'entry_found');
+  const delPaths = caps.deleteFavorite.entries.map((e) => `${e.kind}:${e.path}`);
+  assert.ok(delPaths.includes('function:FavoritePanel.props.onDeleteSticker'));
+  assert.ok(delPaths.includes('sdk_constant:DELETE_USER_STICKERS'));
+  assert.ok(delPaths.includes('lark_api:LarkAPI.sticker.removeSticker'));
+
+  assert.equal(caps.addFavorite.status, 'entry_found');
+  assert.ok(caps.addFavorite.entries.some((e) => e.path === 'StickerStore.instance.addStickerToCollection'));
+
+  assert.equal(caps.listStickerSets.status, 'available');
+  const sets = caps.listStickerSets.entries.find((e) => e.kind === 'sticker_sets');
+  assert.equal(sets.path, 'Provider.props.store.getState().stickerSets');
+  assert.equal(sets.stickersField, 'stickers');
+  assert.equal(sets.hasSetId, true);
+  assert.equal(sets.complete, true);
+  assert.deepEqual(out.scan.stores, [{ path: 'Provider.props.store', stateKeys: ['stickerSets'] }]);
+  assert.equal(out.scan.modules.modules, 2);
+
+  // 输出不含任何 key、URL 或文本取值
+  const text = JSON.stringify(out);
+  assert.ok(!text.includes('img_v3_fake'));
+  assert.ok(!text.includes('cdn.example.com'));
+  assert.ok(!text.includes('fake pack'));
+});
+
+function setsProbe(props) {
+  const Comp = function Comp() {};
+  return SHL.probeNativeCapabilities({ win: {}, roots: [fakeFiber(3, null, null, { child: fakeFiber(0, Comp, props) })] });
+}
+const fakeSticker = (k) => ({ image: { origin: { key: `img_v3_fake_${k}` }, thumbnail: { urls: ['https://cdn.example.com/t'] } } });
+
+test('listStickerSets: a recent-stickers array alone is only a clue, not a capability', () => {
+  const out = setsProbe({ recentStickers: [fakeSticker(1), fakeSticker(2)] });
+  assert.equal(out.capabilities.listStickerSets.status, 'unavailable');
+  assert.deepEqual(out.capabilities.listStickerSets.entries, []);
+  assert.equal(out.capabilities.readFavorites.status, 'unavailable');
+  assert.equal(out.scan.stickerListClues.length, 1);
+  assert.equal(out.scan.stickerListClues[0].path, 'Comp.props.recentStickers');
+  assert.equal(out.scan.stickerListClues[0].length, 2);
+  assert.ok(!JSON.stringify(out).includes('img_v3_fake'));
+});
+
+test('listStickerSets: packs with missing name / cover / stickers are partial', () => {
+  const noCover = setsProbe({ packs: [{ stickerSetId: 's1', title: 'fake pack', stickers: [fakeSticker(1)] }] });
+  const e1 = noCover.capabilities.listStickerSets.entries[0];
+  assert.equal(noCover.capabilities.listStickerSets.status, 'partial');
+  assert.deepEqual([e1.hasSetId, e1.hasName, e1.hasCover, e1.hasStickers, e1.complete], [true, true, false, true, false]);
+
+  const noStickers = setsProbe({ packs: [{ stickerSetId: 's1', name: 'fake pack', cover: 'https://cdn.example.com/c' }] });
+  const e2 = noStickers.capabilities.listStickerSets.entries[0];
+  assert.equal(noStickers.capabilities.listStickerSets.status, 'partial');
+  assert.deepEqual([e2.hasName, e2.hasCover, e2.hasStickers, e2.stickersField], [true, true, false, '']);
+
+  // 泛名 id + 名字但没有贴纸列表的对象数组（如消息、成员）不算贴纸包
+  const members = setsProbe({ items: [{ id: 1, name: 'fake user', avatar: 'x' }] });
+  assert.equal(members.capabilities.listStickerSets.status, 'unavailable');
+  assert.ok(!JSON.stringify([noCover, noStickers]).includes('fake pack'));
+  assert.ok(!JSON.stringify(noStickers).includes('cdn.example.com'));
+});
+
+test('listStickerSets: complete packs (id, name, cover, stickers) are available', () => {
+  const out = setsProbe({
+    stickerPacks: [{ id: 7, title: 'fake pack', cover: { key: 'img_v3_fake_cover' }, stickers: [fakeSticker(1)] }],
+  });
+  const e = out.capabilities.listStickerSets.entries[0];
+  assert.equal(out.capabilities.listStickerSets.status, 'available');
+  assert.equal(e.path, 'Comp.props.stickerPacks');
+  assert.deepEqual([e.hasSetId, e.hasName, e.hasCover, e.hasStickers, e.complete], [true, true, true, true, true]);
+  assert.deepEqual(e.fields, ['id', 'title', 'cover', 'stickers']);
+  assert.ok(!JSON.stringify(out).includes('fake pack') && !JSON.stringify(out).includes('img_v3_fake'));
+});
+
+test('readFavorites: a favorites list without thumbnails is partial', () => {
+  const out = setsProbe({ favoriteStickers: [{ imageSource: { source: { key: 'img_v3_fake_1' } } }] });
+  assert.equal(out.capabilities.readFavorites.status, 'partial');
+  assert.equal(out.capabilities.readFavorites.entries[0].hasThumb, false);
+});
+
+test('probeNativeCapabilities reports unavailable and never invokes found entries', () => {
+  let called = 0;
+  const Comp = function Comp() {};
+  const root = fakeFiber(3, null, null, {
+    child: fakeFiber(0, Comp, { onDeleteSticker() { called++; } }),
+  });
+  // getter 不执行
+  Object.defineProperty(root.child.memoizedProps, 'removeFavoriteSticker', { get() { called++; return () => {}; }, enumerable: true });
+  const out = SHL.probeNativeCapabilities({ win: {}, roots: [root] });
+  assert.equal(called, 0);
+  assert.equal(out.capabilities.readFavorites.status, 'unavailable');
+  assert.equal(out.capabilities.addFavorite.status, 'unavailable');
+  assert.equal(out.capabilities.listStickerSets.status, 'unavailable');
+  assert.deepEqual(out.capabilities.deleteFavorite.entries, [{ kind: 'function', path: 'Comp.props.onDeleteSticker' }]);
+  const empty = SHL.probeNativeCapabilities({ win: {}, roots: [] });
+  assert.ok(Object.values(empty.capabilities).every((c) => c.status === 'unavailable'));
+});
+
+test('collectDiagnostics still works when nativeCapabilities is attached by caller', () => {
+  const out = SHL.probeNativeCapabilities({ win: { webpackChunk_x: 'not-array' }, roots: [null] });
+  assert.equal(out.scan.roots, 0);
+  assert.deepEqual(out.scan.modules.chunkGlobals, ['webpackChunk_x']);
+});
+
+test('settings upload wires Sync Token auth, local redaction secrets and the capability probe', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const upload = /function uploadDiagnostics\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(upload.includes('SHL.buildDiagnosticUpload('));
+  assert.ok(upload.includes('report: diagnosticsReport(runtime)'));
+  assert.ok(upload.includes("secrets: [String(state.settings.token || '').trim(), SHL.normalizeServer(state.settings.server)]"));
+  assert.ok(upload.includes('payload.bytes > SHL.DIAG_UPLOAD_MAX'));
+  const req = /function diagRequest\(url, method, body\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(req.includes("Authorization: 'Bearer '") && req.includes("credentials: 'omit'"));
+  const report = /function diagnosticsReport\(runtime\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(report.includes('report.nativeCapabilities = nativeCapabilitiesProbe()'));
 });
