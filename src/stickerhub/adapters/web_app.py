@@ -53,6 +53,7 @@ from stickerhub.core.models import (
     PackDetail,
     PackItemView,
     PackSummary,
+    PackUse,
     RecentRemoval,
     RecentSticker,
     SyncTokenInfo,
@@ -70,6 +71,7 @@ from stickerhub.services.diagnostics import DiagnosticsService, format_diagnosti
 from stickerhub.services.pack_library import PackLibraryService
 from stickerhub.services.recent_stickers import (
     DIMENSION_MAX,
+    PACK_USE_ID_PATTERN,
     PREVIEW_MAX_LENGTH,
     RECENT_ENTRY_ID_PATTERN,
     RecentStickerService,
@@ -93,6 +95,7 @@ RECENT_API_VERSION = 1
 # 单次合并请求的事件上限（侧边栏按更小的批次发送，保证请求体不超过 MAX_BODY_BYTES）
 RECENT_USES_PER_REQUEST = 50
 RECENT_REMOVALS_PER_REQUEST = 100
+RECENT_PACKS_PER_REQUEST = 50
 # 毫秒时间戳上限（JS Number.MAX_SAFE_INTEGER）
 _MAX_TIMESTAMP_MS = 2**53 - 1
 # 跨域只开放给侧边栏使用的只读接口
@@ -246,11 +249,19 @@ class RecentRemoveIn(BaseModel):
     removed_at: int = Field(ge=1, le=_MAX_TIMESTAMP_MS)
 
 
+class PackUseIn(BaseModel):
+    # pack:<包 ID>（StickerHub 同步包）或 larkpack:<stickerSetId>（飞书原生贴纸包）
+    id: str = Field(pattern=PACK_USE_ID_PATTERN)
+    used_at: int = Field(ge=1, le=_MAX_TIMESTAMP_MS)
+
+
 class RecentMergeIn(BaseModel):
     used: list[RecentUseIn] = Field(default_factory=list, max_length=RECENT_USES_PER_REQUEST)
     removed: list[RecentRemoveIn] = Field(
         default_factory=list, max_length=RECENT_REMOVALS_PER_REQUEST
     )
+    # 贴纸包最近发送时间（侧边栏按它排序贴纸包）
+    packs: list[PackUseIn] = Field(default_factory=list, max_length=RECENT_PACKS_PER_REQUEST)
 
 
 # ---- 应用工厂 ----
@@ -703,7 +714,8 @@ def create_web_app(
     @app.get("/api/sync/recent")
     async def sync_recent(user: SyncUserDep, service: RecentsDep) -> dict[str, Any]:
         entries = await service.list_recent(user.user_id)
-        return _recent_json(user, service, entries)
+        pack_uses = await service.list_pack_uses(user.user_id)
+        return _recent_json(user, service, entries, pack_uses)
 
     @app.post("/api/sync/recent")
     async def merge_recent(
@@ -723,8 +735,10 @@ def create_web_app(
                 for u in body.used
             ],
             [RecentRemoval(entry_id=r.id, removed_at=r.removed_at) for r in body.removed],
+            [PackUse(pack_id=p.id, used_at=p.used_at) for p in body.packs],
         )
-        return _recent_json(user, service, entries)
+        pack_uses = await service.list_pack_uses(user.user_id)
+        return _recent_json(user, service, entries, pack_uses)
 
     # ---- 飞书侧边栏一键上传诊断（Sync Token，只能操作本账号自己的诊断） ----
 
@@ -1022,7 +1036,10 @@ MediaUrlBuilder = Callable[[int, int], str]
 
 
 def _recent_json(
-    user: WebUser, service: RecentStickerService, entries: list[RecentSticker]
+    user: WebUser,
+    service: RecentStickerService,
+    entries: list[RecentSticker],
+    pack_uses: list[PackUse],
 ) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     for entry in entries:
@@ -1044,6 +1061,8 @@ def _recent_json(
         "max": service.max_entries,
         "server_time": service.now_ms(),
         "items": items,
+        # 贴纸包最近发送时间（按时间倒序），侧边栏据此排序底栏与分区
+        "packs": [{"id": p.pack_id, "used_at": p.used_at} for p in pack_uses],
     }
 
 

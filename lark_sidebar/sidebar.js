@@ -3,8 +3,9 @@
  *
  * 由 stickerhub_lark.py 注入到 lark-api.asar 的 lark-api-injected.js 中，在聊天页渲染层运行：
  * 从 StickerHub 后端（/api/sync/packs，Bearer Sync Token）同步贴纸包，融合进飞书原生表情面板——
- * 面板底部追加一行 StickerHub 二层 Tab 栏（最近 + 各包封面，右侧搜索 / 刷新 / 设置），点二层 Tab
- * 在原生内容区上覆盖显示 StickerHub 内容（5 列网格），点原生 Tab 即恢复原生视图；原生表情按钮
+ * 面板顶部插入一行顶栏（Emoji / 表情两个页签，对齐 Telegram）：「表情」在顶栏以下覆盖显示统一滚动流
+ * （最近使用 → 飞书收藏 ❤️ → 同步包 → 飞书原生贴纸包，底栏按分区跳转、同步包按最近发送排序），
+ * 「Emoji」切回飞书原生面板（原生面板始终保持挂载，收藏与原生包从它的组件数据只读读取）；原生表情按钮
  * 改为七彩图标作为注入成功提示（有新版本时带红点）。
  * 点击贴纸经编辑器 Fiber 上的原生 sendStickerMessage 发出 type=10 贴纸。
  * 贴纸还没有飞书 key 时，读取原图经飞书客户端 SDK 命令 UPLOAD_SECURE_IMAGE 上传拿到 token，
@@ -39,7 +40,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.3';
+var STICKERHUB_LARK_VERSION = '1.8.4';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -703,7 +704,36 @@ var SHL = (function () {
   var MAX_SAFE_MS = 9007199254740991;
 
   function emptyRecentStore() {
-    return { v: RECENT_STORE_VERSION, list: [], listOwner: '', bindings: [], pending: [] };
+    return { v: RECENT_STORE_VERSION, list: [], listOwner: '', bindings: [], pending: [], packs: [] };
+  }
+
+  /*
+   * 贴纸包「最近发送」时间（底栏与分区按最近发送排序，对齐 Telegram），随最近使用一起按账号同步：
+   * - 标识：StickerHub 同步包为 'pack:<包 ID>'，飞书原生贴纸包为 'larkpack:<stickerSetId>'；
+   * - 本机缓存 packs：[{ id, at }]，与 list 同属 listOwner 账号；待上传操作为 { op: 'pack', id, at, owner }，
+   *   与最近使用共用待上传队列、归属规则与分批上传（请求体 packs 字段）；
+   * - 后端不支持（响应没有 packs 字段）或暂时不可达时，本机照常按这些时间排序（本地降级）。
+   */
+  var PACK_USE_ID_RE = /^(?:pack:\d{1,18}|larkpack:[A-Za-z0-9_-]{1,64})$/;
+  var PACK_USE_MAX = 100;
+
+  function validPackUseId(id) {
+    return typeof id === 'string' && PACK_USE_ID_RE.test(id);
+  }
+
+  // 合并若干 [{ id, at }]：同一包取较新的时间，按时间倒序保留前 PACK_USE_MAX 个
+  function mergePackUses(lists) {
+    var map = {};
+    (lists || []).forEach(function (list) {
+      (Array.isArray(list) ? list : []).forEach(function (x) {
+        var at = x && validAt(x.at);
+        if (!at || !validPackUseId(x.id)) return;
+        if (!map[x.id] || at > map[x.id]) map[x.id] = at;
+      });
+    });
+    return Object.keys(map).map(function (id) { return { id: id, at: map[id] }; })
+      .sort(function (a, b) { return b.at - a.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0); })
+      .slice(0, PACK_USE_MAX);
   }
 
   function validRecentId(id) {
@@ -732,6 +762,7 @@ var SHL = (function () {
     return {
       v: RECENT_STORE_VERSION, list: store.list.slice(), listOwner: store.listOwner,
       bindings: store.bindings.slice(), pending: store.pending.slice(),
+      packs: Array.isArray(store.packs) ? store.packs.slice() : [],
     };
   }
 
@@ -758,9 +789,12 @@ var SHL = (function () {
           if (r) store.pending.push({ op: 'use', id: r.id, entry: r.entry, at: validAt(x.at), owner: x.owner });
         } else if (x.op === 'remove' && validRecentId(x.id)) {
           store.pending.push({ op: 'remove', id: x.id, entry: null, at: validAt(x.at), owner: x.owner });
+        } else if (x.op === 'pack' && validPackUseId(x.id)) {
+          store.pending.push({ op: 'pack', id: x.id, entry: null, at: validAt(x.at), owner: x.owner });
         }
       });
       store.pending = store.pending.slice(-RECENT_PENDING_MAX);
+      store.packs = mergePackUses([raw.packs]);
       return store;
     }
     if (raw && typeof raw === 'object' && typeof raw.fp === 'string' && raw.fp && Array.isArray(raw.list)) {
@@ -809,7 +843,7 @@ var SHL = (function () {
       });
     }
     store.pending.forEach(function (x) {
-      if (owners.indexOf(x.owner) === -1) return;
+      if (owners.indexOf(x.owner) === -1 || x.op === 'pack') return;
       var m = touch(x.id);
       if (x.op === 'use') {
         if (x.at > m.usedAt) { m.usedAt = x.at; m.entry = x.entry; }
@@ -822,6 +856,19 @@ var SHL = (function () {
       .sort(function (a, b) { return b.usedAt - a.usedAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0); })
       .slice(0, RECENT_MAX)
       .map(function (m) { return m.entry; });
+  }
+
+  // 当前凭据下各贴纸包的最近发送时间 { id: at }：已确认账号的本机缓存与属于当前凭据的待上传操作取较新值
+  function packUseView(store, fp) {
+    var out = {};
+    if (!store || !fp) return out;
+    var account = recentAccountOf(store, fp);
+    var owners = recentOwners(store, fp);
+    var lists = [];
+    if (account && store.listOwner === account) lists.push(store.packs);
+    lists.push(store.pending.filter(function (x) { return x.op === 'pack' && owners.indexOf(x.owner) !== -1; }));
+    mergePackUses(lists).forEach(function (x) { out[x.id] = x.at; });
+    return out;
   }
 
   // 超出上限时优先丢弃不属于当前凭据的最早操作，仍超出时才丢弃当前凭据的最早操作
@@ -838,7 +885,8 @@ var SHL = (function () {
     return out;
   }
 
-  // 记录一次本机操作：op 为 { op: 'use', entry } 或 { op: 'remove', id }；返回新的缓存（不修改入参）。
+  // 记录一次本机操作：op 为 { op: 'use', entry }、{ op: 'remove', id } 或 { op: 'pack', id }（贴纸包最近发送）；
+  // 返回新的缓存（不修改入参）。
   // 时间戳严格递增，保证同一毫秒内的多次操作仍按先后排序。
   function recordRecentOp(store, op, fp, nowMs) {
     if (!fp || !op) return store;
@@ -850,7 +898,7 @@ var SHL = (function () {
       if (!r) return base;
       id = r.id;
       entry = r.entry;
-    } else if (op.op === 'remove' && validRecentId(op.id)) {
+    } else if ((op.op === 'remove' && validRecentId(op.id)) || (op.op === 'pack' && validPackUseId(op.id))) {
       id = op.id;
     } else {
       return base;
@@ -858,6 +906,7 @@ var SHL = (function () {
     var last = 0;
     base.list.forEach(function (x) { if (x.at > last) last = x.at; });
     base.pending.forEach(function (x) { if (x.at > last) last = x.at; });
+    (base.packs || []).forEach(function (x) { if (x.at > last) last = x.at; });
     var at = Math.min(Math.max(Math.floor(Number(nowMs) || 0), last + 1), MAX_SAFE_MS);
     var account = recentAccountOf(base, fp);
     var owner = account ? 'a:' + account : 'f:' + fp;
@@ -904,8 +953,11 @@ var SHL = (function () {
   function recentRequestBody(ops) {
     var used = [];
     var removed = [];
+    var packs = [];
     (ops || []).forEach(function (x) {
-      if (x.op === 'use') {
+      if (x.op === 'pack') {
+        packs.push({ id: x.id, used_at: x.at });
+      } else if (x.op === 'use') {
         var item = { id: x.id, used_at: x.at };
         if (x.entry && typeof x.entry === 'object') {
           item.width = x.entry.width;
@@ -917,7 +969,9 @@ var SHL = (function () {
         removed.push({ id: x.id, removed_at: x.at });
       }
     });
-    return { used: used, removed: removed };
+    var body = { used: used, removed: removed };
+    if (packs.length) body.packs = packs; // 只在有包操作时带上，请求体与旧版本保持一致
+    return body;
   }
 
   // 解析后端返回的列表；结构不符时返回 null（按同步失败处理，不改本机缓存）
@@ -935,7 +989,14 @@ var SHL = (function () {
         : recentRecord(id);
       if (r && at && r.id === id) list.push({ id: r.id, entry: r.entry, at: at });
     });
-    return { account: account, list: list.slice(0, RECENT_MAX) };
+    // packs：贴纸包最近发送时间；旧版本后端没有这个字段时为 null（本机降级保存）
+    var packs = null;
+    if (Array.isArray(json.packs)) {
+      packs = mergePackUses([json.packs.map(function (x) {
+        return x && typeof x === 'object' ? { id: x.id, at: x.used_at } : null;
+      })]);
+    }
+    return { account: account, list: list.slice(0, RECENT_MAX), packs: packs };
   }
 
   /*
@@ -959,9 +1020,17 @@ var SHL = (function () {
     next.bindings = base.bindings.filter(function (b) { return b.fp !== fp; });
     next.bindings.push({ fp: fp, account: account });
     next.bindings = next.bindings.slice(-RECENT_BINDINGS_MAX);
+    var ownPacks = base.listOwner === account ? base.packs || [] : [];
     if (adoptList) {
       next.list = parsed.list.slice();
       next.listOwner = account;
+    }
+    if (parsed.packs) {
+      if (adoptList) next.packs = parsed.packs.slice();
+    } else if (next.listOwner === account) {
+      // 后端不支持包排序同步：已上传的包操作不再重发，改为保存在本机缓存里继续参与排序
+      var sentPacks = (sent || []).filter(function (x) { return x.op === 'pack'; });
+      next.packs = mergePackUses([ownPacks, sentPacks]);
     }
     return next;
   }
@@ -971,6 +1040,7 @@ var SHL = (function () {
     var next = copyRecentStore(store && store.v === RECENT_STORE_VERSION ? store : emptyRecentStore());
     next.list = [];
     next.listOwner = '';
+    next.packs = [];
     return next;
   }
 
@@ -1135,6 +1205,379 @@ var SHL = (function () {
   function closeAfterSendEnabled(settings) {
     var v = settings && typeof settings === 'object' ? settings.closeAfterSend : undefined;
     return typeof v === 'boolean' ? v : true;
+  }
+
+  // ---------------------------------------------------------------- 表情面板：统一滚动流（对齐 Telegram 布局）
+  /*
+   * 表情页签是一条纵向连续滚动流：最近使用 → 飞书收藏 ❤️ → StickerHub 同步包 → 飞书原生贴纸包，
+   * 底栏按分区跳转，滚动时高亮当前分区。以下为纯逻辑（分区构建、排序、按需渲染的行布局、右键菜单项），
+   * UI 只负责把结果画出来。
+   */
+  var RECENT_SHOW = 20; // 最近使用显示 5 列 × 4 排（存储上限仍为 RECENT_MAX）
+  var FAVORITES_PACK = { id: '__favorites__', name: '飞书收藏' };
+  var NATIVE_SET_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  var NATIVE_DATA_ANCESTORS = 40;
+  var NATIVE_DATA_SUBTREE = 4000;
+  var NATIVE_DATA_HOOKS = 30;
+
+  // 一张飞书原生贴纸（收藏或原生包内的贴纸对象）→ 可渲染、可发送的条目；没有有效 key 时返回 null
+  // 显示图与「最近使用」共用 nativeImageSources（AKKIA-794）：原图缓存 → 原图地址 → 兜底缩略图，不用 thumbnail / smallUrl；
+  // item.raw 保留原生贴纸对象交给 nativeStickerImg 渲染，item.url 为第一个原图地址（复制为图片、记录预览用）
+  function nativeStickerEntry(raw, pack) {
+    var found = stickerImageOf(raw);
+    if (!found) return null;
+    var url = found.originalUrls[0] || '';
+    var n = nativeRecent({ key: found.key, width: found.width, height: found.height, preview: url });
+    if (!n) return null;
+    return {
+      id: NATIVE_PREFIX + n.key,
+      pack: pack || NATIVE_PACK,
+      native: true,
+      item: {
+        id: NATIVE_PREFIX + n.key, key: n.key, width: n.width, height: n.height, thumbUrl: url, url: url, emoji: '',
+        native: n, raw: raw,
+      },
+    };
+  }
+
+  // ❤️ 收藏（customizedStickers，原生顺序）→ 条目数组；入参不是数组时返回 null（表示没读到）
+  function favoriteEntries(raw) {
+    if (!Array.isArray(raw)) return null;
+    var out = [];
+    var seen = {};
+    raw.forEach(function (s) {
+      var e = nativeStickerEntry(s, FAVORITES_PACK);
+      if (e && !seen[e.id]) { seen[e.id] = true; out.push(e); }
+    });
+    return out;
+  }
+
+  // 原生包封面：icon / cover / preview 可能是地址字符串或图片对象（底栏 24px 小图，缩略图也可用）；都没有时用第一张贴纸
+  function coverUrlOf(value) {
+    if (typeof value === 'string') return isHttpUrl(value) ? value : '';
+    if (!value || typeof value !== 'object') return '';
+    var image = value.image && typeof value.image === 'object' ? value.image : value;
+    var holders = [image.origin, image, image.middle, image.thumbnail];
+    for (var i = 0; i < holders.length; i++) {
+      var u = holders[i] && typeof holders[i] === 'object' ? firstHttpUrl(holders[i].urls) : '';
+      if (u) return u;
+    }
+    return '';
+  }
+
+  // 飞书原生贴纸包（userStickerSets）→ [{ id: 'larkpack:<stickerSetId>', setId, name, coverUrl, entries }]
+  function nativeStickerSets(raw) {
+    if (!Array.isArray(raw)) return [];
+    var out = [];
+    var seen = {};
+    raw.forEach(function (set) {
+      if (!set || typeof set !== 'object') return;
+      var setId = set.stickerSetId == null ? '' : String(set.stickerSetId);
+      if (!NATIVE_SET_ID_RE.test(setId) || seen[setId]) return;
+      seen[setId] = true;
+      var name = String(set.title == null ? '' : set.title).replace(/\s+/g, ' ').trim() || '飞书贴纸包';
+      var pack = { id: 'larkpack:' + setId, name: name };
+      var entries = [];
+      var ids = {};
+      (Array.isArray(set.stickers) ? set.stickers : []).forEach(function (s) {
+        var e = nativeStickerEntry(s, pack);
+        if (e && !ids[e.id]) { ids[e.id] = true; entries.push(e); }
+      });
+      var cover = coverUrlOf(set.icon) || coverUrlOf(set.cover) || coverUrlOf(set.preview) ||
+        (entries[0] ? entries[0].item.thumbUrl : '');
+      out.push({ id: pack.id, setId: setId, name: name, coverUrl: cover, entries: entries });
+    });
+    return out;
+  }
+
+  // 一个 Fiber 上可能带原生数据的值：props、类组件实例的 props / state、hooks 的状态（含数组首元素与 ref.current）
+  function nativeDataHolders(fiber) {
+    var out = [];
+    var mp = fiber.memoizedProps;
+    if (mp && typeof mp === 'object') out.push(mp);
+    if (fiber.tag === 1) {
+      var inst = fiber.stateNode;
+      if (inst && typeof inst === 'object') { out.push(inst.props); out.push(inst.state); }
+      return out;
+    }
+    var hook = fiber.memoizedState;
+    for (var i = 0; hook && typeof hook === 'object' && i < NATIVE_DATA_HOOKS && 'next' in hook; i++) {
+      var st = hook.memoizedState;
+      if (st && typeof st === 'object') {
+        out.push(st);
+        if (Array.isArray(st) && st[0] && typeof st[0] === 'object') out.push(st[0]);
+        if (st.current && typeof st.current === 'object') out.push(st.current);
+      }
+      hook = hook.next;
+    }
+    return out;
+  }
+
+  /*
+   * 在原生表情面板的组件上找 ❤️ 收藏（customizedStickers）与原生贴纸包（userStickerSets）：
+   * 先沿面板宿主 Fiber 向上（面板容器组件的 props / hooks），再在面板子树里找（限定节点数）。
+   * 返回 { favorites, sets }，没找到的为 null。只读属性，不调用任何函数。
+   */
+  function findNativeStickerData(fiber, options) {
+    var out = { favorites: null, sets: null };
+    if (!fiber) return out;
+    var visit = function (node) {
+      var holders;
+      try { holders = nativeDataHolders(node); } catch (e) { return false; }
+      for (var i = 0; i < holders.length; i++) {
+        var h = holders[i];
+        if (!h || typeof h !== 'object') continue;
+        if (!out.favorites && Array.isArray(h.customizedStickers)) out.favorites = h.customizedStickers;
+        if (!out.sets && Array.isArray(h.userStickerSets)) out.sets = h.userStickerSets;
+      }
+      return Boolean(out.favorites && out.sets);
+    };
+    var maxUp = (options && options.ancestors) || NATIVE_DATA_ANCESTORS;
+    var path = options && Array.isArray(options.path) ? options.path : null;
+    if (path) {
+      // 已在当前提交树里定位：沿这条路径向上（不用可能指向旧 Fiber 的 return 指针）
+      for (var p = path.length - 1, k = 0; p >= 0 && k < maxUp; p--, k++) {
+        if (visit(path[p])) return out;
+      }
+    } else {
+      for (var up = fiber, d = 0; up && d < maxUp; up = up.return, d++) {
+        if (visit(up)) return out;
+      }
+    }
+    var limit = (options && options.subtree) || NATIVE_DATA_SUBTREE;
+    var stack = fiber.child ? [fiber.child] : [];
+    for (var n = 0; stack.length && n < limit; n++) {
+      var node = stack.pop();
+      if (visit(node)) return out;
+      if (node.sibling) stack.push(node.sibling);
+      if (node.child) stack.push(node.child);
+    }
+    return out;
+  }
+
+  /*
+   * 从当前提交的 Fiber 树（FiberRoot.current）读取原生面板数据：先在树里找到 stateNode 正好是面板根节点的
+   * 宿主 Fiber，再沿这条路径向上、在它的子树里找。DOM 节点上的 Fiber 指针可能还指向上一次渲染的旧 Fiber
+   * （React 双缓冲），直接从它读会拿到删除 / 添加收藏之前的数据。定位不到时返回 { favorites: null, sets: null }。
+   */
+  function nativeDataFromTree(treeRoot, el, options) {
+    var path = treeRoot && el ? hostPathOf(treeRoot, el, options && options.limit) : null;
+    if (!path || !path.length) return { favorites: null, sets: null };
+    return findNativeStickerData(path[path.length - 1], {
+      path: path, ancestors: options && options.ancestors, subtree: options && options.subtree,
+    });
+  }
+
+  // 原生数据的内容指纹（条目标识与显示图、包名与封面），用于判断是否需要重画
+  function nativeDataSignature(nat) {
+    if (!nat) return '';
+    var ids = function (list) { return (list || []).map(function (e) { return e.id + '=' + e.item.thumbUrl; }).join(','); };
+    var fav = Array.isArray(nat.favorites) ? ids(nat.favorites) : '-';
+    var sets = (nat.sets || []).map(function (s) { return s.id + '|' + s.name + '|' + s.coverUrl + '|' + ids(s.entries); });
+    return fav + '#' + sets.join(';');
+  }
+
+  // 按最近发送排序：发送过的按时间倒序排在前面，没发送过的保持原有顺序
+  function orderByUse(list, usage, idOf) {
+    var use = usage || {};
+    return (list || []).map(function (x, i) { return { x: x, i: i, at: Number(use[idOf(x)]) || 0 }; })
+      .sort(function (a, b) { return b.at - a.at || a.i - b.i; })
+      .map(function (o) { return o.x; });
+  }
+
+  function hubPackUseId(pack) { return 'pack:' + String(pack && pack.id); }
+
+  /*
+   * 发送后要移到组内最前的包：只有在该包自己的分区里点击发送才重排（对齐 Telegram），
+   * 从「最近使用」、❤️ 收藏或搜索结果发送都不重排。返回包排序标识或空串。
+   */
+  function packTouchOf(section) {
+    if (!section) return '';
+    var id = section.kind === 'pack' ? hubPackUseId(section.pack) : section.kind === 'lark' ? section.key : '';
+    return validPackUseId(id) ? id : '';
+  }
+
+  /*
+   * 构建滚动流分区。input：{ recent: resolveRecent 的结果, favorites: favoriteEntries 的结果（null 为没读到）,
+   * packs: 同步包, nativeSets: nativeStickerSets 的结果, usage: packUseView 的结果, query: 搜索词 }。
+   * 有搜索词时只返回一个搜索结果分区（只搜 StickerHub 贴纸，飞书收藏不参与）。没有原生包时不出现原生包分区。
+   */
+  function buildSections(input) {
+    var inp = input || {};
+    var packs = inp.packs || [];
+    if (String(inp.query || '').trim()) {
+      return [{ key: 'search', kind: 'search', title: '搜索结果', entries: searchItems(packs, inp.query) }];
+    }
+    var sections = [
+      { key: 'recent', kind: 'recent', title: '最近使用', icon: '🕘', entries: (inp.recent || []).slice(0, RECENT_SHOW) },
+      {
+        key: 'favorites', kind: 'favorites', title: '飞书收藏', icon: '❤️', entries: inp.favorites || [],
+        addCell: true, unavailable: !Array.isArray(inp.favorites),
+      },
+    ];
+    orderByUse(packs, inp.usage, hubPackUseId).forEach(function (pack) {
+      sections.push({
+        key: 'pack:' + pack.id, kind: 'pack', title: pack.name, count: pack.items.length, cover: pack.coverUrl,
+        pack: pack,
+        entries: pack.items.map(function (it) { return { id: recentId(pack.id, it.id), pack: pack, item: it, native: false }; }),
+      });
+    });
+    orderByUse(inp.nativeSets || [], inp.usage, function (s) { return s.id; }).forEach(function (set) {
+      sections.push({
+        key: set.id, kind: 'lark', title: set.name, count: set.entries.length, cover: set.coverUrl, setId: set.setId,
+        entries: set.entries,
+      });
+    });
+    return sections;
+  }
+
+  // 最近使用里的飞书原生贴纸：仍在 ❤️ 收藏或原生包里时带上当前的原生贴纸对象（原图地址可能比记录时更新），
+  // 渲染时与 ❤️ 区域走同一个来源函数，记录里的兜底缩略图保留
+  function withLiveNativeImages(recent, liveLists) {
+    var live = {};
+    (liveLists || []).forEach(function (list) {
+      (list || []).forEach(function (e) { if (e && e.native && e.item.raw && !live[e.id]) live[e.id] = e.item; });
+    });
+    return (recent || []).map(function (e) {
+      var hit = e.native ? live[e.id] : null;
+      if (!hit) return e;
+      var item = {};
+      Object.keys(e.item).forEach(function (k) { item[k] = e.item[k]; });
+      item.raw = hit.raw;
+      if (hit.url) { item.thumbUrl = hit.url; item.url = hit.url; }
+      return { id: e.id, pack: e.pack, item: item, native: true };
+    });
+  }
+
+  // 交给 nativeStickerImg 的原生贴纸：有原生贴纸对象时用它（带上记录的兜底缩略图），否则用最近使用记录
+  function nativeImageInput(item) {
+    if (!item) return null;
+    if (!item.raw || typeof item.raw !== 'object') return item.native || null;
+    var out = {};
+    Object.keys(item.raw).forEach(function (k) { out[k] = item.raw[k]; });
+    out.preview = item.native && item.native.preview && safeThumb(item.native.preview) ? item.native.preview : '';
+    return out;
+  }
+
+  /*
+   * 按需渲染的行布局：每个分区一行标题，之后每 columns 格一行（❤️ 分区第一格是 ＋）；空分区一行提示。
+   * 返回 { rows: [{ type: 'header'|'cells'|'empty', section, cells, top, height }], height, offsets: { 分区 key: top } }。
+   */
+  function layoutRows(sections, opts) {
+    var o = opts || {};
+    var columns = o.columns || GRID_COLUMNS;
+    var cell = o.cellSize || 80;
+    var header = o.headerHeight || 28;
+    var empty = o.emptyHeight || 44;
+    var rows = [];
+    var offsets = {};
+    var top = 0;
+    (sections || []).forEach(function (s) {
+      offsets[s.key] = top;
+      rows.push({ type: 'header', section: s, top: top, height: header });
+      top += header;
+      var cells = s.addCell ? [{ add: true }].concat(s.entries) : s.entries.slice();
+      for (var i = 0; i < cells.length; i += columns) {
+        rows.push({ type: 'cells', section: s, cells: cells.slice(i, i + columns), top: top, height: cell });
+        top += cell;
+      }
+      if (!s.entries.length) {
+        rows.push({ type: 'empty', section: s, top: top, height: empty });
+        top += empty;
+      }
+    });
+    return { rows: rows, height: top, offsets: offsets };
+  }
+
+  /*
+   * 滚动流的总高度：在行布局高度之外补足底部空白，保证最后一个分区（以及其他尾部短分区）也能滚到视口顶部，
+   * 点底栏跳转后滚动位置不会被滚动上限截住、高亮回退到前一个分区；手动滚到底时高亮最后一个分区。
+   */
+  function flowHeight(layout, viewHeight) {
+    var offsets = (layout && layout.offsets) || {};
+    var last = 0;
+    Object.keys(offsets).forEach(function (k) { if (offsets[k] > last) last = offsets[k]; });
+    var h = (layout && layout.height) || 0;
+    return Math.max(h, last + Math.max(0, Number(viewHeight) || 0));
+  }
+
+  // 可见区域（上下各多渲染 overscan 像素）内的行下标范围 [start, end)
+  function visibleRows(layout, scrollTop, viewHeight, overscan) {
+    var rows = (layout && layout.rows) || [];
+    var pad = overscan == null ? 240 : overscan;
+    var top = Number(scrollTop) || 0;
+    var lo = Math.max(0, top - pad);
+    var hi = top + (Number(viewHeight) || 0) + pad;
+    var start = rows.length;
+    var end = rows.length;
+    for (var i = 0; i < rows.length; i++) {
+      if (rows[i].top + rows[i].height > lo) { start = i; break; }
+    }
+    for (var j = start; j < rows.length; j++) {
+      if (rows[j].top >= hi) { end = j; break; }
+    }
+    return { start: start, end: end };
+  }
+
+  // 当前滚动位置所在的分区 key（底栏高亮）：最后一个起点不晚于滚动位置的分区
+  function sectionAt(layout, scrollTop) {
+    var offsets = (layout && layout.offsets) || {};
+    var key = '';
+    var best = -1;
+    var top = (Number(scrollTop) || 0) + 1;
+    Object.keys(offsets).forEach(function (k) {
+      if (offsets[k] <= top && offsets[k] > best) { best = offsets[k]; key = k; }
+    });
+    return key;
+  }
+
+  /*
+   * 右键菜单项（整个面板的删除操作统一走右键）：所有贴纸都有「发送」与「复制为图片」
+   * （飞书原生贴纸没有可读取的图片地址时不可复制）；最近使用外加「从最近使用移除」；
+   * 飞书收藏外加「从飞书收藏删除…」（切到飞书原生收藏，由飞书完成删除与确认）。
+   */
+  function contextMenuItems(kind, entry) {
+    var canCopy = Boolean(entry && (!entry.native || (entry.item && isHttpUrl(entry.item.url))));
+    var items = [{ id: 'send', label: '发送' }, { id: 'copy', label: '复制为图片', disabled: !canCopy }];
+    if (kind === 'recent') items.push({ id: 'remove-recent', label: '从最近使用移除' });
+    if (kind === 'favorites') items.push({ id: 'delete-favorite', label: '从飞书收藏删除…', danger: true });
+    return items;
+  }
+
+  /*
+   * 诊断：统一面板读到的原生数据概况（只有数量与图片来源分布，不含 key、地址与包名），
+   * 用于确认 ❤️ 收藏 / 原生包是否读到、显示图来自原图还是退回了缩略图或 smallUrl。
+   */
+  function summarizePanelData(favRaw, setsRaw, nativeTabs, panelTab) {
+    // original：有原图地址；small：只有低清 smallUrl（不使用，显示兜底或占位）；none：都没有
+    var sources = { original: 0, small: 0, none: 0 };
+    var count = function (list) {
+      (Array.isArray(list) ? list : []).slice(0, 500).forEach(function (s) {
+        var src = nativeImageSources(s);
+        var kind = src && src.urls.length ? 'original' : s && isHttpUrl(s.smallUrl) ? 'small' : 'none';
+        sources[kind]++;
+      });
+    };
+    count(favRaw);
+    var setStickers = 0;
+    (Array.isArray(setsRaw) ? setsRaw : []).slice(0, 50).forEach(function (set) {
+      var list = set && Array.isArray(set.stickers) ? set.stickers : [];
+      setStickers += list.length;
+      count(list);
+    });
+    return {
+      panelTab: panelTabOf(panelTab),
+      favorites: Array.isArray(favRaw) ? favRaw.length : null,
+      sets: Array.isArray(setsRaw) ? setsRaw.length : null,
+      setStickers: setStickers,
+      imageSources: sources,
+      nativeTabs: toInt(nativeTabs, 0),
+    };
+  }
+
+  // 记住上次使用的顶栏页签：'stickers'（表情，默认）或 'emoji'（飞书原生小黄脸）
+  function panelTabOf(value) {
+    return value === 'emoji' ? 'emoji' : 'stickers';
   }
 
   /*
@@ -1593,7 +2036,7 @@ var SHL = (function () {
         if (!live(ctx)) return 'stale';
         if (native) {
           deps.toast('飞书原生贴纸发送失败：' + String((e && e.message) || e) +
-            '（记录可能已失效，可在原生面板重新发送，或悬停右上角 × 移除这条记录）', 4500);
+            '（记录可能已失效，可在 ❤️ 收藏或飞书贴纸包里重新发送，或右键移除这条记录）', 4500);
           return 'failed';
         }
         if (allowRetry) {
@@ -2893,7 +3336,7 @@ var SHL = (function () {
   var DIAG_UPLOAD_MAX = 256 * 1024;
   var DIAG_UPLOAD_SECTIONS = [
     'version', 'viewport', 'editors', 'nativePanel', 'toolbarScope', 'toolbarButtons', 'themeVars', 'emojiPanel',
-    'emojiButton', 'nativeStickerProbe', 'runtimeProbe', 'hotUpdate', 'nativeCapabilities',
+    'emojiButton', 'nativeStickerProbe', 'runtimeProbe', 'hotUpdate', 'nativeCapabilities', 'stickerPanel',
   ];
   var CONSOLE_SUMMARY_LEVELS = ['input', 'result', 'info', 'log', 'warn', 'error'];
   var DIAG_REDACTED = '[REDACTED]';
@@ -3456,15 +3899,11 @@ var SHL = (function () {
     return Math.max(-SHIFT_MAX, Math.min(SHIFT_MAX, Math.round(next)));
   }
 
-  // 覆盖层相对面板根容器的位置：与原生内容区等宽等高
-  function overlayBox(scrollerRect, rootRect) {
-    if (!scrollerRect || !rootRect) return null;
-    return {
-      left: scrollerRect.x - rootRect.x,
-      top: scrollerRect.y - rootRect.y,
-      width: scrollerRect.w,
-      height: scrollerRect.h,
-    };
+  // 覆盖层相对面板根容器的位置：顶栏以下的整个面板（原生内容区与原生底栏都被盖住，原生面板保持挂载）
+  function overlayBox(barRect, rootRect) {
+    if (!barRect || !rootRect) return null;
+    var top = barRect.y + barRect.h - rootRect.y;
+    return { left: 0, top: top, width: rootRect.w, height: rootRect.h - top };
   }
 
   function isOwnTarget(target, owners) {
@@ -3474,8 +3913,8 @@ var SHL = (function () {
   function px(n) { return Math.round(n) + 'px'; }
 
   /*
-   * 把 StickerHub 二层 Tab 栏与覆盖层追加到面板根容器末尾。
-   * parts：{ root, popup, scroller }；own：{ bar, overlay }；onNativeClick()：点击面板内任意非 StickerHub 节点
+   * 把 StickerHub 顶栏（Emoji / 表情页签）插到面板根容器最前面，覆盖层追加到末尾（绝对定位，盖住顶栏以下）。
+   * parts：{ root, popup }；own：{ bar, overlay }；onNativeClick()（可选）：点击面板内任意非 StickerHub 节点
    * （即飞书原生 Tab、原生贴纸等）时回调，用于隐藏覆盖层。返回 attachment，交给 settle / detach。
    */
   function attachToPanel(parts, own, getStyle, onNativeClick) {
@@ -3498,11 +3937,11 @@ var SHL = (function () {
       listener: null,
     };
     if (!cs || cs.position === 'static' || !cs.position) root.style.position = 'relative';
-    root.appendChild(own.bar);
+    root.insertBefore(own.bar, root.firstChild || null);
     root.appendChild(own.overlay);
     var afterRoot = rectOf(root) || { h: 0 };
     if (needsRootHeight(beforeRoot.h, afterRoot.h, BAR_HEIGHT)) root.style.height = px(beforeRoot.h + BAR_HEIGHT);
-    // 外层弹窗是固定高度时同样加高，否则二层 Tab 栏会被裁掉
+    // 外层弹窗是固定高度时同样加高，否则顶栏会被裁掉
     var afterPopup = rectOf(popup) || { h: 0 };
     if (popup !== root && needsRootHeight(beforePopup.h, afterPopup.h, BAR_HEIGHT)) {
       popup.style.height = px(beforePopup.h + BAR_HEIGHT);
@@ -3511,12 +3950,12 @@ var SHL = (function () {
       if (!isOwnTarget(e && e.target, [own.bar, own.overlay]) && onNativeClick) onNativeClick(e);
     };
     root.addEventListener('click', att.listener, true); // fx-allow: 飞书面板根容器上的监听，detachFromPanel 移除（卸载时经 fx.onDispose 执行）
-    settlePanel(att, parts.scroller);
+    settlePanel(att);
     return att;
   }
 
   // 校正弹窗位置并对齐覆盖层；弹窗或飞书定位库重排后再次调用即可收敛
-  function settlePanel(att, scroller) {
+  function settlePanel(att) {
     if (!att) return;
     var pr = rectOf(att.popup);
     if (pr) {
@@ -3526,7 +3965,7 @@ var SHL = (function () {
         att.popup.style.marginTop = px(att.baseMargin + next);
       }
     }
-    var box = scroller ? overlayBox(rectOf(scroller), rectOf(att.root)) : null;
+    var box = overlayBox(rectOf(att.own.bar), rectOf(att.root));
     if (box && box.width > 0 && box.height > 0) {
       var st = att.own.overlay.style;
       st.left = px(box.left);
@@ -3565,62 +4004,93 @@ var SHL = (function () {
     return Boolean(att && att.own.bar.parentElement === att.root && att.own.overlay.parentElement === att.root);
   }
 
+  /*
+   * 飞书原生表情面板底栏（.sticker-set-toolbar）的页签，按显示顺序：0 小黄脸、1 ❤️ 收藏、2 起为原生贴纸包；
+   * 不含右侧「更多」按钮。找不到底栏时返回空数组。
+   */
+  var NATIVE_TOOLBAR_SEL = '.sticker-set-toolbar';
+  var NATIVE_TOOLBAR_ITEM_SEL = '.toolbar-item';
+  var NATIVE_TAB_EMOJI = 0;
+  var NATIVE_TAB_FAVORITES = 1;
+
+  function nativeToolbarItems(panelRoot) {
+    var bar = panelRoot && typeof panelRoot.querySelector === 'function' ? panelRoot.querySelector(NATIVE_TOOLBAR_SEL) : null;
+    if (!bar) return [];
+    var list;
+    try { list = Array.prototype.slice.call(bar.querySelectorAll(NATIVE_TOOLBAR_ITEM_SEL)); } catch (e) { return []; }
+    return list.filter(function (n) { return !/(^|\s)toolbar-item-more-button(\s|$)/.test(classOf(n)); });
+  }
+
   // ---- 样式（全部优先引用飞书原生主题变量，带浅色 fallback）
 
   function panelCss() {
     var stops = RAINBOW_STOPS.join(',');
     return [
+      // 顶栏：Emoji / 表情两个页签
       '.shl-bar{display:flex;align-items:center;box-sizing:border-box;width:100%;height:' + BAR_HEIGHT + 'px;',
-      'flex:0 0 ' + BAR_HEIGHT + 'px;padding:0 6px 0 8px;gap:4px;',
-      'border-top:1px solid var(--line-divider-default,rgba(31,35,41,.15));background:var(--bg-float,#fff);',
-      'color:var(--text-title,#1f2329);font:12px/1.4 -apple-system,BlinkMacSystemFont,sans-serif}',
-      '.shl-bar .shl-tabs{flex:1;min-width:0;display:flex;align-items:center;gap:2px;overflow-x:auto;overflow-y:hidden;',
-      'scrollbar-width:none}',
-      '.shl-bar .shl-tabs::-webkit-scrollbar{display:none}',
+      'flex:0 0 ' + BAR_HEIGHT + 'px;padding:0 8px;gap:4px;',
+      'border-bottom:1px solid var(--line-divider-default,rgba(31,35,41,.15));background:var(--bg-float,#fff);',
+      'color:var(--text-title,#1f2329);font:13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif}',
       '.shl-bar button,.shl-overlay button{border:0;background:transparent;color:inherit;cursor:pointer;',
       'border-radius:6px;font:inherit}',
       '.shl-bar button:hover,.shl-overlay button:hover{background:var(--fill-hover,rgba(31,35,41,.08))}',
-      '.shl-bar .shl-tab{flex:0 0 auto;width:30px;height:30px;padding:0;display:flex;align-items:center;',
-      'justify-content:center;font-size:16px}',
-      '.shl-bar .shl-tab img{width:24px;height:24px;object-fit:contain}',
-      '.shl-bar .shl-tab span{font-size:11px;color:var(--text-caption,#646a73)}',
-      '.shl-bar .shl-tab.active{background:var(--fill-selected,rgba(51,112,255,.15))}',
-      '.shl-bar .shl-tools{flex:0 0 auto;display:flex;align-items:center;gap:2px;padding-left:4px;',
-      'border-left:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
-      '.shl-bar .shl-tool{position:relative;width:28px;height:28px;padding:0;font-size:14px;',
-      'color:var(--icon-n2,#646a73)}',
-      '.shl-bar .shl-tool.active{background:var(--fill-active,rgba(31,35,41,.12));',
-      'color:var(--primary-pri-500,#3370ff)}',
+      '.shl-bar .shl-mode{height:26px;padding:0 12px;color:var(--text-caption,#646a73)}',
+      '.shl-bar .shl-mode.active{color:var(--text-title,#1f2329);font-weight:600;',
+      'background:var(--fill-selected,rgba(51,112,255,.15))}',
+      '.shl-dot{position:relative}',
       '.shl-dot::after{content:"";position:absolute;top:3px;right:3px;width:6px;height:6px;border-radius:3px;',
       'background:#f54a45}',
       '.shl-overlay{position:absolute;z-index:20;display:none;flex-direction:column;box-sizing:border-box;',
       'overflow:hidden;background:var(--bg-float,#fff);color:var(--text-title,#1f2329);',
       'font:13px/1.4 -apple-system,BlinkMacSystemFont,sans-serif}',
       '.shl-overlay.open{display:flex}',
-      '.shl-overlay .shl-search{display:none;flex:0 0 auto;gap:6px;align-items:center;padding:6px 8px;',
-      'border-bottom:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
+      '.shl-overlay .shl-search{display:none;flex:0 0 auto;gap:6px;align-items:center;padding:6px 8px 2px}',
       '.shl-overlay .shl-search.open{display:flex}',
       '.shl-overlay input{box-sizing:border-box;padding:4px 8px;border-radius:6px;color:inherit;',
       'border:1px solid var(--line-border-component,rgba(31,35,41,.15));',
       'background:var(--udtoken-component-outlined-bg,transparent)}',
       '.shl-overlay input::placeholder{color:var(--text-placeholder,#8f959e)}',
-      '.shl-overlay .shl-search input{flex:1;min-width:0;height:26px}',
-      '.shl-overlay .shl-content{flex:1;min-height:0;overflow-y:auto}',
-      '.shl-overlay .shl-grid{display:grid;grid-template-columns:repeat(' + GRID_COLUMNS + ',1fr);gap:4px;',
-      'padding:6px 8px;align-content:start}',
-      '.shl-overlay .shl-cell{aspect-ratio:1;padding:4px;position:relative}',
+      '.shl-overlay .shl-search input{flex:1;min-width:0;height:28px}',
+      '.shl-overlay .shl-content{flex:1;min-height:0;overflow-y:auto;position:relative}',
+      // 滚动流：按需渲染的行（绝对定位），分区标题 + 5 列格子
+      '.shl-overlay .shl-vlist{position:relative;width:100%}',
+      '.shl-overlay .shl-row-h{position:absolute;left:0;right:0;display:flex;align-items:flex-end;gap:6px;',
+      'box-sizing:border-box;padding:0 12px 4px;font-size:12px;color:var(--text-caption,#646a73)}',
+      '.shl-overlay .shl-row-h .shl-sec-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;',
+      'white-space:nowrap;font-weight:600}',
+      '.shl-overlay .shl-row-h .shl-sec-count{flex:0 0 auto}',
+      '.shl-overlay .shl-row-c{position:absolute;left:0;right:0;display:grid;box-sizing:border-box;',
+      'grid-template-columns:repeat(' + GRID_COLUMNS + ',1fr);gap:4px;padding:2px 8px}',
+      '.shl-overlay .shl-row-e{position:absolute;left:0;right:0;box-sizing:border-box;padding:6px 12px;',
+      'white-space:pre-wrap;color:var(--text-caption,#646a73);font-size:12px}',
+      '.shl-overlay .shl-cell{padding:4px;position:relative;min-width:0;min-height:0}',
       '.shl-overlay .shl-cell img{width:100%;height:100%;object-fit:contain}',
+      '.shl-overlay .shl-add{font-size:24px;color:var(--text-caption,#646a73);',
+      'box-shadow:inset 0 0 0 1px var(--line-border-card,rgba(31,35,41,.15))}',
       '.shl-overlay .shl-cell .shl-ph{display:flex;flex-direction:column;align-items:center;justify-content:center;',
       'width:100%;height:100%;font-size:22px;line-height:1.1;color:var(--text-caption,#646a73)}',
       '.shl-overlay .shl-cell .shl-ph-text{font-size:10px;margin-top:2px}',
-      '.shl-overlay .shl-cell .shl-remove{display:none;position:absolute;top:0;right:0;z-index:1;width:16px;height:16px;',
-      'border-radius:8px;font-size:12px;line-height:16px;text-align:center;cursor:pointer;',
-      'color:var(--icon-n2,#646a73);background:var(--bg-float,#fff);',
-      'box-shadow:0 0 0 1px var(--line-border-card,rgba(31,35,41,.15))}',
-      '.shl-overlay .shl-cell:hover .shl-remove{display:block}',
-      '.shl-overlay .shl-cell .shl-remove:hover{color:var(--text-title,#1f2329);',
-      'background:var(--fill-hover,rgba(31,35,41,.08))}',
-      '.shl-overlay .shl-msg{padding:16px;grid-column:1/-1;white-space:pre-wrap;color:var(--text-caption,#646a73)}',
+      // 底栏：⚙ | 🕘 ❤️ 同步包封面 飞书原生包封面（横向滚动）
+      '.shl-overlay .shl-nav{display:flex;align-items:center;flex:0 0 ' + BAR_HEIGHT + 'px;height:' + BAR_HEIGHT + 'px;',
+      'box-sizing:border-box;padding:0 6px;gap:2px;border-top:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
+      '.shl-overlay .shl-nav-tabs{flex:1;min-width:0;display:flex;align-items:center;gap:2px;overflow-x:auto;',
+      'overflow-y:hidden;scrollbar-width:none}',
+      '.shl-overlay .shl-nav-tabs::-webkit-scrollbar{display:none}',
+      '.shl-overlay .shl-nav-sep{flex:0 0 1px;height:20px;margin:0 4px;',
+      'background:var(--line-divider-default,rgba(31,35,41,.15))}',
+      '.shl-overlay .shl-navbtn{flex:0 0 auto;width:30px;height:30px;padding:0;display:flex;align-items:center;',
+      'justify-content:center;font-size:16px;color:var(--icon-n2,#646a73)}',
+      '.shl-overlay .shl-navbtn img{width:24px;height:24px;object-fit:contain}',
+      '.shl-overlay .shl-navbtn span{font-size:11px;color:var(--text-caption,#646a73)}',
+      '.shl-overlay .shl-navbtn.active{background:var(--fill-selected,rgba(51,112,255,.15))}',
+      // 右键菜单
+      '.shl-overlay .shl-menu{position:absolute;z-index:30;min-width:140px;padding:4px;border-radius:8px;',
+      'background:var(--bg-float,#fff);box-shadow:var(--shadow-s4-down,0 4px 12px rgba(0,0,0,.18));',
+      'border:1px solid var(--line-border-card,rgba(31,35,41,.15))}',
+      '.shl-overlay .shl-menu button{display:block;width:100%;text-align:left;padding:5px 10px}',
+      '.shl-overlay .shl-menu .danger{color:var(--function-danger-500,#f54a45)}',
+      '.shl-overlay .shl-back{align-self:flex-start;padding:2px 8px!important}',
+      '.shl-overlay .shl-msg{padding:8px 12px;grid-column:1/-1;white-space:pre-wrap;color:var(--text-caption,#646a73)}',
       '.shl-overlay .shl-update{display:flex;gap:6px;align-items:center;flex:0 0 auto;padding:4px 8px;',
       'background:var(--fill-selected,rgba(51,112,255,.1));',
       'border-bottom:1px solid var(--line-divider-default,rgba(31,35,41,.15))}',
@@ -4109,6 +4579,9 @@ var SHL = (function () {
     settlePanel: settlePanel,
     detachFromPanel: detachFromPanel,
     isAttached: isAttached,
+    nativeToolbarItems: nativeToolbarItems,
+    NATIVE_TAB_EMOJI: NATIVE_TAB_EMOJI,
+    NATIVE_TAB_FAVORITES: NATIVE_TAB_FAVORITES,
     isPanelOpen: isPanelOpen,
     panelCss: panelCss,
     collectDiagnostics: collectDiagnostics,
@@ -4181,6 +4654,7 @@ var SHL = (function () {
     CACHE_MAX_AGE_MS: CACHE_MAX_AGE_MS,
     normalizeKey: normalizeKey,
     normalizeServer: normalizeServer,
+    isHttpUrl: isHttpUrl,
     parseSyncResponse: parseSyncResponse,
     latestSidebarVersion: latestSidebarVersion,
     compareVersions: compareVersions,
@@ -4208,6 +4682,29 @@ var SHL = (function () {
     RECENT_SYNC_BYTES: RECENT_SYNC_BYTES,
     createRecentSync: createRecentSync,
     closeAfterSendEnabled: closeAfterSendEnabled,
+    validPackUseId: validPackUseId,
+    mergePackUses: mergePackUses,
+    packUseView: packUseView,
+    PACK_USE_MAX: PACK_USE_MAX,
+    RECENT_SHOW: RECENT_SHOW,
+    nativeImageInput: nativeImageInput,
+    nativeStickerEntry: nativeStickerEntry,
+    favoriteEntries: favoriteEntries,
+    nativeStickerSets: nativeStickerSets,
+    findNativeStickerData: findNativeStickerData,
+    nativeDataFromTree: nativeDataFromTree,
+    flowHeight: flowHeight,
+    orderByUse: orderByUse,
+    packTouchOf: packTouchOf,
+    buildSections: buildSections,
+    withLiveNativeImages: withLiveNativeImages,
+    layoutRows: layoutRows,
+    visibleRows: visibleRows,
+    sectionAt: sectionAt,
+    contextMenuItems: contextMenuItems,
+    panelTabOf: panelTabOf,
+    summarizePanelData: summarizePanelData,
+    nativeDataSignature: nativeDataSignature,
     STORAGE_KEYS: STORAGE_KEYS,
     hotUpdateEnabled: hotUpdateEnabled,
     hotMetaUrl: hotMetaUrl,
@@ -4276,16 +4773,20 @@ function stickerhubLarkBoot(win, doc, config) {
   var LS_UPDATE_DISMISSED = 'stickerhub_lark_update_dismissed';
   var LS_EMOJI_ICON = 'stickerhub_lark_emoji_icon';
   var EDITOR_SEL = '.lark__editor--chat .editor-kit-container, .editor-kit-container[contenteditable="true"]';
-  var TAB_RECENT = '__recent__';
+  var LS_PANEL_TAB = 'stickerhub_lark_panel_tab';
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var POLL_MS = 400;
 
   var state = {
     overlayOpen: false, // StickerHub 内容层是否覆盖在原生内容区上
     view: 'grid', // grid | settings
-    tab: TAB_RECENT,
+    panelTab: SHL.panelTabOf(load(LS_PANEL_TAB, 'stickers')), // 顶栏页签：stickers（表情）| emoji（飞书原生小黄脸）
     query: '',
-    searchOpen: false,
+    section: 'recent', // 滚动流当前所在分区（底栏高亮）
+    // 原生面板上读到的 ❤️ 收藏与原生贴纸包（raw 为原始数组，用于判断是否变化）
+    native: { favRaw: null, setsRaw: null, favorites: null, sets: [] },
+    usageSnapshot: null, // 本次打开面板时的包排序依据：面板打开期间发送不立即重排，下次打开生效
+    sentThisOpen: false,
     loading: false,
     error: '',
     cache: load(LS_CACHE, null),
@@ -4342,8 +4843,8 @@ function stickerhubLarkBoot(win, doc, config) {
   // StickerHub 节点上的事件不冒泡到飞书（React 根容器与全局快捷键）；按钮上的 mousedown 不抢走输入框焦点，
   // 与原生表情面板的行为一致
   function isolate(node) {
-    ['mousedown', 'click', 'keydown', 'keyup', 'keypress', 'input'].forEach(function (type) {
-      node.addEventListener(type, function (e) { // fx-allow: 自有节点（二层 Tab 栏 / 覆盖层）上的监听，随节点移除
+    ['mousedown', 'click', 'keydown', 'keyup', 'keypress', 'input', 'contextmenu'].forEach(function (type) {
+      node.addEventListener(type, function (e) { // fx-allow: 自有节点（顶栏 / 覆盖层）上的监听，随节点移除
         e.stopPropagation();
         if (type === 'mousedown' && !isTextField(e.target)) e.preventDefault();
       });
@@ -4355,21 +4856,32 @@ function stickerhubLarkBoot(win, doc, config) {
     fx.mount(doc.head, el('style', { text: SHL.panelCss() }));
     fx.mount(doc.body, rainbowDefs());
     root.toast = fx.mount(doc.body, el('div', { id: 'shl-toast' }));
-    root.tabs = el('div', { class: 'shl-tabs' });
-    root.tools = el('div', { class: 'shl-tools' });
-    root.bar = el('div', { class: 'shl-bar', 'data-stickerhub': 'bar' }, [root.tabs, root.tools]);
+    root.modeEmoji = el('button', {
+      class: 'shl-mode', text: 'Emoji', title: '飞书原生表情',
+      onclick: function () { choosePanelTab('emoji'); },
+    });
+    root.modeStickers = el('button', {
+      class: 'shl-mode', text: '表情', title: 'StickerHub 贴纸、飞书收藏与贴纸包',
+      onclick: function () { choosePanelTab('stickers'); },
+    });
+    root.bar = el('div', { class: 'shl-bar', 'data-stickerhub': 'bar' }, [root.modeEmoji, root.modeStickers]);
     root.searchInput = el('input', {
-      type: 'search', placeholder: '搜索 emoji 或包名',
+      type: 'search', placeholder: '搜索 StickerHub 贴纸（emoji 或包名）',
       oninput: function () {
         state.query = root.searchInput.value;
+        resetScroll();
         renderContent();
-        renderBar();
       },
     });
     root.search = el('div', { class: 'shl-search' }, [root.searchInput]);
     root.banner = el('div', {});
-    root.content = el('div', { class: 'shl-content' });
-    root.overlay = el('div', { class: 'shl-overlay', 'data-stickerhub': 'overlay' }, [root.search, root.banner, root.content]);
+    root.content = el('div', { class: 'shl-content', onscroll: onContentScroll });
+    root.navSettings = el('button', { class: 'shl-navbtn', text: '⚙', onclick: toggleSettings });
+    root.navTabs = el('div', { class: 'shl-nav-tabs', onwheel: onNavWheel });
+    root.nav = el('div', { class: 'shl-nav' }, [root.navSettings, el('span', { class: 'shl-nav-sep' }), root.navTabs]);
+    root.overlay = el('div', {
+      class: 'shl-overlay', 'data-stickerhub': 'overlay', onmousedown: onOverlayMouseDown, onkeydown: onOverlayKey,
+    }, [root.search, root.banner, root.content, root.nav]);
     isolate(root.bar);
     isolate(root.overlay);
   }
@@ -4604,7 +5116,7 @@ function stickerhubLarkBoot(win, doc, config) {
     save(LS_EMOJI_ICON, sig);
   }
 
-  // ---------------------------------------------------------------- native emoji panel（二层 Tab 与覆盖层）
+  // ---------------------------------------------------------------- native emoji panel（顶栏与覆盖层）
 
   var decisions = typeof win.WeakMap === 'function' ? new win.WeakMap() : null;
 
@@ -4625,10 +5137,6 @@ function stickerhubLarkBoot(win, doc, config) {
     return null;
   }
 
-  function onNativeClick() {
-    if (state.overlayOpen) setOverlay(false);
-  }
-
   var settleTimers = [];
   function areaInfos() {
     return chatAreas().map(function (area) { return { node: area, rect: SHL.rectOf(area), editor: editorIn(area) }; });
@@ -4637,34 +5145,39 @@ function stickerhubLarkBoot(win, doc, config) {
   function attach(found) {
     // 面板绑定的发送目标在挂载前按打开面板的工具栏确定（不随之后的焦点变化）
     var bound = SHL.bindPanelEditor(found.rect, areaInfos(), state.lastClick, Date.now());
-    root.att = SHL.attachToPanel(
-      { root: found.root, popup: found.popup, scroller: found.scroller },
-      { bar: root.bar, overlay: root.overlay }, getStyle, onNativeClick);
+    root.att = SHL.attachToPanel({ root: found.root, popup: found.popup }, { bar: root.bar, overlay: root.overlay }, getStyle);
     root.att.editor = bound;
     root.scroller = found.scroller;
     root.senderResolved = false;
-    state.overlayOpen = false;
-    state.searchOpen = false;
     state.view = 'grid';
+    state.query = '';
+    state.usageSnapshot = packUsage();
+    state.sentThisOpen = false;
+    refreshNativeData();
+    resetScroll();
+    // 记住的页签：表情页签直接盖住原生面板（原生面板保持挂载，❤️ 收藏与原生包从它读取）
+    state.overlayOpen = state.panelTab === 'stickers';
     learnEmojiButton();
     render();
     // 飞书定位库可能在弹窗长高后重新定位，稍后再校正几次
     settleTimers.forEach(function (t) { fx.clear(t); });
     settleTimers = [50, 200, 600].map(function (ms) { return fx.timeout(settle, ms); });
+    // 打开面板时自动同步（缓存未过期时不请求）
     syncPacks(false);
     maybeSyncRecent();
   }
 
   function settle() {
-    if (root.att && SHL.isAttached(root.att)) SHL.settlePanel(root.att, root.scroller);
+    if (root.att && SHL.isAttached(root.att)) SHL.settlePanel(root.att);
   }
 
   function dropAttachment() {
+    closeMenu();
     SHL.detachFromPanel(root.att);
     root.att = null;
     root.scroller = null;
     state.overlayOpen = false;
-    state.searchOpen = false;
+    state.usageSnapshot = null;
   }
 
   function tick() {
@@ -4683,6 +5196,8 @@ function stickerhubLarkBoot(win, doc, config) {
     } else {
       root.scroller = found.scroller;
       settle();
+      // 飞书收藏 / 原生贴纸包有变化（例如在原生面板里添加或删除了收藏）时重画滚动流
+      if (refreshNativeData() && state.overlayOpen && state.view === 'grid') renderContent();
     }
     // 原生表情面板打开时预先解析一次绑定输入框的发送入口
     if (!root.senderResolved && root.att.editor) root.senderResolved = Boolean(resolveSender(root.att.editor).fn);
@@ -4690,9 +5205,94 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function setOverlay(open) {
     state.overlayOpen = open;
-    if (!open) state.searchOpen = false;
+    closeMenu();
     render();
     if (open) settle();
+  }
+
+  // ---------------------------------------------------------------- 顶栏页签与飞书原生面板
+
+  // 点顶栏页签：记住选择；Emoji 切回飞书原生小黄脸，表情显示 StickerHub 统一面板
+  function choosePanelTab(tab) {
+    state.panelTab = SHL.panelTabOf(tab);
+    save(LS_PANEL_TAB, state.panelTab);
+    if (state.panelTab === 'emoji') {
+      setOverlay(false);
+      clickNativeTab(SHL.NATIVE_TAB_EMOJI);
+      return;
+    }
+    state.view = 'grid';
+    setOverlay(true);
+  }
+
+  // 点原生底栏的某个页签（0 小黄脸、1 ❤️ 收藏）；找不到时返回 false
+  function clickNativeTab(index) {
+    var target = SHL.nativeToolbarItems(root.att && root.att.root)[index];
+    if (!target || typeof target.click !== 'function') return false;
+    try { target.click(); } catch (e) { return false; }
+    return true;
+  }
+
+  // 从原生面板读取 ❤️ 收藏与原生贴纸包；有变化时返回 true
+  function refreshNativeData() {
+    var raw = { favorites: null, sets: null };
+    if (root.att) {
+      try {
+      var tree = SHL.currentRootOf(SHL.nearestFiber(root.att.root));
+      raw = SHL.nativeDataFromTree(tree, root.att.root);
+    } catch (e) { raw = { favorites: null, sets: null }; }
+    }
+    var nat = state.native;
+    if (raw.favorites === nat.favRaw && raw.sets === nat.setsRaw) return false;
+    var next = {
+      favRaw: raw.favorites, setsRaw: raw.sets,
+      favorites: SHL.favoriteEntries(raw.favorites), sets: SHL.nativeStickerSets(raw.sets),
+    };
+    // 飞书重新渲染时数组可能换了新对象但内容不变：按内容比较，内容不变时不重画（不打断滚动与右键菜单）
+    var changed = SHL.nativeDataSignature(next) !== SHL.nativeDataSignature(nat);
+    state.native = next;
+    return changed;
+  }
+
+  /*
+   * ＋ 添加收藏与删除收藏：探测只找到了飞书的入口函数（createFavorites / addEmoji / deleteSticker），
+   * 参数与副作用无法在实机以外确认，不直接调用；改为切回飞书原生 ❤️ 收藏，由飞书完成添加 / 删除（含它自己的确认）。
+   */
+  function addFavorite() {
+    setOverlay(false);
+    var ok = clickNativeTab(SHL.NATIVE_TAB_FAVORITES);
+    toast(ok ? '已切换到飞书原生收藏：点里面的 ＋ 添加表情，完成后点顶栏「表情」回来' :
+      '请在飞书原生面板底栏点 ❤️ 收藏，再点 ＋ 添加表情；完成后点顶栏「表情」回来', 5000);
+  }
+
+  function deleteFavorite(entry) {
+    setOverlay(false);
+    var ok = clickNativeTab(SHL.NATIVE_TAB_FAVORITES);
+    toast((ok ? '已切换到飞书原生收藏：' : '请在飞书原生面板底栏点 ❤️ 收藏，') +
+      '右键这张贴纸选择删除，由飞书确认后完成；完成后点顶栏「表情」回来', 6000);
+    if (ok) fx.timeout(function () { revealNativeSticker(entry.item.key); }, 250);
+  }
+
+  // 把原生收藏里对应 key 的格子滚动到可见处，方便右键删除
+  var REVEAL_CELLS_MAX = 80;
+  function revealNativeSticker(key) {
+    var att = root.att;
+    if (!att || fx.isDisposed() || !key) return false;
+    var cells;
+    try { cells = att.root.querySelectorAll(SHL.NATIVE_STICKER_SEL); } catch (e) { return false; }
+    var tree = null;
+    for (var i = 0; i < cells.length && i < REVEAL_CELLS_MAX; i++) {
+      var entry = null;
+      try {
+        tree = tree || SHL.currentRootOf(SHL.nearestFiber(cells[i]));
+        entry = SHL.nativeStickerFromTree(tree, cells[i], '', {});
+      } catch (e) { entry = null; }
+      if (entry && entry.key === key) {
+        try { cells[i].scrollIntoView({ block: 'center', inline: 'nearest' }); } catch (e) { /* ignore */ }
+        return true;
+      }
+    }
+    return false;
   }
 
   // 关闭原生表情面板：优先再点一次绑定输入区的原生表情按钮（与用户操作一致），否则发 Escape
@@ -4718,7 +5318,7 @@ function stickerhubLarkBoot(win, doc, config) {
   function syncPacks(force) {
     var fp = currentFp();
     if (!fp) {
-      state.error = '请先点右下角 ⚙ 填写后端地址并点「浏览器一键登录」';
+      state.error = '请先点左下角 ⚙ 填写后端地址并点「浏览器一键登录」';
       render();
       return Promise.resolve();
     }
@@ -4739,7 +5339,7 @@ function stickerhubLarkBoot(win, doc, config) {
       referrerPolicy: 'no-referrer',
     }).then(function (resp) {
       if (resp.status === 401) {
-        var err = new Error('登录已失效或本设备已在 Web 控制台吊销，请点右下角 ⚙ 重新「浏览器一键登录」');
+        var err = new Error('登录已失效或本设备已在 Web 控制台吊销，请点左下角 ⚙ 重新「浏览器一键登录」');
         err.unauthorized = true;
         throw err;
       }
@@ -4754,7 +5354,6 @@ function stickerhubLarkBoot(win, doc, config) {
       state.cache = { fp: fp, fetchedAt: Date.now(), packs: parsed.packs, latestSidebar: parsed.latestSidebar };
       save(LS_CACHE, state.cache);
       markEmojiButtons();
-      if (state.tab !== TAB_RECENT && !findPack(state.tab)) state.tab = TAB_RECENT;
       maybeSyncRecent();
     }).catch(function (e) {
       if (!SHL.shouldApplySync(seq, state.syncSeq, fp, currentFp())) return;
@@ -5135,7 +5734,9 @@ function stickerhubLarkBoot(win, doc, config) {
       save(LS_RECENT, store);
     },
     onApplied: function () {
-      if (state.overlayOpen && state.view === 'grid' && state.tab === TAB_RECENT && !state.query) renderContent();
+      // 其他设备的包排序：本次打开面板后还没有发送过时才采用（不在用户浏览时重排）
+      if (!state.sentThisOpen && root.att) state.usageSnapshot = packUsage();
+      if (state.overlayOpen && state.view === 'grid') renderContent();
     },
   });
 
@@ -5166,6 +5767,7 @@ function stickerhubLarkBoot(win, doc, config) {
       return {
         fp: currentFp(), server: state.settings.server, token: String(state.settings.token || '').trim(),
         panel: root.att, // 点击时所在的面板，用于「发送后关闭」只关这一个
+        touch: sendTouch, // 发送成功后要移到组内最前的包（只在包自己的分区里发送时有值）
       };
     },
     currentFp: currentFp,
@@ -5191,9 +5793,12 @@ function stickerhubLarkBoot(win, doc, config) {
     });
   }
 
-  function sendItem(pack, item, asImage, forceUpload, native) {
+  var sendTouch = '';
+
+  // touch：发送成功后要移到组内最前的包排序标识（SHL.packTouchOf），从最近使用 / 收藏 / 搜索发送时为空
+  function sendItem(pack, item, asImage, forceUpload, native, touch) {
     if (asImage) {
-      if (native) toast('飞书原生贴纸不支持复制为图片，请直接点击发送', 3000);
+      if (native && !SHL.isHttpUrl(item.url)) toast('这张飞书原生贴纸没有可读取的图片，无法复制，请直接点击发送', 3000);
       else copyAsImage(item, '');
       return;
     }
@@ -5212,15 +5817,37 @@ function stickerhubLarkBoot(win, doc, config) {
         : '无法确认要发送到哪个会话：请先点一下目标会话的输入框，再点贴纸', 4000);
       return;
     }
-    // 发送与上传期间登记为进行中：切换版本要等它们结束
-    if (native) fx.hold(sendFlow.sendNative(resolved.fn, pack, item));
-    else fx.hold(sendFlow.send(resolved.fn, pack, item, forceUpload));
+    // 发送与上传期间登记为进行中：切换版本要等它们结束。snapshot() 在 send 开始时同步读取 sendTouch
+    sendTouch = touch || '';
+    try {
+      if (native) fx.hold(sendFlow.sendNative(resolved.fn, pack, item));
+      else fx.hold(sendFlow.send(resolved.fn, pack, item, forceUpload));
+    } finally {
+      sendTouch = '';
+    }
+  }
+
+  // 从 ❤️ 收藏 / 原生包发送的原生贴纸只带原图地址（可能过期）：最近使用里已有同一张的持久缩略图时保留它
+  function keepRecentPreview(n) {
+    if (SHL.safeThumb(n.preview)) return n;
+    var old = recentList().filter(function (e) { return e && typeof e === 'object' && e.key === n.key; })[0];
+    if (!old || !SHL.safeThumb(old.preview)) return n;
+    return { kind: 'native', key: n.key, width: n.width || old.width, height: n.height || old.height, preview: old.preview };
   }
 
   function afterSend(ctx, pack, item) {
-    var entry = item.native ? item.native : SHL.recentId(pack.id, item.id);
+    var entry = item.native ? keepRecentPreview(item.native) : SHL.recentId(pack.id, item.id);
+    // 从统一面板发送的原生贴纸：把原图缓存到本机，「最近使用」与原生面板一样清晰（同 AKKIA-794 的原图缓存）
+    if (item.native && item.raw && SHL.isHttpUrl(item.url)) captureNativeImage(item.key, item.url);
     // 发送途中切换了登录凭据时不记录，避免把上一个账号的使用记到新账号名下
-    if (ctx.fp === currentFp()) recordRecent({ op: 'use', entry: entry });
+    if (ctx.fp === currentFp()) {
+      recordRecent({ op: 'use', entry: entry });
+      // 在包自己的分区里发送：记下该包的最近发送时间（下次打开面板时移到组内最前）
+      if (ctx.touch) {
+        recordRecent({ op: 'pack', id: ctx.touch });
+        state.sentThisOpen = true;
+      }
+    }
     var att = root.att;
     if (SHL.closeAfterSendEnabled(state.settings) && SHL.shouldClosePanel(ctx, att, SHL.isPanelOpen(att, getStyle))) {
       closeNativePanel(att);
@@ -5346,7 +5973,7 @@ function stickerhubLarkBoot(win, doc, config) {
   }
 
   var NATIVE_PREVIEW_HINT = '这张飞书原生贴纸暂时没有可用的预览图，点击仍会发送原来那张贴纸。\n' +
-    '在飞书原生面板（❤️ 收藏或原生贴纸包）里再发送一次这张贴纸，即可刷新预览；不需要的记录可点右上角 × 移除。';
+    '在 ❤️ 收藏或飞书贴纸包里再发送一次这张贴纸，即可刷新预览；不需要的记录可右键选择「从最近使用移除」。';
 
   function nativePlaceholder() {
     return el('span', { class: 'shl-ph', title: NATIVE_PREVIEW_HINT }, [
@@ -5533,129 +6160,317 @@ function stickerhubLarkBoot(win, doc, config) {
     return url;
   }
 
-  // 「最近使用」格子右上角的移除按钮：阻止冒泡（不发送），只删这条最近记录并持久化
-  function removeButton(id) {
-    return el('span', {
-      class: 'shl-remove', role: 'button', title: '从最近使用中移除', text: '×',
-      onclick: function (ev) {
-        ev.stopPropagation();
-        ev.preventDefault();
-        if (!currentFp()) return;
-        recordRecent({ op: 'remove', id: id });
-        renderContent();
-      },
-    });
-  }
-
   function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+
+  // 底栏封面（不触发同步刷新）；加载失败时换成包名前两个字
+  function coverImg(src, name, hub) {
+    if (hub) return img(src, name);
+    var node = el('img', {
+      alt: name || '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer',
+      onerror: function () { if (node.parentNode) node.parentNode.replaceChild(el('span', { text: String(name || '').slice(0, 2) }), node); },
+    });
+    node.src = src;
+    return node;
+  }
 
   function render() {
     if (!root.bar || fx.isDisposed()) return;
-    renderBar();
+    renderTop();
     root.overlay.className = 'shl-overlay' + (state.overlayOpen ? ' open' : '');
     if (!state.overlayOpen) return;
-    root.search.className = 'shl-search' + (state.searchOpen && state.view === 'grid' ? ' open' : '');
+    var grid = state.view === 'grid';
+    root.search.className = 'shl-search' + (grid ? ' open' : '');
     if (root.searchInput.value !== state.query) root.searchInput.value = state.query;
-    clear(root.banner);
-    var banner = state.view === 'grid' ? renderUpdateBanner() : null;
-    if (banner) root.banner.appendChild(banner);
     renderContent();
   }
 
-  // 二层 Tab 栏：左侧横向滚动的「最近」+ 各包封面，右侧固定搜索 / 刷新 / 设置
-  function renderBar() {
-    clear(root.tabs);
-    var gridActive = state.overlayOpen && state.view === 'grid' && !state.query;
-    root.tabs.appendChild(el('button', {
-      class: 'shl-tab' + (gridActive && state.tab === TAB_RECENT ? ' active' : ''),
-      title: 'StickerHub · 最近使用', text: '🕘',
-      onclick: function () { openTab(TAB_RECENT); },
-    }));
-    packs().forEach(function (pack) {
-      root.tabs.appendChild(el('button', {
-        class: 'shl-tab' + (gridActive && String(state.tab) === String(pack.id) ? ' active' : ''),
-        title: 'StickerHub · ' + pack.name + '（' + pack.items.length + '）',
-        onclick: function () { openTab(pack.id); },
-      }, [pack.coverUrl ? img(pack.coverUrl, pack.name) : el('span', { text: pack.name.slice(0, 2) })]));
-    });
-    clear(root.tools);
-    root.tools.appendChild(el('button', {
-      class: 'shl-tool' + (state.overlayOpen && state.searchOpen && state.view === 'grid' ? ' active' : ''),
-      title: '搜索 StickerHub 贴纸', text: '🔍', onclick: toggleSearch,
-    }));
-    root.tools.appendChild(el('button', {
-      class: 'shl-tool', title: '刷新同步', text: state.loading ? '…' : '⟳',
-      onclick: function () { syncPacks(true); },
-    }));
-    root.tools.appendChild(el('button', {
-      class: 'shl-tool' + (state.overlayOpen && state.view === 'settings' ? ' active' : '') +
-        (pendingUpdate() ? ' shl-dot' : ''),
-      title: pendingUpdate() ? 'StickerHub 设置（有新版本）' : 'StickerHub 设置', text: '⚙', onclick: toggleSettings,
-    }));
+  // 内容区上方：更新横幅与状态提示（未登录、同步中、出错）。不放进滚动区，滚动流坐标从 0 开始
+  function paintBanner() {
+    clear(root.banner);
+    if (!state.overlayOpen || state.view !== 'grid') return;
+    var banner = renderUpdateBanner();
+    if (banner) root.banner.appendChild(banner);
+    var msg = statusMessage();
+    if (msg) root.banner.appendChild(el('div', { class: 'shl-msg', text: msg }));
   }
 
-  function openTab(tab) {
-    state.tab = tab;
-    state.query = '';
-    state.view = 'grid';
-    setOverlay(true);
-  }
-
-  function toggleSearch() {
-    if (state.overlayOpen && state.view === 'grid' && state.searchOpen) {
-      state.searchOpen = false;
-      state.query = '';
-      render();
-      return;
-    }
-    state.view = 'grid';
-    state.searchOpen = true;
-    setOverlay(true);
-    try { root.searchInput.focus(); } catch (e) { /* ignore */ }
+  // 顶栏：当前显示的是 StickerHub 面板时「表情」高亮，否则「Emoji」高亮；有新版本时「表情」带红点
+  function renderTop() {
+    var on = state.overlayOpen;
+    root.modeStickers.className = 'shl-mode' + (on ? ' active' : '') + (pendingUpdate() ? ' shl-dot' : '');
+    root.modeEmoji.className = 'shl-mode' + (on ? '' : ' active');
   }
 
   function toggleSettings() {
-    if (state.overlayOpen && state.view === 'settings') { state.view = 'grid'; render(); return; }
-    state.view = 'settings';
-    setOverlay(true);
+    state.view = state.view === 'settings' ? 'grid' : 'settings';
+    state.query = '';
+    render();
+  }
+
+  function backToGrid() {
+    state.view = 'grid';
+    render();
+  }
+
+  // ---------------------------------------------------------------- 滚动流（按需渲染）
+
+  var flow = { sections: [], layout: null, rendered: {}, list: null };
+  var CELL_GAP_PX = 16;
+
+  function packUsage() { return SHL.packUseView(state.recentStore, currentFp()); }
+
+  function currentSections(query) {
+    var nat = state.native;
+    var live = [nat.favorites].concat(nat.sets.map(function (s) { return s.entries; }));
+    return SHL.buildSections({
+      recent: SHL.withLiveNativeImages(SHL.resolveRecent(recentList(), packs()), live),
+      favorites: nat.favorites,
+      packs: packs(),
+      nativeSets: nat.sets,
+      usage: state.usageSnapshot || packUsage(),
+      query: query,
+    });
+  }
+
+  function resetScroll() {
+    if (root.content) root.content.scrollTop = 0;
+    state.section = state.query ? 'search' : 'recent';
+  }
+
+  function statusMessage() {
+    if (state.error) return state.error;
+    if (!currentFp()) return '未登录 StickerHub：点左下角 ⚙ 登录后同步贴纸（飞书收藏与飞书贴纸包不需要登录）';
+    if (state.loading && !packs().length) return '同步中…';
+    return '';
   }
 
   function renderContent() {
     var content = root.content;
     root.diag = null;
+    closeMenu();
+    var keep = content.scrollTop || 0;
     clear(content);
-    if (state.view === 'settings') { content.appendChild(renderSettings()); return; }
-    var grid = el('div', { class: 'shl-grid' });
-    var entries;
-    if (state.query) {
-      entries = SHL.searchItems(packs(), state.query);
-    } else if (state.tab === TAB_RECENT) {
-      entries = SHL.resolveRecent(recentList(), packs());
-    } else {
-      var pack = findPack(state.tab);
-      entries = pack ? pack.items.map(function (it) { return { pack: pack, item: it }; }) : [];
+    flow.rendered = {};
+    flow.list = null;
+    flow.layout = null;
+    paintBanner();
+    if (state.view === 'settings') {
+      content.appendChild(renderSettings());
+      renderNav(currentSections(''));
+      return;
     }
-    if (state.error) grid.appendChild(el('div', { class: 'shl-msg', text: state.error }));
-    else if (state.loading && !packs().length) grid.appendChild(el('div', { class: 'shl-msg', text: '同步中…' }));
-    else if (!entries.length) {
-      var hint = state.query ? '没有匹配的贴纸' :
-        state.tab === TAB_RECENT ? (packs().length ? '还没有最近使用的贴纸，点下方的贴纸包选一个吧' :
-          '暂无贴纸包：在 Telegram 机器人登记表情包，并在 Web 控制台启用同步') : '这个包里没有可用的贴纸';
-      grid.appendChild(el('div', { class: 'shl-msg', text: hint }));
-    }
-    var removable = !state.query && state.tab === TAB_RECENT;
-    entries.forEach(function (e) {
-      var cell = el('button', {
-        class: 'shl-cell',
-        title: e.native ? e.pack.name :
-          (e.item.emoji || '') + ' · ' + e.pack.name + (e.item.key ? '' : '（首次发送会先上传到飞书）') +
-          '\nShift+点击：复制为图片；Alt+点击：重新上传后发送',
-        onclick: function (ev) { sendItem(e.pack, e.item, ev.shiftKey, ev.altKey, e.native); },
-      }, [e.native ? nativeStickerImg(e.item.native) : img(e.item.thumbUrl, e.item.emoji)]);
-      if (removable) cell.appendChild(removeButton(e.id));
-      grid.appendChild(cell);
+    flow.sections = currentSections(state.query);
+    var width = content.clientWidth || (SHL.rectOf(root.overlay) || {}).w || 420;
+    var cellSize = Math.max(40, Math.floor((width - CELL_GAP_PX) / SHL.GRID_COLUMNS));
+    flow.layout = SHL.layoutRows(flow.sections, { cellSize: cellSize });
+    flow.list = el('div', { class: 'shl-vlist' });
+    flow.list.style.height = px(SHL.flowHeight(flow.layout, content.clientHeight));
+    content.appendChild(flow.list);
+    content.scrollTop = keep;
+    paintRows();
+    renderNav(state.query ? currentSections('') : flow.sections);
+  }
+
+  // 只渲染可见区域附近的行：移出范围的行删除，进入范围的行补上（已渲染的保留，图片不重新加载）
+  function paintRows() {
+    if (!flow.list || !flow.layout) return;
+    var c = root.content;
+    // 视口高度可能在面板重新定位后变化：同步补足底部空白
+    var h = px(SHL.flowHeight(flow.layout, c.clientHeight));
+    if (flow.list.style.height !== h) flow.list.style.height = h;
+    var range = SHL.visibleRows(flow.layout, c.scrollTop, c.clientHeight || 400);
+    Object.keys(flow.rendered).forEach(function (k) {
+      var i = Number(k);
+      if (i >= range.start && i < range.end) return;
+      var n = flow.rendered[k];
+      if (n.parentNode) n.parentNode.removeChild(n);
+      delete flow.rendered[k];
     });
-    content.appendChild(grid);
+    for (var i = range.start; i < range.end; i++) {
+      if (!flow.rendered[i]) flow.rendered[i] = flow.list.appendChild(rowNode(flow.layout.rows[i]));
+    }
+  }
+
+  function onContentScroll() {
+    if (state.view !== 'grid' || !flow.layout) return;
+    closeMenu();
+    paintRows();
+    if (state.query) return;
+    var key = SHL.sectionAt(flow.layout, root.content.scrollTop);
+    if (key && key !== state.section) {
+      state.section = key;
+      highlightNav();
+    }
+  }
+
+  function emptyHint(s) {
+    if (s.kind === 'search') return '没有匹配的贴纸';
+    if (s.kind === 'recent') {
+      return packs().length || state.native.favorites ? '还没有最近使用的贴纸' :
+        currentFp() ? '暂无贴纸包：在 Telegram 机器人登记表情包，并在 Web 控制台启用同步' : '还没有最近使用的贴纸';
+    }
+    if (s.kind === 'favorites') {
+      return s.unavailable ? '暂时没读到飞书收藏：点顶栏「Emoji」，在飞书原生面板里打开一次 ❤️ 收藏后再回来' :
+        '还没有飞书收藏，点 ＋ 添加';
+    }
+    return '这个包里没有可用的贴纸';
+  }
+
+  function rowNode(row) {
+    var style = 'top:' + row.top + 'px;height:' + row.height + 'px';
+    var s = row.section;
+    if (row.type === 'header') {
+      var count = s.kind === 'search' ? s.entries.length : s.count;
+      return el('div', { class: 'shl-row-h', style: style, title: s.kind === 'pack' || s.kind === 'lark' ? s.title : '' }, [
+        el('span', { class: 'shl-sec-name', text: (s.icon ? s.icon + ' ' : '') + s.title }),
+        count != null ? el('span', { class: 'shl-sec-count', text: String(count) }) : null,
+      ]);
+    }
+    if (row.type === 'empty') return el('div', { class: 'shl-row-e', style: style, text: emptyHint(s) });
+    return el('div', { class: 'shl-row-c', style: style }, row.cells.map(function (e) { return cellNode(s, e); }));
+  }
+
+  function cellTitle(e) {
+    if (e.native) return e.pack.name + '\n右键：更多操作';
+    return (e.item.emoji || '') + ' · ' + e.pack.name + (e.item.key ? '' : '（首次发送会先上传到飞书）') +
+      '\nShift+点击：复制为图片；Alt+点击：重新上传后发送；右键：更多操作';
+  }
+
+  function cellNode(section, e) {
+    if (e.add) {
+      return el('button', { class: 'shl-cell shl-add', title: '添加到飞书收藏（在飞书原生收藏里完成）', text: '＋', onclick: addFavorite });
+    }
+    return el('button', {
+      class: 'shl-cell', title: cellTitle(e),
+      onclick: function (ev) { sendEntry(section, e, ev.shiftKey, ev.altKey); },
+      oncontextmenu: function (ev) { openMenu(ev, section, e); },
+    }, [e.native ? nativeStickerImg(SHL.nativeImageInput(e.item)) : img(e.item.thumbUrl, e.item.emoji)]);
+  }
+
+  // 发送：只有在包自己的分区里发送才把该包移到组内最前（见 SHL.packTouchOf）
+  function sendEntry(section, e, asImage, forceUpload) {
+    sendItem(e.pack, e.item, asImage, forceUpload, e.native, SHL.packTouchOf(section));
+  }
+
+  // ---------------------------------------------------------------- 底栏
+
+  function navTitle(s) {
+    if (s.kind === 'recent') return '最近使用';
+    if (s.kind === 'favorites') return '飞书收藏';
+    return (s.kind === 'lark' ? '飞书贴纸包 · ' : 'StickerHub · ') + s.title + '（' + s.count + '）';
+  }
+
+  function renderNav(sections) {
+    var update = pendingUpdate();
+    root.navSettings.className = 'shl-navbtn' + (state.view === 'settings' ? ' active' : '') + (update ? ' shl-dot' : '');
+    root.navSettings.title = update ? 'StickerHub 设置（有新版本）' : 'StickerHub 设置';
+    clear(root.navTabs);
+    root.navButtons = {};
+    (sections || []).forEach(function (s) {
+      var icon = s.icon ? el('span', { text: s.icon, style: 'font-size:16px;color:inherit' }) :
+        s.cover ? coverImg(s.cover, s.title, s.kind === 'pack') : el('span', { text: s.title.slice(0, 2) });
+      var btn = el('button', { class: 'shl-navbtn', title: navTitle(s), onclick: function () { jumpTo(s.key); } }, [icon]);
+      root.navButtons[s.key] = btn;
+      root.navTabs.appendChild(btn);
+    });
+    highlightNav();
+  }
+
+  function highlightNav() {
+    var btns = root.navButtons || {};
+    var active = state.view === 'grid' && !state.query ? state.section : '';
+    Object.keys(btns).forEach(function (k) {
+      var b = btns[k];
+      var on = k === active;
+      b.className = 'shl-navbtn' + (on ? ' active' : '');
+      if (on) keepNavVisible(b);
+    });
+  }
+
+  // 当前分区的底栏图标滚动到可见处（只改底栏自己的横向滚动）
+  function keepNavVisible(b) {
+    var t = root.navTabs;
+    var left = (b.offsetLeft || 0) - (t.offsetLeft || 0);
+    var w = b.offsetWidth || 0;
+    if (!t.clientWidth) return;
+    if (left < t.scrollLeft) t.scrollLeft = left;
+    else if (left + w > t.scrollLeft + t.clientWidth) t.scrollLeft = left + w - t.clientWidth;
+  }
+
+  // 底栏上的竖向滚轮改为横向滚动
+  function onNavWheel(e) {
+    if (!e.deltaY || Math.abs(e.deltaX || 0) > Math.abs(e.deltaY)) return;
+    root.navTabs.scrollLeft += e.deltaY;
+    e.preventDefault();
+  }
+
+  // 点底栏图标：滚动到对应分区（在搜索或设置页时先回到滚动流）
+  function jumpTo(key) {
+    if (state.view !== 'grid' || state.query) {
+      state.view = 'grid';
+      state.query = '';
+      render();
+    }
+    var top = flow.layout && flow.layout.offsets[key];
+    if (top == null) return;
+    root.content.scrollTop = top;
+    state.section = key;
+    paintRows();
+    highlightNav();
+  }
+
+  // ---------------------------------------------------------------- 右键菜单
+
+  function closeMenu() {
+    if (root.menu && root.menu.parentNode) root.menu.parentNode.removeChild(root.menu);
+    root.menu = null;
+  }
+
+  function onOverlayMouseDown(e) {
+    if (root.menu && !root.menu.contains(e.target)) closeMenu();
+  }
+
+  function onOverlayKey(e) {
+    if (e.key === 'Escape' && root.menu) closeMenu();
+  }
+
+  function openMenu(ev, section, e) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    closeMenu();
+    var items = SHL.contextMenuItems(section.kind, e);
+    var menu = el('div', { class: 'shl-menu', 'data-stickerhub': 'menu' });
+    items.forEach(function (it) {
+      var b = el('button', {
+        class: it.danger ? 'danger' : '', text: it.label,
+        onclick: function (x) {
+          x.stopPropagation();
+          closeMenu();
+          runMenu(it.id, section, e);
+        },
+      });
+      if (it.disabled) b.disabled = true;
+      menu.appendChild(b);
+    });
+    var box = SHL.rectOf(root.overlay) || { x: 0, y: 0, w: 0, h: 0 };
+    var left = Math.max(4, Math.min((ev.clientX || 0) - box.x, box.w - 150));
+    var top = Math.max(4, Math.min((ev.clientY || 0) - box.y, box.h - (items.length * 30 + 12)));
+    menu.style.left = px(left);
+    menu.style.top = px(top);
+    root.overlay.appendChild(menu);
+    root.menu = menu;
+  }
+
+  function px(n) { return Math.round(n) + 'px'; }
+
+  function runMenu(id, section, e) {
+    if (id === 'send') sendEntry(section, e, false, false);
+    else if (id === 'copy') sendItem(e.pack, e.item, true, false, e.native, '');
+    else if (id === 'remove-recent') {
+      if (!currentFp()) return;
+      recordRecent({ op: 'remove', id: e.id });
+      renderContent();
+    } else if (id === 'delete-favorite') deleteFavorite(e);
   }
 
   // 设置变化统一走这里：地址或凭据变化时丢弃旧账号的缓存、最近记录与进行中的请求结果
@@ -5690,7 +6505,8 @@ function stickerhubLarkBoot(win, doc, config) {
       state.syncSeq++;
       state.loading = false;
       state.loadingFp = '';
-      state.tab = TAB_RECENT;
+      state.query = '';
+      state.usageSnapshot = root.att ? packUsage() : null;
     }
     return stored;
   }
@@ -5868,6 +6684,7 @@ function stickerhubLarkBoot(win, doc, config) {
     close.checked = SHL.closeAfterSendEnabled(state.settings);
     var hotBox = el('input', { type: 'checkbox' });
     hotBox.checked = SHL.hotUpdateEnabled(state.settings, CONFIG);
+    box.appendChild(el('button', { class: 'shl-back', text: '← 返回', onclick: backToGrid }));
     box.appendChild(el('div', { style: 'font-weight:600', text: 'StickerHub 设置' }));
     var banner = renderUpdateBanner();
     if (banner) box.appendChild(banner);
@@ -5892,6 +6709,14 @@ function stickerhubLarkBoot(win, doc, config) {
     }));
     manual.appendChild(token);
     box.appendChild(manual);
+
+    box.appendChild(el('div', { class: 'shl-row' }, [
+      el('button', {
+        text: state.loading ? '同步中…' : '立即同步',
+        onclick: function () { if (!state.loading) syncPacks(true); },
+      }),
+      el('span', { class: 'shl-hint', text: '打开表情面板时会自动同步贴纸包' }),
+    ]));
 
     box.appendChild(el('div', { class: 'shl-section', text: '使用' }));
     box.appendChild(el('label', {}, [close, doc.createTextNode(' 发送后自动关闭表情面板')]));
@@ -5926,9 +6751,10 @@ function stickerhubLarkBoot(win, doc, config) {
       text: '侧边栏只凭本设备的登录凭据访问后端，后端无需配置跨域白名单（WEB_CORS_ALLOWED_ORIGINS）。',
     }));
     box.appendChild(el('div', {
-      text: '使用说明：点输入框工具栏的表情按钮（七彩图标表示 StickerHub 已注入），在表情面板底部的 StickerHub 栏' +
-        '选「最近」或贴纸包；点飞书原生 Tab 回到原生表情。点击贴纸直接发送原生贴纸（首次发送会先经飞书客户端上传，' +
-        '之后复用）；Alt+点击重新上传后发送；Shift+点击把贴纸复制为图片（⌘V 粘贴）。',
+      text: '使用说明：点输入框工具栏的表情按钮（七彩图标表示 StickerHub 已注入）。顶栏「表情」是统一面板：' +
+        '最近使用、飞书收藏 ❤️、StickerHub 同步包与飞书贴纸包连续滚动，点底栏图标跳到对应分区，同步包按最近发送排序；' +
+        '顶栏「Emoji」回到飞书原生表情。点击贴纸直接发送原生贴纸（首次发送会先经飞书客户端上传，之后复用）；' +
+        'Alt+点击重新上传后发送；Shift+点击把贴纸复制为图片（⌘V 粘贴）；右键可发送、复制、移除最近使用或删除飞书收藏。',
     }));
     var latest = availableUpdate();
     box.appendChild(el('div', {
@@ -6265,6 +7091,11 @@ function stickerhubLarkBoot(win, doc, config) {
     try { report.nativeCapabilities = nativeCapabilitiesProbe(); } catch (e) {
       report.nativeCapabilities = { error: 'section_failed' };
     }
+    try {
+      if (root.att) refreshNativeData();
+      report.stickerPanel = SHL.summarizePanelData(state.native.favRaw, state.native.setsRaw,
+        SHL.nativeToolbarItems(root.att && root.att.root).length, state.panelTab);
+    } catch (e) { report.stickerPanel = { error: 'section_failed' }; }
     return report;
   }
 
@@ -6311,7 +7142,7 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function start() {
     if (!doc.body || !doc.head) return false;
-    // 卸载时最先还原改写过的飞书原生节点：摘下二层 Tab 栏与覆盖层、去掉表情按钮的七彩样式、释放缩略图地址
+    // 卸载时最先还原改写过的飞书原生节点：摘下顶栏与覆盖层、去掉表情按钮的七彩样式、释放缩略图地址
     fx.onDispose(function () {
       if (root.att) dropAttachment();
       root.emojiButtons.forEach(function (b) { SHL.setRainbow(b.node, false, false); });
