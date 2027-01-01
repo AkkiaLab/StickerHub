@@ -272,7 +272,7 @@ def test_v1_database_upgrades_to_v2(tmp_path: Path) -> None:
 
     initialize_database(db_path)
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
         assert {
             "web_sessions",
             "sync_tokens",
@@ -413,7 +413,7 @@ def test_v3_database_upgrades_to_v4_and_keeps_data(tmp_path: Path) -> None:
         assert "recent_stickers" not in _tables(backup_conn)
 
     with sqlite3.connect(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
         assert {"recent_stickers", "diagnostic_reports"} <= _tables(conn)
         token = conn.execute("SELECT user_id, label, source FROM sync_tokens").fetchall()
         assert token == [(201, "办公室 Mac", "device")]
@@ -430,3 +430,45 @@ def test_v3_database_upgrades_to_v4_and_keeps_data(tmp_path: Path) -> None:
 
     initialize_database(db_path)
     assert len(list(tmp_path.glob("stickerhub.db.bak-*"))) == 1
+
+
+def test_v5_database_upgrades_to_v6_with_emoji_tables(tmp_path: Path) -> None:
+    db_path = tmp_path / "stickerhub.db"
+    initialize_database(db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(
+            """
+            DROP TABLE emoji_items;
+            DROP TABLE emoji_packs;
+            DROP TABLE recent_emojis;
+            INSERT INTO users (id, hub_id, username, created_at, updated_at)
+            VALUES (301, 'hub_v5_a', 'alice', 1, 1);
+            INSERT INTO recent_stickers (user_id, entry_key, used_at, updated_at)
+            VALUES (301, '1:2', 5, 5);
+            PRAGMA user_version = 5;
+            """
+        )
+
+    initialize_database(db_path)
+
+    assert len(list(tmp_path.glob("stickerhub.db.bak-v5-*"))) == 1
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 6
+        assert {"emoji_packs", "emoji_items", "recent_emojis"} <= _tables(conn)
+        assert conn.execute("SELECT COUNT(*) FROM recent_stickers").fetchone()[0] == 1
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute(
+            "INSERT INTO recent_emojis (user_id, entry_key, used_at, updated_at) "
+            "VALUES (301, 'SMILE', 5, 5)"
+        )
+        conn.execute(
+            "INSERT INTO emoji_packs (id, name, created_at, updated_at) VALUES ('p', 'P', 1, 1)"
+        )
+        conn.execute(
+            "INSERT INTO emoji_items (pack_id, emoji_key, image_key, created_at, updated_at) "
+            "VALUES ('p', 'K', 'v3_fake', 1, 1)"
+        )
+        conn.execute("DELETE FROM users WHERE id = 301")
+        conn.execute("DELETE FROM emoji_packs WHERE id = 'p'")
+        assert conn.execute("SELECT COUNT(*) FROM recent_emojis").fetchone()[0] == 0
+        assert conn.execute("SELECT COUNT(*) FROM emoji_items").fetchone()[0] == 0

@@ -19,7 +19,7 @@ from stickerhub.adapters.web_app import (
 from stickerhub.core.errors import DiagnosticsQuotaError, DiagnosticsTooLargeError
 from stickerhub.services.auth import AuthService
 from stickerhub.services.binding import BindingService, BindingStore
-from stickerhub.services.database import connect, initialize_database
+from stickerhub.services.database import SCHEMA_VERSION, connect, initialize_database
 from stickerhub.services.diagnostics import (
     DiagnosticsService,
     normalize_diagnostic_code,
@@ -123,7 +123,7 @@ def _make_v4_db_with_recents(db_path: Path) -> None:
 
 def _assert_both_tables_usable(db_path: Path, expected_recents: int) -> None:
     with connect(db_path) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert (
             conn.execute("SELECT COUNT(*) FROM recent_stickers WHERE user_id = 301").fetchone()[0]
             == expected_recents

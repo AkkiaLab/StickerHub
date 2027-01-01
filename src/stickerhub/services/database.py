@@ -14,6 +14,9 @@ schema 版本记录在 ``PRAGMA user_version``：
   分别记录最近一次使用与最近一次移除的时间（毫秒），两者取较新者决定记录是否可见（移除即墓碑）。
 - 版本 5：新增飞书侧边栏一键上传的脱敏诊断 ``diagnostic_reports``（按账号隔离，短编号唯一，
   服务端定期清理超过保留期的记录）。
+- 版本 6：新增全站共用的飞书行内 Emoji 包 ``emoji_packs`` 与条目 ``emoji_items``（由后端从 Emoji 市场同步，
+  管理员可增删包），以及飞书侧边栏 Emoji「最近使用」按账号同步表 ``recent_emojis``（与贴纸最近使用分开存储，
+  合并规则相同）。
 
 迁移只增不删：旧表与旧列保持原样，已有绑定数据在迁移中补齐 ``user_id``。唯一例外是 v3 的
 ``sync_tokens``：SQLite 不能修改主键，只能在同一事务内重建该表并原样搬迁已有令牌（哈希、脱敏提示、
@@ -28,7 +31,7 @@ from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS platform_bindings (
@@ -220,6 +223,63 @@ CREATE INDEX IF NOT EXISTS idx_diagnostic_reports_created ON diagnostic_reports 
 """
 
 
+# v6：Emoji 包全站共用（不按账号）。id 为来源里的包标识；is_deleted 为管理员删除的墓碑，同步时跳过，
+# 只有显式指定该包重新同步才恢复。条目按 (pack_id, emoji_key) 唯一；图片以内容哈希命名存放在库文件旁的
+# emoji/ 目录，下载失败时 file_path 为空（不下发，下次同步重试）；来源里已不存在的条目标记 is_removed。
+_V6_EMOJI = """
+CREATE TABLE IF NOT EXISTS emoji_packs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT 'public',
+    source_version TEXT NOT NULL DEFAULT '',
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    last_sync_status TEXT NOT NULL DEFAULT '',
+    synced_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS emoji_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pack_id TEXT NOT NULL REFERENCES emoji_packs(id) ON DELETE CASCADE,
+    emoji_key TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    group_id TEXT NOT NULL DEFAULT '',
+    group_name TEXT NOT NULL DEFAULT '',
+    position INTEGER NOT NULL DEFAULT 0,
+    image_key TEXT NOT NULL,
+    file_path TEXT,
+    mime_type TEXT,
+    file_size INTEGER,
+    is_removed INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (pack_id, emoji_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_emoji_items_pack_position ON emoji_items (pack_id, position);
+
+CREATE TABLE IF NOT EXISTS recent_emojis (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    entry_key TEXT NOT NULL,
+    width INTEGER NOT NULL DEFAULT 0,
+    height INTEGER NOT NULL DEFAULT 0,
+    preview TEXT NOT NULL DEFAULT '',
+    used_at INTEGER NOT NULL DEFAULT 0,
+    removed_at INTEGER NOT NULL DEFAULT 0,
+    used_seen TEXT NOT NULL DEFAULT '[]',
+    removed_seen TEXT NOT NULL DEFAULT '[]',
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, entry_key)
+);
+
+CREATE INDEX IF NOT EXISTS idx_recent_emojis_user_used ON recent_emojis (user_id, used_at);
+"""
+
+
 def connect(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
@@ -254,6 +314,8 @@ def initialize_database(db_path: Path) -> None:
             _migrate_to_v4(conn)
         if version < 5:
             _migrate_to_v5(conn)
+        if version < 6:
+            _migrate_to_v6(conn)
         conn.commit()
 
 
@@ -388,3 +450,10 @@ def _migrate_to_v5(conn: sqlite3.Connection) -> None:
     conn.executescript(_V5_DIAGNOSTICS)
     conn.execute("PRAGMA user_version = 5")
     logger.info("数据库已迁移到 schema v5")
+
+
+def _migrate_to_v6(conn: sqlite3.Connection) -> None:
+    """只新增 Emoji 包、Emoji 条目与 Emoji 最近使用三张表，不改动已有表与数据。"""
+    conn.executescript(_V6_EMOJI)
+    conn.execute("PRAGMA user_version = 6")
+    logger.info("数据库已迁移到 schema v6")

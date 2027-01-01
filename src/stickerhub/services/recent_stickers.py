@@ -17,6 +17,9 @@
 贴纸包「最近发送」时间（侧边栏按它排序底栏与分区）与最近使用一起同步，存在同一张表里：
 ``entry_key`` 为 ``pack:<包 ID>`` 或 ``larkpack:<stickerSetId>``，只用 ``used_at`` 与 ``used_seen``，
 合并、截断与重试规则同上；最近使用的查询与截断不包含这些行，包记录单独保留最近 ``PACK_USE_MAX`` 个。
+
+飞书侧边栏 Emoji 的「最近使用」复用同一套合并规则，但存在单独的 ``recent_emojis`` 表
+（``table`` / ``entry_pattern`` 构造参数），记录 ID 为飞书 Emoji key，见 ``RECENT_EMOJI_ID_PATTERN``。
 """
 
 import asyncio
@@ -49,6 +52,12 @@ _ENTRY_ID_RE = re.compile(RECENT_ENTRY_ID_PATTERN)
 PACK_USE_ID_PATTERN = r"^(?:pack:[0-9]{1,18}|larkpack:[A-Za-z0-9_-]{1,64})$"
 _PACK_USE_ID_RE = re.compile(PACK_USE_ID_PATTERN)
 PACK_USE_MAX = 100
+# Emoji 最近使用：记录 ID 为飞书 Emoji key（原生如 SMILE，企业自定义为数字串），不含冒号，
+# 因此不会与包记录前缀冲突；上限与侧边栏 EMOJI_RECENT_MAX 一致
+RECENT_EMOJI_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
+RECENT_EMOJI_TABLE = "recent_emojis"
+RECENT_EMOJI_MAX = 40
+_TABLES = frozenset({"recent_stickers", RECENT_EMOJI_TABLE})
 # 包记录与最近使用共用一张表，按前缀区分（最近使用的 entry_key 只会以数字或 native: 开头）
 _IS_PACK_ROW = "(entry_key GLOB 'pack:*' OR entry_key GLOB 'larkpack:*')"
 # 与侧边栏 nativePreview（safeThumb || safePreview）一致：只保存 png / jpeg / webp 的 base64 缩略图，
@@ -109,11 +118,21 @@ class RecentStickerService:
         db_path: str,
         clock: Callable[[], float] = time.time,
         max_entries: int = RECENT_MAX,
+        table: str = "recent_stickers",
+        entry_pattern: str = RECENT_ENTRY_ID_PATTERN,
     ) -> None:
+        if table not in _TABLES:
+            raise ValueError(f"未知的最近使用表: {table}")
         self._db_path = Path(db_path)
         self._clock = clock
         self._max_entries = max_entries
+        # 表名只来自上面的固定白名单，拼进 SQL 是安全的
+        self._table = table
+        self._entry_re = re.compile(entry_pattern)
         self._lock = asyncio.Lock()
+
+    def is_valid_entry(self, entry_id: str) -> bool:
+        return bool(self._entry_re.fullmatch(entry_id))
 
     @property
     def max_entries(self) -> int:
@@ -151,11 +170,11 @@ class RecentStickerService:
         async with self._lock:
             with connect(self._db_path) as conn:
                 for use in uses:
-                    if not is_valid_entry_id(use.entry_id):
+                    if not self.is_valid_entry(use.entry_id):
                         continue
                     self._upsert_use(conn, user_id, use, now_ms)
                 for removal in removals:
-                    if not is_valid_entry_id(removal.entry_id):
+                    if not self.is_valid_entry(removal.entry_id):
                         continue
                     self._upsert_removal(conn, user_id, removal, now_ms)
                 for pack_use in pack_uses:
@@ -171,12 +190,11 @@ class RecentStickerService:
                 conn.commit()
                 return self._select(conn, user_id)
 
-    @staticmethod
-    def _load_row(conn: sqlite3.Connection, user_id: int, entry_id: str) -> _Row | None:
+    def _load_row(self, conn: sqlite3.Connection, user_id: int, entry_id: str) -> _Row | None:
         row = conn.execute(
-            """
+            f"""
             SELECT width, height, preview, used_at, removed_at, used_seen, removed_seen
-            FROM recent_stickers WHERE user_id = ? AND entry_key = ?
+            FROM {self._table} WHERE user_id = ? AND entry_key = ?
             """,
             (user_id, entry_id),
         ).fetchone()
@@ -192,13 +210,12 @@ class RecentStickerService:
             removed_seen=_load_seen(str(row["removed_seen"])),
         )
 
-    @staticmethod
     def _save_row(
-        conn: sqlite3.Connection, user_id: int, entry_id: str, row: _Row, now_ms: int
+        self, conn: sqlite3.Connection, user_id: int, entry_id: str, row: _Row, now_ms: int
     ) -> None:
         conn.execute(
-            """
-            INSERT INTO recent_stickers (
+            f"""
+            INSERT INTO {self._table} (
                 user_id, entry_key, width, height, preview, used_at, removed_at,
                 used_seen, removed_seen, updated_at
             )
@@ -261,9 +278,9 @@ class RecentStickerService:
         # 超出上限的旧可见记录直接删除：即使旧缓存再次上报，它也排不进前 RECENT_MAX 条
         conn.execute(
             f"""
-            DELETE FROM recent_stickers
+            DELETE FROM {self._table}
             WHERE user_id = ? AND used_at > removed_at AND NOT {_IS_PACK_ROW} AND entry_key NOT IN (
-                SELECT entry_key FROM recent_stickers
+                SELECT entry_key FROM {self._table}
                 WHERE user_id = ? AND used_at > removed_at AND NOT {_IS_PACK_ROW}
                 ORDER BY used_at DESC, entry_key
                 LIMIT ?
@@ -273,10 +290,10 @@ class RecentStickerService:
         )
         conn.execute(
             f"""
-            DELETE FROM recent_stickers
+            DELETE FROM {self._table}
             WHERE user_id = ? AND used_at <= removed_at AND NOT {_IS_PACK_ROW} AND (
                 removed_at < ? OR entry_key NOT IN (
-                    SELECT entry_key FROM recent_stickers
+                    SELECT entry_key FROM {self._table}
                     WHERE user_id = ? AND used_at <= removed_at AND NOT {_IS_PACK_ROW}
                     ORDER BY removed_at DESC, entry_key
                     LIMIT ?
@@ -288,9 +305,9 @@ class RecentStickerService:
         # 贴纸包记录只保留最近发送的 PACK_USE_MAX 个
         conn.execute(
             f"""
-            DELETE FROM recent_stickers
+            DELETE FROM {self._table}
             WHERE user_id = ? AND {_IS_PACK_ROW} AND entry_key NOT IN (
-                SELECT entry_key FROM recent_stickers
+                SELECT entry_key FROM {self._table}
                 WHERE user_id = ? AND {_IS_PACK_ROW}
                 ORDER BY used_at DESC, entry_key
                 LIMIT ?
@@ -299,11 +316,10 @@ class RecentStickerService:
             (user_id, user_id, PACK_USE_MAX),
         )
 
-    @staticmethod
-    def _select_packs(conn: sqlite3.Connection, user_id: int) -> list[PackUse]:
+    def _select_packs(self, conn: sqlite3.Connection, user_id: int) -> list[PackUse]:
         rows = conn.execute(
             f"""
-            SELECT entry_key, used_at FROM recent_stickers
+            SELECT entry_key, used_at FROM {self._table}
             WHERE user_id = ? AND used_at > 0 AND {_IS_PACK_ROW}
             ORDER BY used_at DESC, entry_key
             LIMIT ?
@@ -315,7 +331,7 @@ class RecentStickerService:
     def _select(self, conn: sqlite3.Connection, user_id: int) -> list[RecentSticker]:
         rows = conn.execute(
             f"""
-            SELECT entry_key, used_at, width, height, preview FROM recent_stickers
+            SELECT entry_key, used_at, width, height, preview FROM {self._table}
             WHERE user_id = ? AND used_at > removed_at AND NOT {_IS_PACK_ROW}
             ORDER BY used_at DESC, entry_key
             LIMIT ?

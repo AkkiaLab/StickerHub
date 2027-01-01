@@ -16,6 +16,13 @@
 已安装的侧边栏经 `/api/lark-sidebar/hot` 与 `/api/lark-sidebar/sidebar.js` 热更新渲染层脚本，
 同样匿名只读：传输安全由部署方选择的 HTTP/HTTPS 承担，与补丁包下载一致。
 
+飞书行内 Emoji 包（全站共用，后端从 Emoji 市场同步，见 services/emoji_packs.py）：
+- 侧边栏侧 `GET /api/sync/emoji-packs`：Sync Token，列出启用的包与图片已就绪的条目，图片为 `/api/emoji-media`
+  的短期签名地址（签名只绑定账号与过期时间，与贴纸素材签名前缀不同、不能互换）。
+- 侧边栏侧 `/api/sync/recent-emoji`：Sync Token，读写本账号的 Emoji 最近使用（与贴纸最近使用分表，合并规则相同）。
+- 管理端 `/api/admin/emoji-packs`：已登录会话且角色为 admin（写操作照常校验 Origin），
+  触发同步（后台执行）、停用 / 排序与删除包。
+
 一键上传诊断分两侧，鉴权同样互不通用：
 - 侧边栏侧 `/api/sync/diagnostics`：Sync Token，上传、列出与删除本账号自己的脱敏诊断（不返回内容）。
 - 管理端 `/api/admin/diagnostics`：只认 `Authorization: Bearer <WEB_DIAGNOSTICS_ADMIN_TOKEN>`（服务端管理令牌，
@@ -68,15 +75,29 @@ from stickerhub.services.auth import (
 )
 from stickerhub.services.binding import BindingService
 from stickerhub.services.diagnostics import DiagnosticsService, format_diagnostic_code
+from stickerhub.services.emoji_packs import (
+    PACK_ID_PATTERN,
+    EmojiPackService,
+    EmojiPackView,
+    EmojiSyncBusyError,
+    EmojiSyncResult,
+)
 from stickerhub.services.pack_library import PackLibraryService
 from stickerhub.services.recent_stickers import (
     DIMENSION_MAX,
     PACK_USE_ID_PATTERN,
     PREVIEW_MAX_LENGTH,
+    RECENT_EMOJI_ID_PATTERN,
     RECENT_ENTRY_ID_PATTERN,
     RecentStickerService,
 )
-from stickerhub.utils.media_signing import media_expiry, sign_media, verify_media_signature
+from stickerhub.utils.media_signing import (
+    media_expiry,
+    sign_emoji_media,
+    sign_media,
+    verify_emoji_media_signature,
+    verify_media_signature,
+)
 from stickerhub.utils.rate_limit import SlidingWindowRateLimiter
 from stickerhub.utils.tokens import hash_token
 
@@ -92,6 +113,9 @@ DIAGNOSTICS_PURGE_INTERVAL_SECONDS = 3600
 DISPLAY_NAME_MAX_LENGTH = 64
 SYNC_API_VERSION = 1
 RECENT_API_VERSION = 1
+EMOJI_API_VERSION = 1
+EMOJI_MEDIA_PATH = "/api/emoji-media/"
+EMOJI_MEDIA_TTL_SECONDS = 6 * 3600
 # 单次合并请求的事件上限（侧边栏按更小的批次发送，保证请求体不超过 MAX_BODY_BYTES）
 RECENT_USES_PER_REQUEST = 50
 RECENT_REMOVALS_PER_REQUEST = 100
@@ -102,7 +126,7 @@ _MAX_TIMESTAMP_MS = 2**53 - 1
 _SYNC_PATH_PREFIX = "/api/sync/"
 # 侧边栏发起与轮询一键登录的两个匿名端点（精确匹配，不含浏览器侧的批准接口）
 _DEVICE_CLIENT_PATHS = ("/api/auth/device/start", "/api/auth/device/poll")
-_CORS_PATH_PREFIXES = (_SYNC_PATH_PREFIX, "/api/media/", *_DEVICE_CLIENT_PATHS)
+_CORS_PATH_PREFIXES = (_SYNC_PATH_PREFIX, "/api/media/", EMOJI_MEDIA_PATH, *_DEVICE_CLIENT_PATHS)
 _SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 _IMAGE_MIME_TYPES = {"image/png", "image/gif", "image/webp", "image/jpeg"}
 
@@ -136,6 +160,13 @@ class RateLimits:
     )
     media_ip: SlidingWindowRateLimiter = field(
         default_factory=lambda: SlidingWindowRateLimiter(1200, 60)
+    )
+    # 首次打开 Emoji 页会一次加载上千张小图，单独计数，不挤占贴纸素材的额度
+    emoji_media_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(3000, 60)
+    )
+    emoji_sync_user: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(10, 600)
     )
     sidebar_download_ip: SlidingWindowRateLimiter = field(
         default_factory=lambda: SlidingWindowRateLimiter(60, 600)
@@ -264,6 +295,41 @@ class RecentMergeIn(BaseModel):
     packs: list[PackUseIn] = Field(default_factory=list, max_length=RECENT_PACKS_PER_REQUEST)
 
 
+class RecentEmojiUseIn(BaseModel):
+    id: str = Field(pattern=RECENT_EMOJI_ID_PATTERN)
+    used_at: int = Field(ge=1, le=_MAX_TIMESTAMP_MS)
+
+
+class RecentEmojiRemoveIn(BaseModel):
+    id: str = Field(pattern=RECENT_EMOJI_ID_PATTERN)
+    removed_at: int = Field(ge=1, le=_MAX_TIMESTAMP_MS)
+
+
+class RecentEmojiMergeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    used: list[RecentEmojiUseIn] = Field(default_factory=list, max_length=RECENT_USES_PER_REQUEST)
+    removed: list[RecentEmojiRemoveIn] = Field(
+        default_factory=list, max_length=RECENT_REMOVALS_PER_REQUEST
+    )
+
+
+class EmojiSyncIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    # 为空时同步全部未删除的包；指定时只同步这些包，并恢复其中已删除的
+    pack_ids: list[Annotated[str, Field(pattern=PACK_ID_PATTERN)]] | None = Field(
+        default=None, max_length=100
+    )
+
+
+class EmojiPackUpdateIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    is_enabled: bool | None = None
+    sort_order: int | None = Field(default=None, ge=0, le=100000)
+
+
 # ---- 应用工厂 ----
 
 
@@ -280,6 +346,9 @@ def create_web_app(
     recents: RecentStickerService | None = None,
     diagnostics: DiagnosticsService | None = None,
     diagnostics_admin_token: str = "",
+    emoji: EmojiPackService | None = None,
+    emoji_recents: RecentStickerService | None = None,
+    emoji_auto_sync: bool = False,
 ) -> FastAPI:
     limits = rate_limits or RateLimits()
     # 只在内存里保留管理令牌的哈希，比较时用常量时间
@@ -292,11 +361,25 @@ def create_web_app(
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         purge_task = asyncio.create_task(_purge_diagnostics_loop()) if diagnostics else None
+        emoji_task = (
+            asyncio.create_task(_initial_emoji_sync()) if emoji and emoji_auto_sync else None
+        )
         try:
             yield
         finally:
             if purge_task is not None:
                 purge_task.cancel()
+            if emoji_task is not None:
+                emoji_task.cancel()
+
+    async def _initial_emoji_sync() -> None:
+        """库里还没有任何 Emoji 包时在后台同步一次（首批 Emoji 包）；失败只记日志，由管理员重试。"""
+        assert emoji is not None  # narrowing：只在启用 Emoji 包时启动
+        try:
+            if not await emoji.has_packs():
+                await emoji.sync()
+        except Exception:  # noqa: BLE001
+            logger.exception("首次同步 Emoji 包失败")
 
     async def _purge_diagnostics_loop() -> None:
         assert diagnostics is not None  # narrowing：只在启用诊断时启动
@@ -396,7 +479,14 @@ def create_web_app(
             )
         return diagnostics
 
+    async def current_admin(request: Request) -> WebUser:
+        user = await current_user(request)
+        if user.role != "admin":
+            raise HTTPException(status_code=403, detail="需要管理员权限")
+        return user
+
     UserDep = Annotated[WebUser, Depends(current_user)]
+    AdminDep = Annotated[WebUser, Depends(current_admin)]
     DiagDep = Annotated[DiagnosticsService, Depends(require_diagnostics)]
     AdminDiagDep = Annotated[DiagnosticsService, Depends(diagnostics_admin)]
     SyncUserDep = Annotated[WebUser, Depends(sync_user)]
@@ -416,6 +506,17 @@ def create_web_app(
         signature = sign_media(media_signing_key, user_id, item_id, expires_at)
         query = urlencode({"u": user_id, "exp": expires_at, "sig": signature})
         return f"{config.base_url}/api/media/{item_id}?{query}"
+
+    def emoji_media_urls(user_id: int) -> Callable[[int], str]:
+        expires_at = media_expiry(int(clock()), EMOJI_MEDIA_TTL_SECONDS)
+        query = urlencode(
+            {
+                "u": user_id,
+                "exp": expires_at,
+                "sig": sign_emoji_media(media_signing_key, user_id, expires_at),
+            }
+        )
+        return lambda item_id: f"{config.base_url}{EMOJI_MEDIA_PATH}{item_id}?{query}"
 
     def set_session_cookie(response: Response, token: str) -> None:
         response.set_cookie(
@@ -740,6 +841,114 @@ def create_web_app(
         pack_uses = await service.list_pack_uses(user.user_id)
         return _recent_json(user, service, entries, pack_uses)
 
+    # ---- 飞书行内 Emoji 包（全站共用）与 Emoji 最近使用 ----
+
+    def require_emoji() -> EmojiPackService:
+        if emoji is None:
+            raise HTTPException(status_code=404, detail="当前部署未启用 Emoji 包")
+        return emoji
+
+    def require_emoji_recents() -> RecentStickerService:
+        if emoji_recents is None:
+            raise HTTPException(status_code=404, detail="Emoji 最近使用同步未启用")
+        return emoji_recents
+
+    EmojiDep = Annotated[EmojiPackService, Depends(require_emoji)]
+    EmojiRecentsDep = Annotated[RecentStickerService, Depends(require_emoji_recents)]
+
+    @app.get("/api/sync/emoji-packs")
+    async def sync_emoji_packs(user: SyncUserDep, service: EmojiDep) -> dict[str, Any]:
+        packs_view = await service.list_packs(include_items=True, for_sync=True)
+        url_of = emoji_media_urls(user.user_id)
+        return {
+            "version": EMOJI_API_VERSION,
+            "revision": await service.revision(),
+            "generated_at": int(clock()),
+            "packs": [_emoji_pack_sync_json(p, url_of) for p in packs_view],
+        }
+
+    @app.get(EMOJI_MEDIA_PATH + "{item_id}")
+    async def get_emoji_media(
+        item_id: int, request: Request, service: EmojiDep, u: int = 0, exp: int = 0, sig: str = ""
+    ) -> Response:
+        _enforce(limits.emoji_media_ip, _client_ip(request))
+        if not sig or not verify_emoji_media_signature(
+            media_signing_key, u, exp, sig, int(clock())
+        ):
+            raise HTTPException(status_code=401, detail="图片链接无效或已过期")
+        resolved = await service.resolve_media(item_id)
+        if resolved is None:
+            raise HTTPException(status_code=404, detail="图片不存在")
+        path, mime_type = resolved
+        media_type = mime_type if mime_type in _IMAGE_MIME_TYPES else "application/octet-stream"
+        return FileResponse(
+            path,
+            media_type=media_type,
+            headers={"Cache-Control": f"private, max-age={EMOJI_MEDIA_TTL_SECONDS}"},
+        )
+
+    @app.get("/api/sync/recent-emoji")
+    async def sync_recent_emoji(user: SyncUserDep, service: EmojiRecentsDep) -> dict[str, Any]:
+        return _recent_json(user, service, await service.list_recent(user.user_id), None)
+
+    @app.post("/api/sync/recent-emoji")
+    async def merge_recent_emoji(
+        body: RecentEmojiMergeIn, user: SyncUserDep, service: EmojiRecentsDep
+    ) -> dict[str, Any]:
+        entries = await service.merge(
+            user.user_id,
+            [RecentSticker(entry_id=u.id, used_at=u.used_at) for u in body.used],
+            [RecentRemoval(entry_id=r.id, removed_at=r.removed_at) for r in body.removed],
+        )
+        return _recent_json(user, service, entries, None)
+
+    @app.get("/api/admin/emoji-packs")
+    async def admin_list_emoji_packs(admin: AdminDep, service: EmojiDep) -> dict[str, Any]:
+        del admin
+        return {
+            "syncing": service.syncing,
+            "last_sync": _emoji_sync_json(service.last_sync),
+            "packs": [_emoji_pack_admin_json(p) for p in await service.list_packs()],
+        }
+
+    @app.post("/api/admin/emoji-packs/sync", status_code=202)
+    async def admin_sync_emoji_packs(
+        body: EmojiSyncIn, admin: AdminDep, service: EmojiDep
+    ) -> dict[str, Any]:
+        _enforce(limits.emoji_sync_user, str(admin.user_id))
+        if service.syncing:
+            raise HTTPException(status_code=409, detail="Emoji 包正在同步，请稍后再试")
+        task = asyncio.create_task(_run_emoji_sync(service, body.pack_ids))
+        background_tasks.add(task)
+        task.add_done_callback(background_tasks.discard)
+        return {"status": "started"}
+
+    async def _run_emoji_sync(service: EmojiPackService, pack_ids: list[str] | None) -> None:
+        try:
+            await service.sync(pack_ids)
+        except EmojiSyncBusyError:
+            pass
+        except Exception:  # noqa: BLE001
+            logger.exception("Emoji 包同步失败")
+
+    @app.patch("/api/admin/emoji-packs/{pack_id}")
+    async def admin_update_emoji_pack(
+        pack_id: str, body: EmojiPackUpdateIn, admin: AdminDep, service: EmojiDep
+    ) -> Response:
+        del admin
+        if not await service.update_pack(pack_id, body.is_enabled, body.sort_order):
+            raise HTTPException(status_code=404, detail="Emoji 包不存在")
+        return Response(status_code=204)
+
+    @app.delete("/api/admin/emoji-packs/{pack_id}", status_code=204)
+    async def admin_delete_emoji_pack(pack_id: str, admin: AdminDep, service: EmojiDep) -> Response:
+        del admin
+        if service.syncing:
+            raise HTTPException(status_code=409, detail="Emoji 包正在同步，请稍后再试")
+        if not await service.delete_pack(pack_id):
+            raise HTTPException(status_code=404, detail="Emoji 包不存在")
+        return Response(status_code=204)
+
     # ---- 飞书侧边栏一键上传诊断（Sync Token，只能操作本账号自己的诊断） ----
 
     @app.post(DIAGNOSTICS_UPLOAD_PATH, status_code=201)
@@ -964,7 +1173,7 @@ def _apply_security_headers(request: Request, response: Response) -> None:
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
     response.headers.setdefault("X-Frame-Options", "DENY")
-    if request.url.path.startswith("/api/media/"):
+    if request.url.path.startswith(("/api/media/", EMOJI_MEDIA_PATH)):
         response.headers.setdefault("Content-Security-Policy", "default-src 'none'; sandbox")
     elif request.url.path.startswith("/api/"):
         response.headers.setdefault("Cache-Control", "no-store")
@@ -1039,7 +1248,7 @@ def _recent_json(
     user: WebUser,
     service: RecentStickerService,
     entries: list[RecentSticker],
-    pack_uses: list[PackUse],
+    pack_uses: list[PackUse] | None,
 ) -> dict[str, Any]:
     items: list[dict[str, Any]] = []
     for entry in entries:
@@ -1054,15 +1263,73 @@ def _recent_json(
                 }
             )
         items.append(item)
-    return {
+    data: dict[str, Any] = {
         "version": RECENT_API_VERSION,
         # 侧边栏据此判断本机缓存属于哪个账号：换账号登录时不把上一个账号的记录合并进来
         "account": str(user.user_id),
         "max": service.max_entries,
         "server_time": service.now_ms(),
         "items": items,
+    }
+    if pack_uses is not None:
         # 贴纸包最近发送时间（按时间倒序），侧边栏据此排序底栏与分区
-        "packs": [{"id": p.pack_id, "used_at": p.used_at} for p in pack_uses],
+        data["packs"] = [{"id": p.pack_id, "used_at": p.used_at} for p in pack_uses]
+    return data
+
+
+def _emoji_pack_sync_json(pack: EmojiPackView, url_of: Callable[[int], str]) -> dict[str, Any]:
+    groups: list[dict[str, str]] = []
+    for item in pack.items:
+        if item.group_id and all(g["id"] != item.group_id for g in groups):
+            groups.append({"id": item.group_id, "name": item.group_name})
+    return {
+        "id": pack.pack_id,
+        "name": pack.name,
+        "scope": pack.scope,
+        "groups": groups,
+        "items": [
+            {"key": i.key, "label": i.label, "group": i.group_id, "url": url_of(i.item_id)}
+            for i in pack.items
+        ],
+    }
+
+
+def _emoji_pack_admin_json(pack: EmojiPackView) -> dict[str, Any]:
+    return {
+        "id": pack.pack_id,
+        "name": pack.name,
+        "description": pack.description,
+        "scope": pack.scope,
+        "sort_order": pack.sort_order,
+        "is_enabled": pack.is_enabled,
+        "is_deleted": pack.is_deleted,
+        "last_sync_status": pack.last_sync_status,
+        "synced_at": pack.synced_at,
+        "item_count": pack.item_count,
+        "ready_count": pack.ready_count,
+    }
+
+
+def _emoji_sync_json(result: EmojiSyncResult | None) -> dict[str, Any] | None:
+    if result is None:
+        return None
+    return {
+        "status": result.status,
+        "error": result.error,
+        "started_at": result.started_at,
+        "finished_at": result.finished_at,
+        "packs": [
+            {
+                "id": p.pack_id,
+                "status": p.status,
+                "items": p.items,
+                "downloaded": p.downloaded,
+                "failed_images": p.failed_images,
+                "removed": p.removed,
+                "error": p.error,
+            }
+            for p in result.packs
+        ],
     }
 
 

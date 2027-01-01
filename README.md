@@ -47,6 +47,7 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 - **浏览器一键登录（Device Flow）**：飞书侧边栏发起登录后唤起系统浏览器，用户在已登录的 Web 控制台核对确认码并点「授权」，侧边栏轮询拿到本设备专属的 Sync Token 自动保存，用户无需手动复制令牌。确认码 5 分钟内有效、只能使用一次；库中只保存设备码与确认码的哈希，令牌明文只在授权后的第一次轮询中返回
 - **多设备 Sync Token**：每台设备一个独立的 Sync Token（一键登录自动签发，也可在控制台手动签发，明文只在签发时返回一次），可按设备查看最近使用时间并单独吊销，吊销一台不影响其他设备；每个账号最多 20 台。Sync Token 专供飞书桌面端侧边栏拉取贴纸并上报客户端上传得到的 `image_key`，不能访问管理接口
 - **一键上传诊断**：飞书侧边栏设置页「上传诊断」以本设备 Sync Token 上传脱敏诊断 JSON，返回短编号（`XXXX-XXXX`）；用户只能列出与删除自己的诊断。只保留结构化诊断：`diagnostics` 只留白名单分区（界面结构、渲染层与原生能力探测、热更新状态等），调试控制台只接受行数与各级别计数的摘要，任何代码、输出、命令或返回值文本都会被拒绝（422）或丢弃，不会入库。单条入库内容不超过 256 KB、单个字符串截断到 2000 字符（`stickerPanel` 分区除外：完整图片地址与原生数据字段原样保留），每个账号最多保留 20 条，服务端每小时清理超过 7 天的诊断；入库前再兜底去掉 `shst_` 令牌、Bearer 凭据与 Cookie（图片地址、图片 key 等排查信息原样保留，诊断只由维护者读取）。维护者用独立的管理令牌（`WEB_DIAGNOSTICS_ADMIN_TOKEN`）跨账号读取与清理，管理令牌与 Sync Token、会话 Cookie 互不通用
+- **飞书行内 Emoji 包**：后端从 Emoji 市场（默认 [Juns-g/lark-inline-emoji-market](https://github.com/Juns-g/lark-inline-emoji-market)，`EMOJI_MARKET_REGISTRY_URL` 可改）同步 Emoji 包的清单与图片到本库与数据目录，全站共用，经 `/api/sync/emoji-packs` 下发给飞书侧边栏；图片经本后端的签名地址读取，侧边栏不直接访问第三方 CDN 或 GitHub。首次启动库里没有 Emoji 包时自动在后台同步一次（`EMOJI_MARKET_AUTO_SYNC=false` 可关闭），之后由管理员在管理接口重新同步、停用 / 排序或删除包。同步可重跑：管理员的启用与排序设置保留，来源里已删除的条目不再下发，已下载的图片不重复下载，下载失败的图片在下次同步时重试；包文件只接受与 registry 同源的 https 地址，图片只从飞书 CDN（`*.feishucdn.com`）下载，不跟随重定向，按文件头只接受 png / gif / webp / jpeg。侧边栏 Emoji 的「最近使用」按账号同步（`/api/sync/recent-emoji`），与贴纸的最近使用分开存储
 - **安全基线**：所有接口按账号隔离；登录、注册、一键登录、同步与素材接口带限流；会话写操作（含一键登录的核对、批准与拒绝）校验请求来源（Origin）；`/api/sync/` 下的写请求只认 Sync Token、一键登录的发起与轮询只凭设备码，两者都不读会话 Cookie，因此不做来源校验；跨域响应头只对同步、素材与一键登录发起/轮询接口、且仅对 `WEB_CORS_ALLOWED_ORIGINS` 中列出的来源返回
 
 主要接口（JSON）：
@@ -69,6 +70,12 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 | `GET /api/sync/packs` | `Authorization: Bearer <Sync Token>` | 侧边栏同步：启用的包与可用贴纸（宽高、动/静态、`feishu_image_key`、素材 URL） |
 | `PUT /api/sync/items/{item_id}/feishu-key` | `Authorization: Bearer <Sync Token>` | 侧边栏上报经飞书客户端上传得到的 key（`{"image_key": "..."}`，仅字母、数字、`_`、`-`，最长 128）；只能写自己启用包内未屏蔽的贴纸，其他情况一律 404 |
 | `GET`/`POST /api/sync/recent` | `Authorization: Bearer <Sync Token>` | 侧边栏「最近使用」按账号同步：`GET` 读取，`POST` 合并本机的使用 / 移除事件后返回合并结果（见下文） |
+| `GET /api/sync/emoji-packs` | `Authorization: Bearer <Sync Token>` | 侧边栏读取启用的 Emoji 包：`{"version": 1, "revision": 版本号, "packs": [{"id", "name", "scope", "groups": [{"id", "name"}], "items": [{"key", "label", "group", "url"}]}]}`，只含图片已就绪的条目，`url` 为短期签名地址 |
+| `GET`/`POST /api/sync/recent-emoji` | `Authorization: Bearer <Sync Token>` | 侧边栏 Emoji「最近使用」按账号同步：请求体 `{"used": [{"id": "<Emoji key>", "used_at": 毫秒}], "removed": [{"id", "removed_at"}]}`，`id` 为飞书 Emoji key（字母、数字、`_`、`-`，最长 64）；合并、截断、重试与墓碑规则与贴纸「最近使用」相同，每个账号保留最近 40 条，响应不含 `packs` |
+| `GET /api/emoji-media/{item_id}` | 签名 URL | 读取 Emoji 图片；签名只绑定账号与过期时间，与贴纸素材签名不能互换；所在包停用或删除后返回 404 |
+| `GET /api/admin/emoji-packs` | 会话（管理员） | 列出全部 Emoji 包（含停用与已删除）、同步状态与上次同步结果 |
+| `POST /api/admin/emoji-packs/sync` | 会话（管理员） | 后台同步（返回 202，正在同步时 409）：`{}` 同步市场里全部未删除的包；`{"pack_ids": [...]}` 只同步这些包，并恢复其中已删除的 |
+| `PATCH`/`DELETE /api/admin/emoji-packs/{id}` | 会话（管理员） | 停用 / 启用与排序（`{"is_enabled": false, "sort_order": 3}`）；删除包（删掉条目并留下标记，全量同步不再加回） |
 | `POST`/`GET /api/sync/diagnostics`、`DELETE /api/sync/diagnostics/{code}` | `Authorization: Bearer <Sync Token>` | 侧边栏上传诊断（`{"diagnostics": {...}, "console": {"lines": 0, "dropped": 0, "input": 0, "result": 0, "info": 0, "log": 0, "warn": 0, "error": 0, "csp_blocked": false}, "sidebar_version": "x.y.z"}`，`console` 只接受这些计数字段，返回 `code` 与 `expires_at`；超过大小上限 413、达到条数上限 409）、列出本账号的诊断（不含内容）、删除自己的诊断 |
 | `GET /api/admin/diagnostics`、`GET`/`DELETE /api/admin/diagnostics/{code}` | `Authorization: Bearer <WEB_DIAGNOSTICS_ADMIN_TOKEN>` | 管理端：跨账号列出诊断（含上传账号）、按编号读取内容、删除；未配置管理令牌时返回 404 |
 | `DELETE /api/admin/diagnostics?before=<Unix 秒>` | `Authorization: Bearer <WEB_DIAGNOSTICS_ADMIN_TOKEN>` | 管理端按时间批量清理：删除早于 `before` 上传的全部诊断，返回 `{"deleted": n}` |
@@ -278,6 +285,9 @@ WEB_FORWARDED_ALLOW_IPS=127.0.0.1
 WEB_STATIC_DIR=
 WEB_LARK_SIDEBAR_DIR=
 WEB_DIAGNOSTICS_ADMIN_TOKEN=
+# 飞书行内 Emoji 包（随 Web 启用；留空使用默认值）
+EMOJI_MARKET_REGISTRY_URL=
+EMOJI_MARKET_AUTO_SYNC=
 ```
 
 说明：
@@ -300,6 +310,8 @@ WEB_DIAGNOSTICS_ADMIN_TOKEN=
 - `WEB_STATIC_DIR`：Web 控制台前端构建产物目录；留空时 Docker 镜像使用内置的控制台（`/app/web`），本地 `uv run` 不挂载
 - `WEB_LARK_SIDEBAR_DIR`：飞书 macOS 侧边栏补丁包目录（`python3 lark_sidebar/build_bundle.py --out <目录>` 的产物）；留空时 Docker 镜像使用内置的补丁包（`/app/lark-sidebar`），本地 `uv run` 不提供下载。启动时按 `manifest.json` 校验大小与 SHA-256，不符时不对外提供
 - `WEB_DIAGNOSTICS_ADMIN_TOKEN`：诊断管理接口（`/api/admin/diagnostics`）的管理令牌，至少 32 位（可用 `openssl rand -hex 32` 生成）；留空时管理接口关闭（返回 404），侧边栏仍可上传与删除自己的诊断。只在服务端配置，不要发给侧边栏用户
+- `EMOJI_MARKET_REGISTRY_URL`：Emoji 市场的 `registry.json` 地址（必须 https），默认 lark-inline-emoji-market 的 GitHub 原始文件地址；包文件须与它同源
+- `EMOJI_MARKET_AUTO_SYNC`：启动时库里还没有任何 Emoji 包则在后台同步一次，默认 `true`
 - 环境变量留空（如 `KEY=`）等同于未设置，使用默认值
 - 飞书需在应用后台开启机器人收发消息权限(im:message)以及获取与上传图片或文件资源权限(im:resource) ![lark_permission.png](docs/lark_permission.png)
 - 飞书事件添加接收消息(im.message.receive_v1)并启用长连接事件能力。 ![lark_event.png](docs/lark_event.png)
@@ -364,6 +376,7 @@ docker compose -f docker-compose.local.yml logs -f stickerhub
 - schema v3 把 `sync_tokens` 从每个账号一个令牌改为每台设备一个（同一事务内重建该表），已签发的令牌原样保留，已连接的侧边栏无需重新登录；同时新增一键登录的授权请求表 `device_auth_requests`。v3 库无法被旧版本程序打开，回退旧版本需要恢复升级前的备份。
 - schema v4 只新增「最近使用」同步表 `recent_stickers`，不改动已有表与数据；v4 库同样无法被旧版本程序打开，回退需要恢复升级前的 `bak-v3-…` 备份。
 - schema v5 只新增一键上传诊断表 `diagnostic_reports`，不改动已有表与数据（`recent_stickers` 原样保留）；v5 库同样无法被旧版本程序打开，回退需要恢复升级前的 `bak-v4-…` 备份。
+- schema v6 只新增飞书行内 Emoji 包表 `emoji_packs`、`emoji_items` 与 Emoji「最近使用」表 `recent_emojis`，不改动已有表与数据；Emoji 图片保存在库文件同级的 `emoji/` 目录（以内容哈希命名，可由重新同步恢复）。v6 库同样无法被旧版本程序打开，回退需要恢复升级前的 `bak-v5-…` 备份。
 - 降级到旧版本前请先恢复升级前的备份；新版本程序拒绝打开高于自身支持版本的库。
 - 使用 Docker Compose 时，`./data` 已挂载到容器内 `/app/data`，库与素材都会持久化。
 - 启用 Web 后，会话、Sync Token、绑定码以及一键登录的设备码与确认码在库中只保存哈希；素材签名 URL 的密钥在首次启动时随机生成并保存在库中，更换库会使已签发的素材链接失效。

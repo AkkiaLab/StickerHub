@@ -3,6 +3,8 @@ from urllib.parse import urlparse
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from stickerhub.services.emoji_packs import DEFAULT_MARKET_REGISTRY_URL
+
 DIAGNOSTICS_ADMIN_TOKEN_MIN_LENGTH = 32
 
 
@@ -80,6 +82,16 @@ class Settings(BaseSettings):
             "与用户 Sync Token、会话 Cookie 互不通用"
         ),
     )
+    emoji_market_registry_url: str = Field(
+        default=DEFAULT_MARKET_REGISTRY_URL,
+        alias="EMOJI_MARKET_REGISTRY_URL",
+        description="飞书行内 Emoji 市场的 registry.json 地址（https）；包文件须与它同源",
+    )
+    emoji_market_auto_sync: bool = Field(
+        default=True,
+        alias="EMOJI_MARKET_AUTO_SYNC",
+        description="启动时库里还没有任何 Emoji 包则在后台同步一次；之后由管理员在管理接口触发",
+    )
     web_lark_sidebar_dir: str = Field(
         default="",
         alias="WEB_LARK_SIDEBAR_DIR",
@@ -94,6 +106,14 @@ class Settings(BaseSettings):
         env_ignore_empty=True,
         extra="ignore",
     )
+
+    @field_validator("emoji_market_registry_url")
+    @classmethod
+    def _validate_emoji_registry(cls, value: str) -> str:
+        parsed = urlparse(value)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError("EMOJI_MARKET_REGISTRY_URL 必须是 https 地址")
+        return value
 
     @field_validator("web_base_url")
     @classmethod
