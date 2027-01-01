@@ -5186,3 +5186,15 @@ test('favorites shown after a native change follow the pushed list, not the stal
   const shown = SHL.favoriteEntries(latest || stale).map((e) => e.item.key);
   assert.deepEqual(shown, ['img_v3_a']);
 });
+
+test('findNativeAddButton only returns the single native ＋ outside StickerHub nodes', () => {
+  const btn = (inOurs) => ({ click() {}, closest: (sel) => (inOurs && sel === '[data-stickerhub]' ? {} : null) });
+  const native = btn(false);
+  const rootOf = (nodes) => ({ querySelectorAll: (sel) => { assert.equal(sel, SHL.NATIVE_ADD_FAVORITE_SEL); return nodes; } });
+  assert.equal(SHL.findNativeAddButton(rootOf([native])), native);
+  assert.equal(SHL.findNativeAddButton(rootOf([native, btn(true)])), native); // 我们自己的节点不算
+  assert.equal(SHL.findNativeAddButton(rootOf([native, btn(false)])), null); // 不唯一时不点
+  assert.equal(SHL.findNativeAddButton(rootOf([])), null);
+  assert.equal(SHL.findNativeAddButton(null), null);
+  assert.equal(SHL.NATIVE_ADD_FAVORITE_SEL, '.customized-sticker-item.add-sticker-btn');
+});

@@ -40,7 +40,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.8';
+var STICKERHUB_LARK_VERSION = '1.8.9';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -1519,6 +1519,23 @@ var SHL = (function () {
       return deps.wait(step).then(function () { return poll(left - step); });
     };
     return Promise.resolve().then(function () { return poll(total); });
+  }
+
+  /*
+   * 原生 ❤️ 页列表第一格的 ＋（添加表情）：点击后由飞书弹出自己的选图窗口、上传并加入收藏，完成后派发
+   * CUSTOMIZED_STICKERS_CHANGE（1.8.8 实机探测：按钮为 .customized-sticker-item.add-sticker-btn，onClick 是组件内部绑定的
+   * 函数，上传走飞书客户端通道，页面里没有可直接调用的上传入口）。只认原生面板根节点内、不在我们节点里的唯一一个。
+   */
+  var NATIVE_ADD_FAVORITE_SEL = '.customized-sticker-item.add-sticker-btn';
+
+  function findNativeAddButton(panelRoot) {
+    if (!panelRoot || typeof panelRoot.querySelectorAll !== 'function') return null;
+    var nodes;
+    try { nodes = Array.prototype.slice.call(panelRoot.querySelectorAll(NATIVE_ADD_FAVORITE_SEL)); } catch (e) { return null; }
+    nodes = nodes.filter(function (n) {
+      try { return !(n.closest && n.closest('[data-stickerhub]')) && typeof n.click === 'function'; } catch (e) { return false; }
+    });
+    return nodes.length === 1 ? nodes[0] : null;
   }
 
   var FAVORITE_DELETE_REASONS = {
@@ -4758,7 +4775,8 @@ var SHL = (function () {
       'background:rgba(0,0,0,.28)}',
       '.shl-overlay .shl-confirm-body{display:flex;flex-direction:column;align-items:center;gap:10px;max-width:260px;padding:14px;',
       'border-radius:10px;background:var(--bg-float,#fff);box-shadow:0 6px 24px rgba(0,0,0,.18)}',
-      '.shl-overlay .shl-confirm-img{width:72px;height:72px;object-fit:contain}',
+      '.shl-overlay .shl-confirm-img{display:flex;align-items:center;justify-content:center;width:72px;height:72px}',
+      '.shl-overlay .shl-confirm-img img{max-width:72px;max-height:72px;object-fit:contain}',
       '.shl-overlay .shl-confirm-text{font-size:13px;line-height:1.5;text-align:center}',
       '.shl-overlay .shl-danger{background:var(--function-danger-500,#f54a45)!important;color:#fff!important}',
       '.shl-overlay .shl-back{align-self:flex-start;padding:2px 8px!important}',
@@ -5386,6 +5404,8 @@ var SHL = (function () {
     favoriteListHas: favoriteListHas,
     deleteNativeFavorite: deleteNativeFavorite,
     FAVORITE_DELETE_REASONS: FAVORITE_DELETE_REASONS,
+    NATIVE_ADD_FAVORITE_SEL: NATIVE_ADD_FAVORITE_SEL,
+    findNativeAddButton: findNativeAddButton,
     nativeStickerSets: nativeStickerSets,
     findNativeStickerData: findNativeStickerData,
     nativeDataFromTree: nativeDataFromTree,
@@ -5492,6 +5512,7 @@ function stickerhubLarkBoot(win, doc, config) {
     favPush: null,
     favPushSeq: 0,
     favDeleting: false,
+    favAdding: false,
     usageSnapshot: null, // 本次打开面板时的包排序依据：面板打开期间发送不立即重排，下次打开生效
     sentThisOpen: false,
     loading: false,
@@ -6202,10 +6223,37 @@ function stickerhubLarkBoot(win, doc, config) {
   }
 
   /*
-   * ＋ 添加收藏：飞书的添加入口还没确认用法（AKKIA-864 探测未覆盖），暂时仍切回飞书原生 ❤️ 收藏，
-   * 由飞书完成添加；添加后飞书派发收藏变化，回到「表情」页时立即显示新收藏。
+   * ＋ 添加收藏：在我们的面板下面切到原生 ❤️ 页，点它的 ＋，由飞书弹出选图窗口、上传并加入收藏；
+   * 我们的面板保持打开，飞书派发收藏变化后立即显示新收藏。找不到原生 ＋ 时退回切到原生 ❤️ 页。
    */
+  function ensureNativeAddButton() {
+    var find = function () { return root.att ? SHL.findNativeAddButton(root.att.root) : null; };
+    var btn = find();
+    if (btn) return Promise.resolve(btn);
+    if (!clickNativeTab(SHL.NATIVE_TAB_FAVORITES)) return Promise.resolve(null);
+    var poll = function (left) {
+      var b = find();
+      if (b || left <= 0 || fx.isDisposed()) return b;
+      return wait(100).then(function () { return poll(left - 100); });
+    };
+    return wait(100).then(function () { return poll(1400); });
+  }
+
   function addFavorite() {
+    if (state.favAdding) return;
+    state.favAdding = true;
+    ensureNativeAddButton().then(function (btn) {
+      state.favAdding = false;
+      if (fx.isDisposed()) return;
+      var ok = false;
+      if (btn) { try { btn.click(); ok = true; } catch (e) { ok = false; } }
+      if (ok) { toast('请在飞书弹出的窗口里选择图片：上传完成后会自动出现在 ❤️ 飞书收藏', 4500); return; }
+      addFavoriteInNative();
+    });
+  }
+
+  // 退路：切回飞书原生 ❤️ 收藏，由用户点里面的 ＋
+  function addFavoriteInNative() {
     setOverlay(false);
     var ok = clickNativeTab(SHL.NATIVE_TAB_FAVORITES);
     toast(ok ? '已切换到飞书原生收藏：点里面的 ＋ 添加表情，完成后点顶栏「表情」回来' :
@@ -6225,8 +6273,8 @@ function stickerhubLarkBoot(win, doc, config) {
   function deleteFavorite(entry) {
     if (state.favDeleting || !entry || !entry.item || !root.overlay) return;
     closeConfirm();
-    var img = el('img', { class: 'shl-confirm-img', alt: '' });
-    if (entry.item.thumbUrl) img.src = entry.item.thumbUrl;
+    // 与收藏格子同一条取图链路（原图缓存 / 借用原生地址 / 原图地址），都没有时显示占位
+    var img = el('span', { class: 'shl-confirm-img' }, [nativeStickerImg(SHL.nativeImageInput(entry.item), {})]);
     var box = el('div', { class: 'shl-confirm', 'data-stickerhub': 'confirm' }, [
       el('div', { class: 'shl-confirm-body' }, [
         img,
@@ -7446,7 +7494,7 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function cellNode(section, e) {
     if (e.add) {
-      return el('button', { class: 'shl-cell shl-add', title: '添加到飞书收藏（在飞书原生收藏里完成）', text: '＋', onclick: addFavorite });
+      return el('button', { class: 'shl-cell shl-add', title: '添加到飞书收藏（由飞书选择并上传图片）', text: '＋', onclick: addFavorite });
     }
     return el('button', {
       class: 'shl-cell', title: cellTitle(e),
