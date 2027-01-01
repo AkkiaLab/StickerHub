@@ -4224,49 +4224,62 @@ var SHL = (function () {
   };
 
   /*
-   * 识别原生底栏页签。tabs：[{ cls: 类名与子节点类名, setId: 对应的包标识（可为空） }]；setCount：读到的原生包数量。
-   * 依次尝试：① 类名提示（唯一命中才用）；② 带包标识的页签是原生包，第一个原生包前面依次是 ❤️ 收藏与小黄脸；
-   * ③ 原生包都排在末尾：非包页签数 = 总数 - 包数，其中最后一个是 ❤️、倒数第二个是小黄脸。
-   * 返回 { emoji, favorites, method }（下标，认不出为 -1）；最左边的 ＋ 不会被认成小黄脸或收藏。
+   * 识别 .sticker-sets-scroller 里的页签。tabs：[{ cls: 类名与子节点类名, setId: 组件数据认出的包标识（可为空） }]；
+   * setCount：读到的原生包数量（读不到为 -1）。滚动区的顺序固定为：😀 小黄脸、❤️ 收藏、各原生包。
+   * 分三步，互不覆盖：
+   *   ① 分别收集证据：类名提示（小黄脸 / 收藏各命中哪些页签）、组件数据认出的包页签位置（全部或部分）、页签数与包数；
+   *   ② 定候选：有任何位置证据（认出包页签或读到包数）时候选固定为 (0, 1)；完全没有位置证据时，才用两种类名提示
+   *      各自唯一命中的位置兜底；
+   *   ③ 对候选做一次一致性校验（nativeTabConflict）：任一路证据与候选矛盾就两个都不认，原因写进 reason 直接返回。
+   * 返回 { emoji, favorites, method, reason }（下标，认不出为 -1）。
    */
-  function pickNativeTabs(tabs, setCount) {
+  function nativeTabEvidence(tabs, setCount) {
     var list = Array.isArray(tabs) ? tabs : [];
-    var none = function (reason) { return { emoji: -1, favorites: -1, method: 'none', reason: reason }; };
-    if (!list.length) return none('no_tabs');
-    var hits = function (re) {
-      var idx = [];
-      list.forEach(function (t, i) { if (t && re.test(String(t.cls || ''))) idx.push(i); });
-      return idx;
-    };
-    var fav = hits(NATIVE_TAB_HINTS.favorites);
-    var emo = hits(NATIVE_TAB_HINTS.emoji);
-    var isSet = function (i) { return Boolean(list[i] && list[i].setId); };
-    // 类名提示本身有歧义（多处命中、两种提示落在同一页签、落在原生包页签上）：不认
-    if (fav.length > 1 || emo.length > 1) return none('class_ambiguous');
-    if ((fav.length && emo.length && fav[0] === emo[0]) || fav.some(isSet) || emo.some(isSet)) return none('class_conflict');
-    // scroller 里的顺序固定为：😀、❤️、各原生包。由组件数据或数量推断位置，结构对不上时不认
-    var pos = null;
-    var reason = '';
-    var firstSet = -1;
-    list.forEach(function (t, i) { if (firstSet === -1 && t && t.setId) firstSet = i; });
-    if (firstSet !== -1) {
-      if (firstSet === 2) pos = 'set_fiber';
-      else reason = 'set_position';
-    } else if (typeof setCount === 'number' && setCount >= 0) {
-      if (list.length === setCount + 2) pos = 'set_count';
-      else reason = 'count_mismatch';
-    } else {
-      reason = 'no_set_data';
-    }
-    if (pos) {
-      // 任何一侧类名提示与位置推断不一致都算冲突，两个页签都不认
-      if ((fav.length && fav[0] !== 1) || (emo.length && emo[0] !== 0)) return none('class_conflict');
-      return { emoji: 0, favorites: 1, method: pos, reason: '' };
-    }
-    // 没有位置依据时，只有两种提示各自唯一命中才采纳
-    if (fav.length === 1 && emo.length === 1) return { emoji: emo[0], favorites: fav[0], method: 'class', reason: '' };
-    return none(reason);
+    var ev = { count: list.length, emoji: [], favorites: [], sets: [], setCount: typeof setCount === 'number' && setCount >= 0 ? setCount : -1 };
+    list.forEach(function (t, i) {
+      var cls = String((t && t.cls) || '');
+      if (NATIVE_TAB_HINTS.emoji.test(cls)) ev.emoji.push(i);
+      if (NATIVE_TAB_HINTS.favorites.test(cls)) ev.favorites.push(i);
+      if (t && t.setId) ev.sets.push(i);
+    });
+    return ev;
   }
+
+  // 候选 (emoji, favorites) 与各路证据是否矛盾：矛盾时返回原因，否则返回 ''
+  function nativeTabConflict(ev, emoji, favorites) {
+    if (emoji === favorites || emoji < 0 || favorites < 0 || emoji >= ev.count || favorites >= ev.count) return 'bad_candidate';
+    // 页签数恰好是包数加 2 时，除候选外的页签数就等于包数；认出的包页签又不能落在候选上，所以不会多于包数
+    if (ev.setCount !== -1 && ev.count !== ev.setCount + 2) return 'count_mismatch';
+    if (ev.sets.indexOf(emoji) !== -1 || ev.sets.indexOf(favorites) !== -1) return 'set_conflict';
+    if (ev.emoji.length > 1 || ev.favorites.length > 1) return 'class_ambiguous';
+    if (ev.emoji.length && ev.emoji[0] !== emoji) return 'class_conflict';
+    if (ev.favorites.length && ev.favorites[0] !== favorites) return 'class_conflict';
+    return '';
+  }
+
+  function pickNativeTabs(tabs, setCount) {
+    var ev = nativeTabEvidence(tabs, setCount);
+    var none = function (reason) { return { emoji: -1, favorites: -1, method: 'none', reason: reason }; };
+    if (!ev.count) return none('no_tabs');
+    var emoji;
+    var favorites;
+    var method;
+    if (ev.sets.length || ev.setCount !== -1) {
+      emoji = 0;
+      favorites = 1;
+      method = ev.sets.length ? 'set_fiber' : 'set_count';
+    } else if (ev.emoji.length === 1 && ev.favorites.length === 1) {
+      emoji = ev.emoji[0];
+      favorites = ev.favorites[0];
+      method = 'class';
+    } else {
+      return none('no_set_data');
+    }
+    var conflict = nativeTabConflict(ev, emoji, favorites);
+    if (conflict) return none(conflict);
+    return { emoji: emoji, favorites: favorites, method: method, reason: '' };
+  }
+
 
 
 
@@ -5079,6 +5092,7 @@ var SHL = (function () {
     nativeCellKeys: nativeCellKeys,
     toolbarItemSetIds: toolbarItemSetIds,
     pickNativeTabs: pickNativeTabs,
+    nativeTabEvidence: nativeTabEvidence,
     nativeDataSignature: nativeDataSignature,
     STORAGE_KEYS: STORAGE_KEYS,
     hotUpdateEnabled: hotUpdateEnabled,

@@ -4640,12 +4640,74 @@ test('tab recognition is certain-only: 😀 and ❤️ lead the scroller, confir
   // 对不上时不认（不按相对位置推）
   assert.deepEqual(SHL.pickNativeTabs(noIds, 2), { emoji: -1, favorites: -1, method: 'none', reason: 'count_mismatch' });
   assert.deepEqual(SHL.pickNativeTabs([{ cls: 'x' }, { cls: 'y', setId: '1' }, { cls: 'z' }], 1),
-    { emoji: -1, favorites: -1, method: 'none', reason: 'set_position' });
+    { emoji: -1, favorites: -1, method: 'none', reason: 'set_conflict' });
   assert.deepEqual(SHL.pickNativeTabs(noIds, -1), { emoji: -1, favorites: -1, method: 'none', reason: 'no_set_data' });
   // 类名提示各自唯一命中时直接用
   assert.deepEqual(SHL.pickNativeTabs([{ cls: 'tab icon-emoji' }, { cls: 'tab custom-sticker' }], -1),
     { emoji: 0, favorites: 1, method: 'class', reason: '' });
   assert.deepEqual(SHL.pickNativeTabs([], 0), { emoji: -1, favorites: -1, method: 'none', reason: 'no_tabs' });
+});
+
+test('tab recognition invariant (exhaustive): a non -1 result never contradicts any available evidence', () => {
+  // 独立于实现的校验：只用原始输入判断候选 (e, f) 是否与某一路证据矛盾
+  const contradicts = (tabs, setCount, e, f, method) => {
+    const n = tabs.length;
+    const hits = (re) => tabs.map((t, i) => (re.test(t.cls || '') ? i : -1)).filter((i) => i >= 0);
+    const emo = hits(/(^|[-_\s])(emoji|smile|face)([-_\s]|$)/i);
+    const fav = hits(/(custom|favou?rite|collect|heart)/i);
+    const sets = tabs.map((t, i) => (t.setId ? i : -1)).filter((i) => i >= 0);
+    const hasPosition = sets.length > 0 || setCount >= 0;
+    if (e === f || e < 0 || f < 0 || e >= n || f >= n) return 'candidate';
+    if (emo.some((i) => i !== e) || fav.some((i) => i !== f)) return 'class';
+    if (sets.includes(e) || sets.includes(f)) return 'fiber';
+    if (setCount >= 0 && (n !== setCount + 2 || sets.length > setCount)) return 'count';
+    // 滚动区顺序固定：有位置证据时只可能是 (0, 1)；双类名兜底只在完全没有位置证据时允许
+    if (hasPosition && (e !== 0 || f !== 1)) return 'order';
+    if (method === 'class' && hasPosition) return 'class_with_position';
+    if (method === 'class' && (emo.length !== 1 || fav.length !== 1)) return 'class_fallback';
+    return '';
+  };
+  const hintOptions = (n) => [null, ...Array.from({ length: n }, (_, i) => [i]), [0, n - 1]];
+  let checked = 0;
+  let accepted = 0;
+  let refused = 0;
+  for (let n = 3; n <= 5; n++) {
+    for (const setCount of [-1, 0, 1, 2, 3]) {
+      for (const emo of hintOptions(n)) {
+        for (const fav of hintOptions(n)) {
+          for (let mask = 0; mask < (1 << n); mask++) {
+            const tabs = Array.from({ length: n }, (_, i) => {
+              const cls = ['tab'];
+              if (emo && emo.includes(i)) cls.push('icon-emoji');
+              if (fav && fav.includes(i)) cls.push('custom-sticker');
+              const t = { cls: cls.join(' ') };
+              if (mask & (1 << i)) t.setId = String(9000 + i);
+              return t;
+            });
+            const out = SHL.pickNativeTabs(tabs, setCount);
+            checked++;
+            if (out.emoji === -1 || out.favorites === -1) {
+              refused++;
+              assert.deepEqual([out.emoji, out.favorites, out.method], [-1, -1, 'none']);
+              assert.ok(out.reason, JSON.stringify({ tabs, setCount }));
+              continue;
+            }
+            accepted++;
+            assert.equal(out.reason, '');
+            const why = contradicts(tabs, setCount, out.emoji, out.favorites, out.method);
+            assert.equal(why, '', JSON.stringify({ tabs, setCount, out, why }));
+          }
+        }
+      }
+    }
+  }
+  // 穷举确实覆盖了识别成功与拒绝两类结果
+  assert.ok(checked > 10000 && accepted > 100 && refused > 1000, JSON.stringify({ checked, accepted, refused }));
+  // 正常布局：😀、❤️、包…（组件数据全部认出 / 部分认出 / 只有包数）都能识别
+  for (const sets of [['', '', '1', '2'], ['', '', '', '2'], ['', '', '1', '']]) {
+    const tabs = sets.map((id) => (id ? { cls: 'tab', setId: id } : { cls: 'tab' }));
+    assert.deepEqual([SHL.pickNativeTabs(tabs, 2).emoji, SHL.pickNativeTabs(tabs, 2).favorites], [0, 1]);
+  }
 });
 
 test('tab recognition refuses when class hints, set data and the set count disagree', () => {
@@ -4662,6 +4724,9 @@ test('tab recognition refuses when class hints, set data and the set count disag
   assert.deepEqual(SHL.pickNativeTabs([{ cls: 'a' }, { cls: 'b' }, { cls: 'heart', setId: '1' }], 1), conflict);
   assert.deepEqual(SHL.pickNativeTabs([{ cls: 'icon-emoji custom' }, { cls: 'b' }], 0), conflict);
   assert.deepEqual(SHL.pickNativeTabs([{ cls: 'icon-emoji' }, { cls: 'face-x' }, {}], 1).reason, 'class_ambiguous');
+  // 评审复现（第 2 轮）：4 个页签、2 个原生包，类名提示对调，只认出第二个包
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'favorite' }, { cls: 'icon-emoji' }, {}, { setId: '2' }], 2), conflict);
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'favorite' }, { cls: 'icon-emoji' }, {}, {}], 2), conflict);
   // 没有位置依据时单侧提示不够
   assert.deepEqual(SHL.pickNativeTabs([{ cls: 'favorite' }, { cls: 'b' }], -1).reason, 'no_set_data');
   // 与位置一致的单侧 / 双侧提示照常识别

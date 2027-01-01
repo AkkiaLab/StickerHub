@@ -869,7 +869,7 @@ function nativeFixture(opts) {
     return n;
   };
   // 原生底栏（1.8.5 实机结构）：＋ 商店 | 页签滚动区（😀、❤️、原生包）| 齿轮管理
-  const names = (o.leading ? ['t-unknown'] : []).concat(['t-emoji', 't-fav', 't-set']);
+  const names = o.names || (o.leading ? ['t-unknown'] : []).concat(['t-emoji', 't-fav', 't-set']);
   const tabs = names.map((c, i) => mk('div', 'tab ' + c + (o.extraClass && o.extraClass[i] ? ' ' + o.extraClass[i] : '')));
   const setIdx = names.indexOf('t-set');
   const clicks = [];
@@ -891,6 +891,11 @@ function nativeFixture(opts) {
   const cell = mk('div', 'base-image sticker-img-wrapper', [cellImg]);
   panelRoot.children[0].appendChild(cell);
   withQuery(panelRoot);
+  // 多一个原生包（排在前面，页签上读不到它的包标识）
+  if (o.extraSet) {
+    const props = panelRoot['__reactFiber$test'].memoizedProps;
+    props.userStickerSets = [{ stickerSetId: '9000', title: '飞书测试包二', icon: '', stickers: [panelSticker('img_v3_set_b')] }].concat(props.userStickerSets);
+  }
   // 当前提交树：面板宿主 Fiber 下挂着页签（原生包页签的组件 props 带 stickerSetId）与格子（组件 props 带图片 key）
   const host = panelRoot['__reactFiber$test'];
   const fiber = (props, tag, stateNode, children) => {
@@ -995,6 +1000,27 @@ test('conflicting class hints and set data never click a native tab, and the rea
   }
 });
 
+test('review fixture: swapped class hints with only the last pack recognised never click, reason kept', async () => {
+  // 4 个页签、2 个原生包，前两个类名提示对调（收藏提示在第 0 项、小黄脸提示在第 1 项），只有最后一个包读到标识
+  const { env, panelRoot, clicks } = nativeFixture({ names: ['t-a favorite-ico', 't-b icon-emoji', 't-set0', 't-set'], extraSet: true });
+  const inst = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc).boot(env.win, env.doc, {});
+  env.runFrames();
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  fire(byClass(bar, 'shl-mode')[0], 'click'); // Emoji
+  fire(byClass(bar, 'shl-mode')[1], 'click'); // 表情
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const panel = await collectStickerPanel(env, panelRoot);
+  assert.deepEqual([panel.tabs.emoji, panel.tabs.favorites, panel.tabs.method, panel.tabs.reason], [-1, -1, 'none', 'class_conflict']);
+  fire(byClass(overlay, 'shl-back')[0], 'click');
+  const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
+  fire(favRow.children[1], 'contextmenu');
+  fire(byClass(overlay, 'shl-menu')[0].children[2], 'click'); // 删除收藏的退路
+  assert.deepEqual(clicks, []);
+  inst.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
 test('opening never switches native tabs by itself, and uncertain recognition never clicks', async () => {
   const { env, panelRoot, clicks, fireTimeout, tick } = nativeFixture({ leading: true });
   const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
@@ -1009,7 +1035,7 @@ test('opening never switches native tabs by itself, and uncertain recognition ne
   fire(byClass(bar, 'shl-mode')[1], 'click');
   assert.deepEqual(clicks, []);
   const panel = await collectStickerPanel(env, panelRoot);
-  assert.deepEqual([panel.tabs.emoji, panel.tabs.favorites, panel.tabs.reason], [-1, -1, 'set_position']);
+  assert.deepEqual([panel.tabs.emoji, panel.tabs.favorites, panel.tabs.reason], [-1, -1, 'count_mismatch']);
   assert.equal(panel.tabs.toolbar.scroller, true);
   assert.ok(Array.isArray(panel.gif.native) && Array.isArray(panel.gif.chat));
   inst.dispose();
