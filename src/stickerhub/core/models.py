@@ -183,6 +183,17 @@ class RecentSticker:
 
 
 @dataclass(slots=True)
+class PackUse:
+    """飞书侧边栏里一个贴纸包的最近发送时间（毫秒），用于按最近发送排序贴纸包。
+
+    pack_id 为 ``pack:<包 ID>``（StickerHub 同步包）或 ``larkpack:<stickerSetId>``（飞书原生贴纸包）。
+    """
+
+    pack_id: str
+    used_at: int
+
+
+@dataclass(slots=True)
 class RecentRemoval:
     """移除一条最近使用记录（墓碑），removed_at 为毫秒时间戳。"""
 

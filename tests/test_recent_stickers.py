@@ -2,9 +2,10 @@ import asyncio
 import sqlite3
 from pathlib import Path
 
-from stickerhub.core.models import RecentRemoval, RecentSticker
+from stickerhub.core.models import PackUse, RecentRemoval, RecentSticker
 from stickerhub.services.database import connect, ensure_user_for_hub
 from stickerhub.services.recent_stickers import (
+    PACK_USE_MAX,
     TOMBSTONE_MAX,
     TOMBSTONE_TTL_MS,
     RecentStickerService,
@@ -255,3 +256,46 @@ def test_seen_history_is_bounded_and_tolerates_corruption(tmp_path: Path) -> Non
         conn.execute("UPDATE recent_stickers SET used_seen = 'not json'")
     result = _merge(service, alice, [_use("1:10", NOW_MS - 1)])
     assert result[0].used_at == NOW_MS - 1
+
+
+def _packs(service, user_id) -> list[tuple[str, int]]:
+    return [(p.pack_id, p.used_at) for p in asyncio.run(service.list_pack_uses(user_id))]
+
+
+def test_pack_uses_merge_by_newest_and_stay_out_of_recent(tmp_path: Path) -> None:
+    service, alice, bob = _service(tmp_path, max_entries=2)
+    result = asyncio.run(
+        service.merge(
+            alice,
+            [_use("1:10", NOW_MS - 500)],
+            [],
+            [
+                PackUse("pack:1", NOW_MS - 300),
+                PackUse("larkpack:7000_a", NOW_MS - 200),
+                PackUse("pack:1", NOW_MS - 400),  # 较旧的时间不覆盖
+                PackUse("evil", NOW_MS),  # 非法标识忽略
+                PackUse("native:img_v3_x", NOW_MS),
+            ],
+        )
+    )
+    # 包记录不进最近使用列表，也不占最近使用的条数上限
+    assert _ids(result) == ["1:10"]
+    _merge(service, alice, [_use("1:11", NOW_MS - 100), _use("1:12", NOW_MS - 50)])
+    assert _ids(asyncio.run(service.list_recent(alice))) == ["1:12", "1:11"]
+    assert _packs(service, alice) == [("larkpack:7000_a", NOW_MS - 200), ("pack:1", NOW_MS - 300)]
+    # 超前时间戳截断到服务端时间；其他账号看不到
+    asyncio.run(service.merge(alice, [], [], [PackUse("pack:2", NOW_MS + 10_000)]))
+    assert _packs(service, alice)[0] == ("pack:2", NOW_MS)
+    assert not _packs(service, bob)
+
+
+def test_pack_uses_are_capped(tmp_path: Path) -> None:
+    service, alice, _ = _service(tmp_path)
+    uses = [PackUse(f"pack:{i}", NOW_MS - 10_000 + i) for i in range(PACK_USE_MAX + 5)]
+    asyncio.run(service.merge(alice, [], [], uses))
+    packs = _packs(service, alice)
+    assert len(packs) == PACK_USE_MAX
+    assert packs[0][0] == f"pack:{PACK_USE_MAX + 4}"
+    # 最近使用的墓碑与截断不影响包记录
+    _merge(service, alice, removals=[RecentRemoval("1:10", NOW_MS)])
+    assert len(_packs(service, alice)) == PACK_USE_MAX

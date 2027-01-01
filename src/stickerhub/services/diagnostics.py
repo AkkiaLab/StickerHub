@@ -26,7 +26,8 @@ logger = logging.getLogger(__name__)
 
 # 单条诊断（入库后的 JSON 文本）的字节上限；调试控制台输出单独限长
 MAX_DIAGNOSTIC_BYTES = 256 * 1024
-# 允许上传的诊断分区（侧边栏 collectDiagnostics 的顶层键 + hotUpdate / nativeCapabilities），其余一律丢弃
+# 允许上传的诊断分区（侧边栏 collectDiagnostics 的顶层键 + hotUpdate / nativeCapabilities / stickerPanel），
+# 其余一律丢弃
 ALLOWED_DIAGNOSTIC_SECTIONS = frozenset(
     {
         "version",
@@ -42,6 +43,7 @@ ALLOWED_DIAGNOSTIC_SECTIONS = frozenset(
         "runtimeProbe",
         "hotUpdate",
         "nativeCapabilities",
+        "stickerPanel",
     }
 )
 # 诊断中最长的合法字符串是 CSP <meta> 原文（侧边栏截断到 2000）

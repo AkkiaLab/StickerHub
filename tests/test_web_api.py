@@ -1081,6 +1081,40 @@ def test_recent_sync_shared_across_devices(tmp_path: Path) -> None:
     assert [i["id"] for i in stale.json()["items"]] == ["native:img_v3_fake"]
 
 
+def test_recent_sync_carries_pack_send_times(tmp_path: Path) -> None:
+    env = _build(tmp_path)
+    _register(env.client)
+    device_a, headers_a = _sidebar(env, _sync_token(env))
+    device_b, headers_b = _sidebar(env, _sync_token(env))
+    now = env.recents.now_ms()
+    assert device_a.get("/api/sync/recent", headers=headers_a).json()["packs"] == []
+    resp = device_a.post(
+        "/api/sync/recent",
+        json={
+            "used": [{"id": "1:10", "used_at": now - 300}],
+            "packs": [
+                {"id": "pack:1", "used_at": now - 300},
+                {"id": "larkpack:7000_a", "used_at": now - 100},
+            ],
+        },
+        headers=headers_a,
+    )
+    assert resp.status_code == 200, resp.text
+    assert [i["id"] for i in resp.json()["items"]] == ["1:10"]
+    expected = [
+        {"id": "larkpack:7000_a", "used_at": now - 100},
+        {"id": "pack:1", "used_at": now - 300},
+    ]
+    assert resp.json()["packs"] == expected
+    # 另一台设备读到同样的包排序
+    assert device_b.get("/api/sync/recent", headers=headers_b).json()["packs"] == expected
+    # 非法包标识整体拒绝
+    bad = device_a.post(
+        "/api/sync/recent", json={"packs": [{"id": "1:10", "used_at": now}]}, headers=headers_a
+    )
+    assert bad.status_code == 422
+
+
 def test_recent_sync_isolated_between_accounts(tmp_path: Path) -> None:
     env = _build(tmp_path)
     _register(env.client, "alice")

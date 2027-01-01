@@ -13,6 +13,10 @@
   已处理过的操作直接忽略，沿用首次生效时间，不会因为按更晚的接收时刻重新截断而盖过其他设备之后的操作。
 - 可见记录只保留最近 ``RECENT_MAX`` 条；墓碑保留 ``TOMBSTONE_TTL_MS`` 内最近的 ``TOMBSTONE_MAX`` 条，
   每个账号的行数因此有固定上限。
+
+贴纸包「最近发送」时间（侧边栏按它排序底栏与分区）与最近使用一起同步，存在同一张表里：
+``entry_key`` 为 ``pack:<包 ID>`` 或 ``larkpack:<stickerSetId>``，只用 ``used_at`` 与 ``used_seen``，
+合并、截断与重试规则同上；最近使用的查询与截断不包含这些行，包记录单独保留最近 ``PACK_USE_MAX`` 个。
 """
 
 import asyncio
@@ -24,7 +28,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from stickerhub.core.models import RecentRemoval, RecentSticker
+from stickerhub.core.models import PackUse, RecentRemoval, RecentSticker
 from stickerhub.services.database import connect, initialize_database
 
 # 与侧边栏 sidebar.js 的 RECENT_MAX 保持一致
@@ -41,6 +45,12 @@ SEEN_MAX = 8
 
 RECENT_ENTRY_ID_PATTERN = r"^(?:[0-9]{1,18}:[0-9]{1,18}|native:[A-Za-z0-9_-]{1,128})$"
 _ENTRY_ID_RE = re.compile(RECENT_ENTRY_ID_PATTERN)
+# 与侧边栏 PACK_USE_ID_RE / PACK_USE_MAX 一致
+PACK_USE_ID_PATTERN = r"^(?:pack:[0-9]{1,18}|larkpack:[A-Za-z0-9_-]{1,64})$"
+_PACK_USE_ID_RE = re.compile(PACK_USE_ID_PATTERN)
+PACK_USE_MAX = 100
+# 包记录与最近使用共用一张表，按前缀区分（最近使用的 entry_key 只会以数字或 native: 开头）
+_IS_PACK_ROW = "(entry_key GLOB 'pack:*' OR entry_key GLOB 'larkpack:*')"
 # 与侧边栏 nativePreview（safeThumb || safePreview）一致：只保存 png / jpeg / webp 的 base64 缩略图，
 # 或 http(s) / blob: 地址；svg 等可含脚本的 data: 内容一律不保存
 _URL_PREVIEW_RE = re.compile(r"^(?:https?:|blob:)", re.IGNORECASE)
@@ -49,6 +59,10 @@ _THUMB_PREVIEW_RE = re.compile(r"^data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9
 
 def is_valid_entry_id(entry_id: str) -> bool:
     return bool(_ENTRY_ID_RE.fullmatch(entry_id))
+
+
+def is_valid_pack_use_id(pack_id: str) -> bool:
+    return bool(_PACK_USE_ID_RE.fullmatch(pack_id))
 
 
 def _safe_preview(url: str) -> str:
@@ -117,15 +131,21 @@ class RecentStickerService:
             with connect(self._db_path) as conn:
                 return self._select(conn, user_id)
 
+    async def list_pack_uses(self, user_id: int) -> list[PackUse]:
+        async with self._lock:
+            with connect(self._db_path) as conn:
+                return self._select_packs(conn, user_id)
+
     async def merge(
         self,
         user_id: int,
         uses: Iterable[RecentSticker],
         removals: Iterable[RecentRemoval],
+        pack_uses: Iterable[PackUse] = (),
     ) -> list[RecentSticker]:
-        """合并一批使用 / 移除事件并返回合并后的可见列表（按使用时间倒序）。
+        """合并一批使用 / 移除事件与贴纸包发送时间，返回合并后的最近使用可见列表（按使用时间倒序）。
 
-        调用方负责校验 entry_id 格式；不合法的 entry_id 在这里被忽略，不会写入。
+        调用方负责校验 entry_id / pack_id 格式；不合法的在这里被忽略，不会写入。
         """
         now_ms = self.now_ms()
         async with self._lock:
@@ -138,6 +158,15 @@ class RecentStickerService:
                     if not is_valid_entry_id(removal.entry_id):
                         continue
                     self._upsert_removal(conn, user_id, removal, now_ms)
+                for pack_use in pack_uses:
+                    if not is_valid_pack_use_id(pack_use.pack_id):
+                        continue
+                    self._upsert_use(
+                        conn,
+                        user_id,
+                        RecentSticker(entry_id=pack_use.pack_id, used_at=pack_use.used_at),
+                        now_ms,
+                    )
                 self._prune(conn, user_id, now_ms)
                 conn.commit()
                 return self._select(conn, user_id)
@@ -231,11 +260,11 @@ class RecentStickerService:
     def _prune(self, conn: sqlite3.Connection, user_id: int, now_ms: int) -> None:
         # 超出上限的旧可见记录直接删除：即使旧缓存再次上报，它也排不进前 RECENT_MAX 条
         conn.execute(
-            """
+            f"""
             DELETE FROM recent_stickers
-            WHERE user_id = ? AND used_at > removed_at AND entry_key NOT IN (
+            WHERE user_id = ? AND used_at > removed_at AND NOT {_IS_PACK_ROW} AND entry_key NOT IN (
                 SELECT entry_key FROM recent_stickers
-                WHERE user_id = ? AND used_at > removed_at
+                WHERE user_id = ? AND used_at > removed_at AND NOT {_IS_PACK_ROW}
                 ORDER BY used_at DESC, entry_key
                 LIMIT ?
             )
@@ -243,12 +272,12 @@ class RecentStickerService:
             (user_id, user_id, self._max_entries),
         )
         conn.execute(
-            """
+            f"""
             DELETE FROM recent_stickers
-            WHERE user_id = ? AND used_at <= removed_at AND (
+            WHERE user_id = ? AND used_at <= removed_at AND NOT {_IS_PACK_ROW} AND (
                 removed_at < ? OR entry_key NOT IN (
                     SELECT entry_key FROM recent_stickers
-                    WHERE user_id = ? AND used_at <= removed_at
+                    WHERE user_id = ? AND used_at <= removed_at AND NOT {_IS_PACK_ROW}
                     ORDER BY removed_at DESC, entry_key
                     LIMIT ?
                 )
@@ -256,12 +285,38 @@ class RecentStickerService:
             """,
             (user_id, now_ms - TOMBSTONE_TTL_MS, user_id, TOMBSTONE_MAX),
         )
+        # 贴纸包记录只保留最近发送的 PACK_USE_MAX 个
+        conn.execute(
+            f"""
+            DELETE FROM recent_stickers
+            WHERE user_id = ? AND {_IS_PACK_ROW} AND entry_key NOT IN (
+                SELECT entry_key FROM recent_stickers
+                WHERE user_id = ? AND {_IS_PACK_ROW}
+                ORDER BY used_at DESC, entry_key
+                LIMIT ?
+            )
+            """,
+            (user_id, user_id, PACK_USE_MAX),
+        )
+
+    @staticmethod
+    def _select_packs(conn: sqlite3.Connection, user_id: int) -> list[PackUse]:
+        rows = conn.execute(
+            f"""
+            SELECT entry_key, used_at FROM recent_stickers
+            WHERE user_id = ? AND used_at > 0 AND {_IS_PACK_ROW}
+            ORDER BY used_at DESC, entry_key
+            LIMIT ?
+            """,
+            (user_id, PACK_USE_MAX),
+        ).fetchall()
+        return [PackUse(pack_id=str(row["entry_key"]), used_at=int(row["used_at"])) for row in rows]
 
     def _select(self, conn: sqlite3.Connection, user_id: int) -> list[RecentSticker]:
         rows = conn.execute(
-            """
+            f"""
             SELECT entry_key, used_at, width, height, preview FROM recent_stickers
-            WHERE user_id = ? AND used_at > removed_at
+            WHERE user_id = ? AND used_at > removed_at AND NOT {_IS_PACK_ROW}
             ORDER BY used_at DESC, entry_key
             LIMIT ?
             """,
