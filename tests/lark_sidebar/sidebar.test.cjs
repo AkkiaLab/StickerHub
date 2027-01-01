@@ -4648,6 +4648,27 @@ test('tab recognition is certain-only: 😀 and ❤️ lead the scroller, confir
   assert.deepEqual(SHL.pickNativeTabs([], 0), { emoji: -1, favorites: -1, method: 'none', reason: 'no_tabs' });
 });
 
+test('tab recognition refuses when class hints, set data and the set count disagree', () => {
+  const conflict = { emoji: -1, favorites: -1, method: 'none', reason: 'class_conflict' };
+  // 评审复现：第 0 项唯一命中收藏提示，位置推断却把它当小黄脸（组件数据 / 数量两条路径）
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'favorite' }, { cls: 'tab' }, { setId: '1' }], 1), conflict);
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'favorite' }, { cls: 'tab' }, {}], 1), conflict);
+  // 反向：小黄脸提示落在第 1 项
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'tab' }, { cls: 'tab icon-emoji' }, { setId: '1' }], 1), conflict);
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'tab' }, { cls: 'tab icon-emoji' }, {}], 1), conflict);
+  // 两种提示位置对调
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'custom-sticker' }, { cls: 'icon-emoji' }, { setId: '1' }], 1), conflict);
+  // 提示落在原生包页签上、两种提示同一页签、多处命中
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'a' }, { cls: 'b' }, { cls: 'heart', setId: '1' }], 1), conflict);
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'icon-emoji custom' }, { cls: 'b' }], 0), conflict);
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'icon-emoji' }, { cls: 'face-x' }, {}], 1).reason, 'class_ambiguous');
+  // 没有位置依据时单侧提示不够
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'favorite' }, { cls: 'b' }], -1).reason, 'no_set_data');
+  // 与位置一致的单侧 / 双侧提示照常识别
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'icon-emoji' }, { cls: 'b' }, { setId: '1' }], 1), { emoji: 0, favorites: 1, method: 'set_fiber', reason: '' });
+  assert.deepEqual(SHL.pickNativeTabs([{ cls: 'icon-emoji' }, { cls: 'custom' }, {}], 1), { emoji: 0, favorites: 1, method: 'set_count', reason: '' });
+});
+
 test('toolbar diagnostics list bar and scroller children without addresses', () => {
   const t = realToolbar(3);
   const d = SHL.describeNativeToolbar(t.root);

@@ -870,7 +870,7 @@ function nativeFixture(opts) {
   };
   // 原生底栏（1.8.5 实机结构）：＋ 商店 | 页签滚动区（😀、❤️、原生包）| 齿轮管理
   const names = (o.leading ? ['t-unknown'] : []).concat(['t-emoji', 't-fav', 't-set']);
-  const tabs = names.map((c) => mk('div', 'tab ' + c));
+  const tabs = names.map((c, i) => mk('div', 'tab ' + c + (o.extraClass && o.extraClass[i] ? ' ' + o.extraClass[i] : '')));
   const setIdx = names.indexOf('t-set');
   const clicks = [];
   tabs.forEach((t, i) => { t.click = () => clicks.push(names[i]); });
@@ -964,6 +964,35 @@ test('native images are borrowed from rendered native cells and native tabs are 
   inst.dispose();
   env.body.removeChild(panelRoot);
   assert.deepEqual(env.counts(), ZERO);
+});
+
+test('conflicting class hints and set data never click a native tab, and the reason is in diagnostics', async () => {
+  // 小黄脸页签带收藏提示（第 0 项）：与组件数据推断冲突；❤️ 页签也带小黄脸提示（与 t-emoji 两处命中）：有歧义；
+  // 原生包页签带收藏提示：与组件数据冲突
+  const cases = [
+    [['custom-fav-icon'], 'class_conflict'],
+    [[undefined, 'icon-emoji'], 'class_ambiguous'],
+    [[undefined, undefined, 'custom-heart'], 'class_conflict'],
+  ];
+  for (const [extraClass, reason] of cases) {
+    const { env, panelRoot, clicks } = nativeFixture({ extraClass });
+    const inst = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc).boot(env.win, env.doc, {});
+    env.runFrames();
+    const [bar] = byClass(panelRoot, 'shl-bar');
+    fire(byClass(bar, 'shl-mode')[0], 'click'); // Emoji
+    fire(byClass(bar, 'shl-mode')[1], 'click'); // 表情
+    const [overlay] = byClass(panelRoot, 'shl-overlay');
+    const panel = await collectStickerPanel(env, panelRoot);
+    assert.deepEqual([panel.tabs.emoji, panel.tabs.favorites, panel.tabs.reason], [-1, -1, reason]);
+    fire(byClass(overlay, 'shl-back')[0], 'click');
+    const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
+    fire(favRow.children[1], 'contextmenu');
+    fire(byClass(overlay, 'shl-menu')[0].children[2], 'click'); // 删除收藏的退路
+    assert.equal(clicks.length, 0, String(extraClass));
+    inst.dispose();
+    env.body.removeChild(panelRoot);
+    assert.deepEqual(env.counts(), ZERO);
+  }
 });
 
 test('opening never switches native tabs by itself, and uncertain recognition never clicks', async () => {

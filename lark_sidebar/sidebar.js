@@ -4231,30 +4231,43 @@ var SHL = (function () {
    */
   function pickNativeTabs(tabs, setCount) {
     var list = Array.isArray(tabs) ? tabs : [];
-    var out = { emoji: -1, favorites: -1, method: 'none', reason: 'no_tabs' };
-    if (!list.length) return out;
-    var hit = function (re) {
+    var none = function (reason) { return { emoji: -1, favorites: -1, method: 'none', reason: reason }; };
+    if (!list.length) return none('no_tabs');
+    var hits = function (re) {
       var idx = [];
-      list.forEach(function (t, i) { if (t && !t.setId && re.test(String(t.cls || ''))) idx.push(i); });
-      return idx.length === 1 ? idx[0] : -1;
+      list.forEach(function (t, i) { if (t && re.test(String(t.cls || ''))) idx.push(i); });
+      return idx;
     };
-    var fav = hit(NATIVE_TAB_HINTS.favorites);
-    var emo = hit(NATIVE_TAB_HINTS.emoji);
-    if (fav !== -1 && emo !== -1 && fav !== emo) return { emoji: emo, favorites: fav, method: 'class', reason: '' };
-    // scroller 里的顺序固定为：😀、❤️、各原生包。只有结构与读到的数据对得上时才认，否则宁可不认
+    var fav = hits(NATIVE_TAB_HINTS.favorites);
+    var emo = hits(NATIVE_TAB_HINTS.emoji);
+    var isSet = function (i) { return Boolean(list[i] && list[i].setId); };
+    // 类名提示本身有歧义（多处命中、两种提示落在同一页签、落在原生包页签上）：不认
+    if (fav.length > 1 || emo.length > 1) return none('class_ambiguous');
+    if ((fav.length && emo.length && fav[0] === emo[0]) || fav.some(isSet) || emo.some(isSet)) return none('class_conflict');
+    // scroller 里的顺序固定为：😀、❤️、各原生包。由组件数据或数量推断位置，结构对不上时不认
+    var pos = null;
+    var reason = '';
     var firstSet = -1;
     list.forEach(function (t, i) { if (firstSet === -1 && t && t.setId) firstSet = i; });
     if (firstSet !== -1) {
-      if (firstSet !== 2) { out.reason = 'set_position'; return out; }
-      return { emoji: 0, favorites: 1, method: 'set_fiber', reason: '' };
+      if (firstSet === 2) pos = 'set_fiber';
+      else reason = 'set_position';
+    } else if (typeof setCount === 'number' && setCount >= 0) {
+      if (list.length === setCount + 2) pos = 'set_count';
+      else reason = 'count_mismatch';
+    } else {
+      reason = 'no_set_data';
     }
-    if (typeof setCount === 'number' && setCount >= 0) {
-      if (list.length !== setCount + 2) { out.reason = 'count_mismatch'; return out; }
-      return { emoji: 0, favorites: 1, method: 'set_count', reason: '' };
+    if (pos) {
+      // 任何一侧类名提示与位置推断不一致都算冲突，两个页签都不认
+      if ((fav.length && fav[0] !== 1) || (emo.length && emo[0] !== 0)) return none('class_conflict');
+      return { emoji: 0, favorites: 1, method: pos, reason: '' };
     }
-    out.reason = 'no_set_data';
-    return out;
+    // 没有位置依据时，只有两种提示各自唯一命中才采纳
+    if (fav.length === 1 && emo.length === 1) return { emoji: emo[0], favorites: fav[0], method: 'class', reason: '' };
+    return none(reason);
   }
+
 
 
   function nativeToolbarItems(panelRoot) {
