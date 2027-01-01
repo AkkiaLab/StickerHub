@@ -4801,7 +4801,7 @@ function stickerhubLarkBoot(win, doc, config) {
       panelOpen: Boolean(root.att) || state.overlayOpen,
       sending: fx.busy(),
       hotBusy: hot.busy,
-      diagBusy: diag.busy || diag.countdown > 0,
+      diagBusy: diag.busy || diag.countdown > 0 || up.busy,
       loginBusy: phase === 'starting' || phase === 'waiting',
       // 最近使用有待上传或正在同步的操作：等上传完成再切换
       recentBusy: recentTimer !== null || recentSync.state().inflight || Object.keys(recentFlushes).length > 0,
@@ -5761,7 +5761,7 @@ function stickerhubLarkBoot(win, doc, config) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
-    return win.fetch(url, init).then(function (resp) {
+    return fx.fetch(url, init).then(function (resp) {
       if (resp.status === 204) return null;
       return resp.json().catch(function () { return {}; }).then(function (json) {
         if (resp.ok) return json;
