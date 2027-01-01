@@ -2082,12 +2082,16 @@ test('native pending read is consumed once by the real click handler', () => {
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
   const body = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  const run = new Function('SHL', 'state', 'currentFp', 'recordRecent', 'lookupNativeSticker',
+  const captures = [];
+  const capture = (key, src) => captures.push([key, src]);
+  const run0 = new Function('SHL', 'state', 'currentFp', 'recordRecent', 'lookupNativeSticker', 'captureNativeImage',
     'function recordNativeSticker(target, inPopup) {' + body + '\n}\nreturn recordNativeSticker;');
+  const run = (a, b, c, d, e) => run0(a, b, c, d, e, capture);
   const entryA = { kind: 'native', key: 'img_v3_native_a', width: 0, height: 0, preview: '' };
   const gone = { isConnected: false };
   const state = { nativeClick: null, recentStore: null,
-    nativePending: { cell: gone, entry: entryA, fp: 'fp1', time: Date.now(), selector: '.sticker-img-wrapper', hasRoot: true, hasPath: true } };
+    nativePending: { cell: gone, entry: entryA, fp: 'fp1', time: Date.now(), selector: '.sticker-img-wrapper', hasRoot: true, hasPath: true,
+      captureSrc: 'blob:file:///pressed' } };
   let saves = 0;
   const recorded = [];
   const recordOp = (op) => { saves++; recorded.push(op); };
@@ -2097,6 +2101,8 @@ test('native pending read is consumed once by the real click handler', () => {
   assert.deepEqual(recorded.map((op) => [op.op, SHL.recentEntryId(op.entry)]), [['use', 'native:img_v3_native_a']]);
   assert.equal(state.nativeClick.stopReason, 'pending');
   assert.equal(state.nativePending, null);
+  // 采用预读时用按下时记下的格子图片地址缓存原图
+  assert.deepEqual(captures, [['img_v3_native_a', 'blob:file:///pressed']]);
   record({}, true); // 再次点击：预读已消费，不再写入，诊断保持上一次
   assert.equal(saves, 1);
   assert.equal(state.nativeClick.stopReason, 'pending');
@@ -2149,7 +2155,24 @@ test('nativeThumbnail scales the loaded cell image down and rejects tainted or u
   });
   const img = { complete: true, naturalWidth: 240, naturalHeight: 180 };
   assert.equal(SHL.nativeThumbnail(img, makeDoc(THUMB)), THUMB);
-  assert.deepEqual(calls, [[72, 54, 72, 54], 'image/webp']);
+  assert.deepEqual(calls, [[128, 96, 128, 96], 'image/webp']); // 2x 像素密度：长边 128
+  // 编码结果超出上限时依次降质量 / 尺寸，长边不低于 104
+  calls.length = 0;
+  let n = 0;
+  const shrinkDoc = {
+    createElement: () => {
+      const c = { width: 0, height: 0 };
+      c.getContext = () => ({ drawImage: () => calls.push([c.width, c.height]) });
+      c.toDataURL = (type, q) => { calls.push(q); n++; return n < 4 ? 'data:image/webp;base64,' + 'A'.repeat(20000) : THUMB; };
+      return c;
+    },
+  };
+  assert.equal(SHL.nativeThumbnail(img, shrinkDoc), THUMB);
+  assert.deepEqual(calls, [[128, 96], 0.92, [128, 96], 0.8, [116, 87], 0.75, [104, 78], 0.7]);
+  assert.ok(SHL.NATIVE_THUMB_STEPS.every(([side]) => side >= 104));
+  n = -100;
+  assert.equal(SHL.nativeThumbnail(img, shrinkDoc), ''); // 全部超限时不保存
+  calls.length = 0;
   calls.length = 0;
   assert.equal(SHL.nativeThumbnail({ complete: true, naturalWidth: 30, naturalHeight: 20 }, makeDoc(THUMB)), THUMB);
   assert.deepEqual(calls[0], [30, 20, 30, 20]); // 小图不放大
@@ -2171,15 +2194,68 @@ test('dataUrlToBlob decodes only validated thumbnails', () => {
   assert.equal(SHL.dataUrlToBlob('data:image/png;base64,AAEC', null, Blob), null);
 });
 
-test('native capture stores a thumbnail and the recent cell renders it through a blob URL', () => {
+test('native capture stores a thumbnail, caches the original and renders through the shared image source', () => {
   const fs = require('node:fs');
   const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
   const lookup = /function lookupNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(lookup.includes('thumbnail: image ? SHL.nativeThumbnail(image, doc)'));
-  const placeholder = /function nativeImg\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
-  assert.ok(placeholder.includes('node.src = thumbSrc(src)') && placeholder.includes('onerror:'));
+  assert.ok(lookup.includes('SHL.nativeCaptureSrc(image.currentSrc || image.src)'));
+  const record = /function recordNativeSticker\(target, inPopup\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(record.includes('captureNativeImage(entry.key,'));
+  // 原图缓存：经登记器请求、只收合规图片、写入后淘汰旧条目，全程不上传
+  const cap = /function captureNativeImage\(key, src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(cap.includes('fx.fetch(src)') && cap.includes('SHL.acceptNativeImage(blob)') && cap.includes('SHL.nativeImageEvictions('));
+  assert.ok(!cap.includes('recordRecent') && !cap.includes('preview'));
+  const dbOpen = /function nativeImageDb\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(dbOpen.includes('fx.onDispose(') && dbOpen.includes('db.close()'));
+  // 渲染：最近使用走共用的 nativeStickerImg；原图缓存优先，其次原图地址与兜底缩略图，全部失败换占位
+  assert.ok(js.includes('nativeStickerImg(e.item.native)'));
+  const show = /function nativeStickerImg\(sticker\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  assert.ok(show.includes('SHL.nativeImageSources(sticker)') && show.includes('nativeImageUrl(src.key)'));
+  assert.ok(show.includes('thumbSrc(cur)') && show.includes('nativePlaceholder()') && show.includes('nativeImageBroken('));
   const thumb = /function thumbSrc\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(thumb.includes('SHL.safeThumb(src)') && thumb.includes('createObjectURL') && thumb.includes('revokeObjectURL'));
+  assert.ok(/nativeImageUrls\[k\]/.test(js)); // 卸载时回收原图 blob: 地址
+});
+
+test('nativeImageSources is shared by recent entries and native panel sticker data, never using small images', () => {
+  // 最近使用的原生记录：key + 兜底缩略图
+  assert.deepEqual(SHL.nativeImageSources({ kind: 'native', key: REAL_KEY, preview: THUMB }),
+    { key: REAL_KEY, urls: [], thumb: THUMB });
+  assert.deepEqual(SHL.nativeImageSources({ kind: 'native', key: REAL_KEY, preview: 'data:text/html;base64,AA' }).thumb, '');
+  // 原生面板数据（如 customizedStickers 条目）：原图地址来自 origin 等，不用 thumbnail 与 smallUrl
+  const fav = {
+    smallUrl: 'https://cdn.example.test/small.png',
+    image: {
+      key: REAL_KEY,
+      origin: { key: REAL_KEY, urls: ['lark://x', 'https://cdn.example.test/origin.gif'] },
+      thumbnail: { urls: ['https://cdn.example.test/thumb.png'] },
+    },
+  };
+  assert.deepEqual(SHL.nativeImageSources(fav), { key: REAL_KEY, urls: ['https://cdn.example.test/origin.gif'], thumb: '' });
+  assert.deepEqual(SHL.nativeImageSources({ imageSource: { source: { key: REAL_KEY } }, smallUrl: 'https://cdn.example.test/s.png' }),
+    { key: REAL_KEY, urls: [], thumb: '' });
+  assert.equal(SHL.nativeImageSources({ smallUrl: 'https://cdn.example.test/s.png' }), null);
+  assert.equal(SHL.nativeImageSources(null), null);
+  assert.equal(SHL.nativeImageSources({ kind: 'native', key: '' }), null);
+});
+
+test('native original cache accepts bounded image blobs and evicts the oldest entries', () => {
+  assert.ok(SHL.acceptNativeImage({ type: 'image/gif', size: 1000 }));
+  assert.ok(SHL.acceptNativeImage({ type: 'image/webp', size: SHL.NATIVE_IMAGE_MAX }));
+  assert.ok(!SHL.acceptNativeImage({ type: 'image/gif', size: SHL.NATIVE_IMAGE_MAX + 1 }));
+  assert.ok(!SHL.acceptNativeImage({ type: 'image/svg+xml', size: 10 }));
+  assert.ok(!SHL.acceptNativeImage({ type: 'text/html', size: 10 }));
+  assert.ok(!SHL.acceptNativeImage({ type: 'image/png', size: 0 }));
+  assert.ok(!SHL.acceptNativeImage(null));
+  const recs = [{ key: 'a', at: 1 }, { key: 'b', at: 3 }, { key: 'c', at: 2 }, { key: 'd', at: 4 }, { bad: true }];
+  assert.deepEqual(SHL.nativeImageEvictions(recs, 2).sort(), ['a', 'c']);
+  assert.deepEqual(SHL.nativeImageEvictions(recs, 10), []);
+  assert.deepEqual(SHL.nativeImageEvictions(null, 1), []);
+  assert.equal(SHL.nativeCaptureSrc(' blob:file:///x '), 'blob:file:///x');
+  assert.equal(SHL.nativeCaptureSrc('https://cdn.example.test/a.gif'), 'https://cdn.example.test/a.gif');
+  assert.equal(SHL.nativeCaptureSrc('data:image/png;base64,AA'), '');
+  assert.equal(SHL.nativeCaptureSrc('javascript:alert(1)'), '');
 });
 
 test('buildNativeStickerPayload reuses the verified P0 shape and rejects incomplete records', () => {
@@ -2235,10 +2311,10 @@ test('recent tab UI wires native capture, remove button and native resend', () =
   const down = /function onDocPointerDown\(e\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(down.includes('lookupNativeSticker(t, true)') && down.includes('root.att.popup'));
   assert.ok(!down.includes('preventDefault') && !down.includes('stopPropagation') && !down.includes('save('));
-  assert.ok(capture.includes('SHL.resolveNativeRecord(r, state.nativePending, Date.now())'));
+  assert.ok(capture.includes('SHL.resolveNativeRecord(r, pending, Date.now())') && capture.includes('var pending = state.nativePending'));
   assert.ok(capture.includes('state.nativePending = null'));
   assert.ok(capture.includes('fp !== currentFp()'));
-  const placeholder = /function nativeImg\(src\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const placeholder = /function nativePlaceholder\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
   assert.ok(placeholder.includes('NATIVE_PREVIEW_HINT') && placeholder.includes('预览失效'));
   assert.match(/var NATIVE_PREVIEW_HINT = ([\s\S]*?);\n/.exec(js)[1], /没有可用的预览图[\s\S]*仍会发送[\s\S]*原生面板[\s\S]*再发送一次/);
   assert.ok(!capture.includes('preventDefault') && !capture.includes('stopPropagation')); // 不拦截原生点击
