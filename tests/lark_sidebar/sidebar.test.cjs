@@ -3035,3 +3035,92 @@ test('all settings writes go through applySettings, which persists via persistSe
   assert.ok(apply.includes('SHL.persistSettings(win.localStorage, next)') && apply.includes('return stored;'));
   assert.ok(!/save\(LS_SETTINGS/.test(js));
 });
+
+// 记录 applySettings / revoke 的调用顺序；persistOk 控制本机写入是否成功
+function orderedLoginHarness(initial, persistOk) {
+  const log = [];
+  const timers = [];
+  let loggedIn = 0;
+  let settings = { ...initial };
+  const queue = [START_OK, APPROVED];
+  const ctrl = SHL.createLoginController({
+    flow: {
+      fetch: () => {
+        const next = queue.shift();
+        return Promise.resolve({ status: 200, json: () => Promise.resolve(next.json) });
+      },
+      setTimeout: (fn) => { timers.push(fn); return 1; },
+      clearTimeout: () => {}, now: () => 0, openUrl: () => {}, onChange: () => {},
+    },
+    getSettings: () => settings,
+    applySettings: (next) => {
+      log.push(['apply', next.token]);
+      if (!persistOk) return { ok: false, clearedHot: false };
+      settings = next;
+      return { ok: true, clearedHot: false };
+    },
+    revoke: (server, token) => log.push(['revoke', server, token]),
+    onLoggedIn: () => { loggedIn++; },
+  });
+  return {
+    ctrl, log,
+    settings: () => settings,
+    loggedIn: () => loggedIn,
+    async approve() {
+      await ctrl.start(DEVICE_SERVER);
+      timers.shift()();
+      for (let i = 0; i < 5; i++) await new Promise((r) => setImmediate(r));
+    },
+  };
+}
+
+const LOGGED_IN_SAME = { ...LOGGED_IN_OLD, server: DEVICE_SERVER };
+
+test('same-server re-login revokes the old token only after the new settings are saved', async () => {
+  const h = orderedLoginHarness(LOGGED_IN_SAME, true);
+  await h.approve();
+  assert.deepEqual(h.log, [['apply', 'shst_new_fake'], ['revoke', DEVICE_SERVER, 'shst_old_fake']]);
+  assert.equal(h.settings().token, 'shst_new_fake');
+  assert.equal(h.ctrl.flow.state().phase, 'success');
+  assert.equal(h.loggedIn(), 1);
+});
+
+test('re-login whose settings cannot be saved keeps the old login, revokes only the unsaved new token and fails', async () => {
+  const h = orderedLoginHarness(LOGGED_IN_SAME, false);
+  await h.approve();
+  assert.deepEqual(h.log, [['apply', 'shst_new_fake'], ['revoke', DEVICE_SERVER, 'shst_new_fake']]);
+  assert.deepEqual(h.settings(), LOGGED_IN_SAME); // 旧登录原样保留，旧令牌未被吊销
+  const st = h.ctrl.flow.state();
+  assert.equal(st.phase, 'error');
+  assert.match(st.message, /保存失败[\s\S]*原登录状态保持不变/);
+  assert.equal(h.loggedIn(), 0);
+});
+
+test('logout revokes the token only after local settings are cleared', () => {
+  const h = orderedLoginHarness(LOGGED_IN_SAME, true);
+  assert.deepEqual(h.ctrl.logout(), { ok: true, clearedHot: false });
+  assert.deepEqual(h.log, [['apply', ''], ['revoke', DEVICE_SERVER, 'shst_old_fake']]);
+  assert.equal(h.settings().token, '');
+  assert.equal(h.settings().deviceLabel, '');
+});
+
+test('logout that cannot clear local settings revokes nothing, keeps the login and reports failure for retry', () => {
+  const h = orderedLoginHarness(LOGGED_IN_SAME, false);
+  assert.deepEqual(h.ctrl.logout(), { ok: false, clearedHot: false });
+  assert.deepEqual(h.log, [['apply', '']]);
+  assert.deepEqual(h.settings(), LOGGED_IN_SAME);
+  // 重试时写入恢复正常即可完成退出
+  const retry = orderedLoginHarness(h.settings(), true);
+  assert.equal(retry.ctrl.logout().ok, true);
+  assert.deepEqual(retry.log, [['apply', ''], ['revoke', DEVICE_SERVER, 'shst_old_fake']]);
+});
+
+test('settings logout button only reports success after the controller cleared local state', () => {
+  const fs = require('node:fs');
+  const js = fs.readFileSync(path.join(__dirname, '..', '..', 'lark_sidebar', 'sidebar.js'), 'utf8');
+  const body = /function logout\(\) \{([\s\S]*?)\n {2}\}/.exec(js)[1];
+  const failAt = body.indexOf('stored.ok === false');
+  const okAt = body.indexOf("toast('已退出登录'");
+  assert.ok(failAt !== -1 && okAt > failAt);
+  assert.match(body, /退出登录失败[\s\S]*请清理后重试/);
+});

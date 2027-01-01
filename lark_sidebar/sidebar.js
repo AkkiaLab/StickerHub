@@ -199,6 +199,7 @@ var SHL = (function () {
   var DEVICE_SLOW_DOWN_STEP_S = 5;
   var DEVICE_MAX_INTERVAL_S = 60;
   var DEVICE_POLL_STATUSES = ['pending', 'slow_down', 'denied', 'expired', 'approved'];
+  var DEVICE_SAVE_FAILED_MESSAGE = '登录凭据保存失败：飞书本地存储空间不足，原登录状态保持不变，请清理后重新登录';
 
   function deviceUrls(server) {
     var s = normalizeServer(server);
@@ -309,8 +310,12 @@ var SHL = (function () {
         var r = parseDevicePoll(res.json);
         if (r.status === 'approved') {
           var server = f.server;
-          finish('success', '');
-          deps.onSuccess({ server: server, token: r.token, label: r.label });
+          stopTimer();
+          flow = null;
+          // onSuccess 返回 false 表示本机没能保存新凭据：流程以失败结束，界面可重新发起
+          var saved = deps.onSuccess({ server: server, token: r.token, label: r.label });
+          if (saved === false) finish('error', DEVICE_SAVE_FAILED_MESSAGE);
+          else finish('success', '');
         } else if (r.status === 'denied') {
           finish('denied', '已在浏览器中拒绝这次登录');
         } else if (r.status === 'expired') {
@@ -375,9 +380,8 @@ var SHL = (function () {
     flowDeps.onSuccess = function (r) {
       var cur = deps.getSettings() || {};
       var prevToken = String(cur.token || '').trim();
-      // 「重新登录」同一后端时尽力吊销本设备旧令牌；切换到其他后端时旧后端的令牌不归新后端管，不吊销
-      if (prevToken && prevToken !== r.token && normalizeServer(cur.server) === r.server) deps.revoke(r.server, prevToken);
-      // 保留其他本机设置（如热更新开关），只替换登录相关字段；写入失败时不算登录成功
+      var prevServer = normalizeServer(cur.server);
+      // 保留其他本机设置（如热更新开关），只替换登录相关字段
       var next = {};
       Object.keys(cur).forEach(function (k) { next[k] = cur[k]; });
       next.server = r.server;
@@ -385,8 +389,15 @@ var SHL = (function () {
       next.deviceLabel = r.label;
       next.closeAfterSend = closeAfterSendEnabled(cur);
       var stored = deps.applySettings(next);
-      if (stored && stored.ok === false) return;
+      if (stored && stored.ok === false) {
+        // 新凭据没存下来：保留旧登录不动，尽力吊销这枚无人持有的新令牌，避免占用设备名额
+        deps.revoke(r.server, r.token);
+        return false;
+      }
+      // 写入成功后才吊销旧令牌：「重新登录」同一后端时吊销本设备旧令牌；其他后端的令牌不归新后端管，不吊销
+      if (prevToken && prevToken !== r.token && prevServer === r.server) deps.revoke(r.server, prevToken);
       if (typeof deps.onLoggedIn === 'function') deps.onLoggedIn();
+      return true;
     };
     var flow = createDeviceLogin(flowDeps);
     return {
@@ -397,15 +408,19 @@ var SHL = (function () {
         flow.cancel();
         return deps.applySettings(next);
       },
+      // 先确认本机已清除登录状态，再吊销原令牌；清除失败时不吊销（否则本机仍持有一枚已失效的令牌），返回失败供重试
       logout: function () {
         flow.cancel();
         var cur = deps.getSettings() || {};
-        deps.revoke(cur.server, String(cur.token || '').trim());
+        var token = String(cur.token || '').trim();
         var next = {};
         Object.keys(cur).forEach(function (k) { next[k] = cur[k]; });
         next.token = '';
         next.deviceLabel = '';
-        return deps.applySettings(next);
+        var stored = deps.applySettings(next);
+        if (stored && stored.ok === false) return stored;
+        deps.revoke(cur.server, token);
+        return stored || { ok: true, clearedHot: false };
       },
     };
   }
@@ -4010,7 +4025,13 @@ function stickerhubLarkBoot(win, doc, config) {
       return;
     }
     login.logoutArmed = false;
-    deviceLogin().logout();
+    var stored = deviceLogin().logout();
+    if (stored && stored.ok === false) {
+      // 本机登录状态未清除，令牌也未吊销；按钮保持可用以便清理空间后重试
+      toast('退出登录失败：飞书本地存储空间不足，本机仍保持登录，请清理后重试', 5000);
+      paintLogin();
+      return;
+    }
     toast('已退出登录', 2000);
     render();
   }
