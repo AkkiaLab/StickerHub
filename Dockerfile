@@ -13,7 +13,7 @@ RUN npm run build
 FROM python:3.13-slim AS lark-sidebar
 
 WORKDIR /src
-COPY LICENSE ./
+COPY LICENSE NOTICE ./
 COPY lark_sidebar ./lark_sidebar
 RUN python3 lark_sidebar/build_bundle.py --out /out
 

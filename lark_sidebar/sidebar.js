@@ -40,7 +40,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.9';
+var STICKERHUB_LARK_VERSION = '1.8.10';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -439,6 +439,467 @@ var SHL = (function () {
       });
     });
     return out;
+  }
+
+  // ---------------------------------------------------------------- Emoji 搜索（中文名、英文 key、全拼与首字母）
+  /*
+   * 常用汉字拼音表（GB2312 常用字与表情名用字），按「音节 + 汉字串」以空格分隔。数据取自
+   * Juns-g/lark-inline-emoji（MIT License，Copyright (c) 2026 Juns）内置的表，其读音由 Unicode ICU Han-Latin
+   * 数据转写而来（Copyright © 1991-2022 Unicode, Inc.，Unicode License V3）。许可全文见仓库 NOTICE。
+   * 多音字只取一个读音；不在表里的汉字不参与拼音匹配（仍可按中文原文匹配）。
+   */
+  var EMOJI_PINYIN_TABLE = [
+    'a啊阿 ai哀哎唉埃挨捱欸爱癌皑矮碍艾蔼隘 an俺埯安岸按揞暗案氨胺谙鞍 ang昂盎肮 ao傲凹坳奥懊拗敖澳熬翱袄 ba八叭吧坝巴扒把拔捌爸疤笆罢耙芭茇菝跋霸靶 bai佰拜捭摆柏白百稗败 ban伴办半坂扮扳拌搬斑板版班瓣绊般阪颁 bang傍帮梆棒榜磅绑膀蒡蚌谤邦镑 ',
+    'bao保勹包堡宝报抱暴爆胞苞葆薄褒豹雹饱鲍 bei倍北卑呗备孛悲惫杯焙狈碑背蓓被贝辈邶钡陂 ben坌奔本畚笨苯 beng崩泵甭绷蹦迸 bi俾匕吡哔壁币庇弊彼必敝比毕毖毙痹碧笔臂荜荸萆蓖蔽薜逼避鄙闭陛鼻 bian便匾卞变弁扁编苄贬辨辩辫边遍鞭 biao彪标膘表 ',
+    'bie别憋瘪鳖 bin傧宾彬摈斌滨濒 bing丙兵冫冰并摒柄炳病禀秉邴饼 bo亳伯剥勃博卜帛拨搏播波渤玻箔脖膊舶菠钵铂驳 bu不卟哺埔埠布怖捕步簿补部 ca擦 cai彩才材猜睬菜蔡裁财踩采 can参惨惭掺残灿蚕餐 cang仓伧沧舱苍藏 cao操曹槽糙艹草 ce侧册厕测策 ',
+    'ceng层曾蹭 cha叉察岔差插搽查碴茬茶诧 chai侪拆柴豺 chan产冁搀缠蒇蝉谄谗铲阐颤馋 chang伥倡偿厂唱场尝常敞昌猖畅肠苌菖鬯 chao吵嘲巢抄朝潮炒超钞 che坼彻扯掣撤澈车 chen尘忱抻晨沉臣衬谌谶趁辰郴陈 ',
+    'cheng丞乘呈城埕惩成承撑橙澄秤称程诚逞骋 chi侈傺叱吃哧坻墀尺弛彳持斥池炽痴翅耻茌赤迟驰齿 chong充冲宠崇茺虫 chou丑仇俦愁抽畴瞅稠筹绸臭踌酬 chu亍储出刍初厨处搐楚橱滁畜矗础触躇锄除雏 chuai揣搋 chuan串传喘川椽穿船 chuang创幢床疮窗闯 ',
+    'chui吹垂捶椎炊锤陲 chun唇春椿淳纯莼蠢醇 chuo戳绰 ci伺刺呲慈次此瓷疵磁茈茨词赐辞雌 cong丛从匆囱聪苁葱 cou凑 cu促簇粗蔟醋 cuan撺汆窜篡蹿 cui催啐崔摧淬瘁粹翠脆萃 cun存寸村 cuo厝挫措搓撮磋错 da哒大打搭瘩答耷达 ',
+    'dai代傣呆呔埭带待怠戴歹殆甙袋贷逮 dan丹但儋单弹惮担掸旦氮淡耽胆萏蛋诞郸 dang党凼宕当挡档荡菪谠 dao倒刀刂到叨导岛悼捣盗祷稻蹈道 de地得德的 deng凳灯登瞪等蹬邓 di低堤嫡帝底弟抵敌氐涤滴狄笛第籴缔翟荻蒂诋谛迪递邸 ',
+    'dian佃典坫垫奠店惦掂殿淀滇点电甸碘阽靛颠 diao凋刁叼吊掉碉调钓雕 die叠垤堞揲爹碟蝶谍跌迭 ding丁仃叮定盯订钉锭顶鼎 diu丢 dong东侗冬冻动咚垌恫懂栋洞董 dou兜抖斗痘蔸豆逗都陡 du嘟堵妒度杜毒渡犊独督睹肚芏读赌镀 duan断段短端缎锻 ',
+    'dui兑堆对队 dun吨囤墩敦盾蹲遁钝顿 duo剁咄哆哚垛堕多夺惰掇朵舵跺躲 e俄厄呃噩垩娥峨恶扼苊莪萼蛾讹谔遏鄂额饿鹅 ei诶 en恩摁蒽 er二佴儿尔洱而耳贰饵 fa乏伐发垡法珐筏罚阀 fan凡反帆樊泛烦犯番矾繁翻范蕃藩蘩贩返钒饭 fang仿匚坊妨房放方纺肪芳访邡防 ',
+    'fei匪吠啡废沸肥肺芾菲诽费非飞 fen份偾分吩坟奋忿愤氛汾焚粉粪纷芬酚 feng丰俸冯凤唪奉封峰枫烽疯缝葑蜂讽逢酆锋风 fou否 fu付伏佛俘俯傅凫副匐呋呒咐复夫妇孵富幅府弗扶抚拂拊敷斧服氟浮涪父甫福符缚肤腐腑腹芙苻茯莩菔袱覆讣负赋赴辅辐郛釜阜阝附 ga呷嘎噶尬 ',
+    'gai丐垓改概溉盖该钙陔 gan坩尴干感擀敢杆柑甘秆竿肝苷赣赶 gang冈刚岗杠港纲缸肛钢 gao告搞皋睾稿篙糕羔膏藁诰郜镐高 ge个仡割各咯哥哿圪塥戈搁格歌疙胳葛铬阁隔革鬲鸽 gei给 gen亘哏根茛跟 geng哽埂庚更梗羹耕耿 ',
+    'gong供公共功宫工巩廾弓恭拱攻汞贡躬龚 gou佝勾垢够构沟狗苟诟购钩 gu估古呱咕嘏固姑孤故沽箍股菇菰蛊诂谷辜雇顾骨鼓 gua刮剐卦寡挂瓜褂诖 guai乖怪拐掴 guan倌关冠官惯掼棺灌管罐莞观贯馆 guang光咣广逛 gui傀刽刿匦圭归柜桂炔瑰癸硅规诡贵跪轨闺鬼龟 ',
+    'gun丨棍滚衮辊 guo呙国埚果裹过郭锅馘 ha哈蛤 hai亥咳嗨孩害氦海还骇骸 han函含喊寒悍憨憾捍撖撼旱汉汗涵焊罕翰菡邗邯酣韩 hang夯杭航 hao号嚎壕好毫浩耗蒿薅豪貉郝 he何劾合呵和喝壑核河涸盒禾荷菏褐诃贺赫阂鹤 hei嘿黑 hen很恨狠痕 ',
+    'heng亨哼恒横蘅衡 hong哄宏弘洪烘红荭蕻薨虹訇讧轰鸿黉 hou侯候厚后吼喉堠猴 hu乎互冱呼唬唿壶弧忽户护沪湖狐瑚糊胡葫虎蝴 hua划化华哗滑猾画花话 huai坏徊怀槐淮 huan唤奂宦幻患换擐桓欢涣焕环痪缓萑豢郇 huang凰幌恍惶慌晃煌皇磺簧荒蝗谎隍黄 ',
+    'hui会卉咴哕回徽恢悔惠慧挥晦毁汇灰烩秽绘茴荟蕙蛔讳诙诲贿辉 hun婚昏浑混荤诨魂 huo伙劐惑或攉活火祸获藿豁货霍 ji丌乩亟伎佶偈冀几击剂剞即及叽吉咭哜唧圾基墼妓姬嫉季寂寄己忌急悸技挤掎既机极棘汲济激畸疾祭积稽箕籍级纪继绩缉肌脊芨芰荠蒺蓟蕺藉计讥记诘辑迹际集饥鸡 ',
+    'jia价伽佳假加嘉夹嫁家架枷甲稼茄荚葭贾郏钾颊驾 jian件俭健僭兼减剑剪坚奸尖建拣捡搛柬检歼涧渐溅煎监硷碱笺简箭缄肩舰艰茧荐菅蒹见谏谫贱践鉴键间饯 jiang僵匠奖姜将桨江浆疆茳蒋讲酱降 jiao交佼侥僬剿叫娇挢搅教椒浇焦狡矫礁窖绞缴胶脚艽茭蕉角轿较郊酵铰饺骄 ',
+    'jie介借劫卩姐届戒截拮捷接揭杰洁界疥皆睫秸竭结节芥街解讦诫阶 jin仅今劲卺堇尽巾斤晋津浸烬禁筋紧荩襟谨近进金锦靳 jing井京儆兢净刭境径惊敬景晶痉睛竞竟粳精经茎荆菁警镜阱靓靖静颈鲸 jiong冂炯窘 jiu久九僦厩咎就揪救旧灸玖疚究纠臼舅酒韭 ',
+    'ju举俱倨具剧句咀局居巨惧拒拘据掬桔沮炬狙疽矩聚苣苴莒菊菹讵距踞锯鞠驹 juan倦卷娟捐眷绢鄄鹃 jue倔决劂厥嚼抉掘撅攫爵矍绝蕨觉诀谲 jun俊军君均峻捃浚竣菌郡钧骏 ka佧卡咔咖喀 kai凯剀垲开慨揩楷蒈 kan侃刊勘坎堪槛看砍莰 kang亢伉康慷扛抗炕糠 ',
+    'kao拷烤考靠 ke克刻可嗑坷壳客柯棵渴磕科苛课颗 ken啃垦恳肯 keng吭坑 kong倥孔恐控空 kou口叩寇扣抠芤蔻 ku刳哭堀库枯窟苦裤酷骷 kua侉垮夸挎胯跨 kuai侩哙块快筷蒯郐 kuan宽款 kuang况匡哐圹夼旷框狂眶矿筐诓诳邝 ',
+    'kui亏匮夔奎岿愧揆溃盔窥葵蒉隗馈馗魁 kun困坤捆昆 kuo廓扩括阔 la剌啦喇垃拉腊蜡辣 lai来莱赖 lan兰婪懒拦揽栏滥澜烂篮缆蓝览谰阑 lang廊朗榔浪狼琅莨蒗郎 lao佬劳唠姥捞涝潦烙牢老酪 le乐了仂叻肋 lei儡勒垒擂泪磊类累羸蕾诔镭雷 leng冷塄棱楞 ',
+    'li丽例俐俚俪傈利力励历厉厘吏呖哩坜李栗梨沥漓犁狸理璃痢砾礼离立篱粒苈荔莅莉蓠藜郦里隶鲤黎 lia俩 lian奁帘廉怜恋敛涟炼练联脸莲蔹连链镰 liang两亮凉墚晾梁粮粱良谅辆量 liao僚寥尥廖撂撩料燎疗聊蓼辽镣 lie冽列劣咧埒捩烈猎裂 ',
+    'lin临凛吝啉拎林淋琳磷蔺赁邻霖鳞 ling令伶凌另呤岭灵玲羚苓菱酃铃陵零领龄 liu六刘柳榴流溜琉留瘤硫馏 long咙垄垅拢窿笼聋茏陇隆龙 lou偻娄搂楼漏篓蒌陋髅 lu侣卢卤吕垆屡履庐录律戮捋掳撸旅氯滤潞炉率碌禄绿缕芦虏虑赂路铝陆露颅驴鲁鹿麓 luan乱卵孪峦挛滦脔 ',
+    'lun仑伦抡沦纶论轮 luo倮摞洛箩络罗荦萝落螺蠃裸逻锣骆骡 lve掠略 ma吗唛嘛妈玛码蚂马骂麻 mai买劢卖埋脉荬迈麦 man墁慢曼满漫瞒蔓蛮谩馒 mang忙氓盲芒茫莽邙 mao冒卯帽毛猫矛茂茅茆袤貌贸铆锚 me么 mei妹媒媚寐昧枚梅每没煤玫眉美莓酶镁霉 ',
+    'men们扪门闷 meng勐孟梦檬猛甍盟瞢萌蒙锰 mi冖咪密幂弥泌眯秘米糜芈蘼蜜觅谜谧迷醚靡 mian免冕勉娩棉眠绵缅面 miao喵妙庙描渺瞄秒苗藐 mie乜咩灭蔑 min悯抿敏民皿苠闽 ming冥名命明茗螟铭鸣 miu谬 mo墨寞抹摩摸摹末模沫漠磨膜茉莫蓦蘑谟陌魔默 ',
+    'mou侔哞某牟谋 mu亩仫募坶墓姆幕慕拇暮木母牡牧目睦穆苜 n嗯 na呐哪娜拿捺纳那钠 nai乃奈奶氖耐艿萘鼐 nan南男难 nang囊攮 nao呶垴孬恼挠淖脑闹 ne呢讷 nei内馁 nen嫩 neng能 ni伲你倪匿坭妮尼拟泥溺腻逆霓 nian埝年廿念拈捻撵碾蔫辗 ',
+    'niang娘酿 niao尿茑鸟 nie啮孽捏涅聂蘖镊镍陧 nin您 ning佞凝咛宁拧柠泞狞 niu扭牛纽钮 nong侬农哝弄浓脓 nu努女奴怒 nuan暖 nuo傩喏懦挪搦糯诺 nve疟虐 o哦 ou偶呕欧殴沤藕讴鸥 pa啪帕怕爬琶葩趴 pai俳哌徘拍排派湃牌蒎 ',
+    'pan判叛拚攀潘畔盘盼磐 pang乓庞旁耪胖 pao刨匏咆抛泡炮袍跑 pei佩呸培沛胚裴赔配陪 pen喷盆 peng堋彭抨捧朋棚澎烹砰硼碰篷膨蓬鹏 pi丕仳僻劈匹啤圮坯埤屁批披擗毗琵疲痞皮砒脾芘譬辟邳郫陴霹鼙 pian偏片篇谝骗 piao剽漂瓢票飘 pie丿撇瞥苤 ',
+    'pin品拼聘贫频 ping乒俜凭坪屏平瓶苹萍评 po叵坡婆泊泼破粕迫鄱颇魄 pou剖掊裒 pu仆匍圃扑普曝朴浦瀑脯莆菩葡蒲谱铺 qi七乞亓企俟其凄启器圻奇契妻岂崎弃戚旗期柒栖棋欺歧气汽沏泣淇漆畦砌祁祈脐芑芪萁萋葺蕲讫起迄骑齐 qia恰掐洽葜 ',
+    'qian乾仟佥倩凵前千堑嵌扦掮欠歉浅潜牵签芊芡茜谦谴迁遣钎钱钳铅阡黔 qiang呛墙强抢枪羌腔蔷 qiao乔侨俏劁峭巧悄撬敲桥橇瞧窍翘荞诮谯锹鞘 qie且切怯窃郄 qin亲侵勤吣寝揿擒沁琴禽秦芩芹钦 qing倾卿庆情擎晴氢氰清苘请轻青顷 qiong琼穷芎茕邛 ',
+    'qiu丘俅囚巯求泅球秋邱酋 qu劬区去取娶屈曲渠蕖蘧蛆诎趋趣躯驱龋 quan全券劝圈拳权泉犬痊荃诠醛颧 que却榷瘸确缺雀鹊 qun群裙 ran冉染然燃苒 rang嚷壤攘瓤让 rao扰绕荛饶 re惹热 ren人亻仁仞任刃壬妊忍纫荏葚认韧 reng仍扔 ri日 ',
+    'rong冗容戎溶熔绒茸荣蓉融 rou揉柔肉 ru乳儒入如孺汝茹蓐薷蠕褥辱 ruan软阮 rui瑞芮蕊蕤锐 run润闰 ruo偌弱若 sa仨卅撒洒萨 sai塞腮赛鳃 san三伞叁散 sang丧嗓搡桑 sao埽嫂扫搔骚 se啬涩瑟色 sen森 seng僧 ',
+    'sha傻刹厦唼啥杀沙煞砂纱莎 shai晒筛 shan删剡善埏山扇擅杉汕煽珊缮膳芟苫衫讪赡鄯闪陕 shang上伤商垧墒尚晌裳赏 shao劭勺哨少捎梢烧稍绍芍苕邵韶 she佘厍奢射慑摄涉社舌舍蛇设赊赦 shei谁 shen什伸呻哂娠婶审慎沈深渗甚申砷神绅肾莘诜谂身 ',
+    'sheng剩升圣声牲生甥盛省绳胜 shi世事仕似使侍势匙十史嗜噬埘士失始实室尸屎市师式弑恃拭拾施时是柿氏湿狮矢石示莳蓍虱蚀视誓识试诗谥适逝释食饰驶 shou兽受售守寿手扌授收瘦首 shu书倏叔塾墅孰属庶恕戍抒摅数暑曙术束枢树梳殊淑漱熟疏竖署舒菽蔬薯蜀赎输述黍鼠 ',
+    'shua刷耍 shuai帅摔甩衰 shuan拴栓 shuang双爽霜 shui水睡税 shun吮瞬舜顺 shuo搠朔烁硕蒴说 si丝兕厮厶司咝嗣嘶四寺巳思撕斯死私肆饲 song凇宋怂松耸菘讼诵送颂 sou叟嗽搜擞艘薮 su俗僳塑夙宿溯粟素肃苏蔌诉谡速酥 suan算蒜酸 ',
+    'sui岁碎祟穗绥荽虽谇遂隋随隧髓 sun孙损笋荪 suo唆唢所梭琐索缩蓑锁 ta他塌塔她它拓挞獭踏蹋 tai台太态抬汰泰胎苔薹邰酞 tan叹坍坛坦探摊檀毯滩潭炭痰瘫碳袒谈谭贪郯 tang倘傥唐堂塘搪棠汤淌烫糖膛趟躺 tao啕套掏桃涛淘滔绦萄讨逃陶鼗 te忒特 ',
+    'teng疼腾藤誊 ti体倜剃剔啼嚏屉惕提替梯涕荑踢蹄锑题 tian填天恬掭添甜田腆舔 tiao佻挑条眺跳迢 tie帖萜贴铁 ting亭停厅听庭廷挺汀烃艇莛葶 tong仝佟僮同彤捅桐桶痛瞳童筒统茼通酮铜 tou亠偷头投透 tu兔凸吐图土堍屠徒涂秃突荼菟途 tuan团抟湍 ',
+    'tui推腿蜕褪退颓 tun吞屯氽臀 tuo乇佗唾坨妥托拖椭脱陀驮驼鸵 wa佤哇娃挖洼瓦蛙袜 wai外歪 wan万丸剜婉完宛弯惋挽晚湾烷玩皖碗腕芄菀豌顽 wang亡妄往忘旺望枉汪王网罔 wei为伟伪位偎卫危味唯喂围圩委威尉尾巍微惟慰未桅渭潍畏纬维胃苇萎葳蔚薇诿谓违隈韦魏 ',
+    'wen刎吻文温瘟稳紊纹蚊问闻 weng嗡瓮翁蓊蕹 wo倭卧我挝握斡沃涡窝莴蜗 wu乌五仵伍侮兀务勿午吴吾呜唔圬坞屋巫悟戊捂无晤梧武毋污物舞芜芴诬误邬钨阢雾 xi习僖兮吸唏喜嘻夕奚媳希席息悉惜戏昔晰析檄汐洗溪烯熄熙牺犀矽硒稀系细膝菥葸蓰袭西郗铣锡隙隰 ',
+    'xia下侠匣吓夏峡暇狭瞎虾辖霞 xian仙先冼县咸嫌宪弦掀显涎献现纤线羡腺舷苋莶藓衔贤锨闲限险陷馅鲜 xiang乡享像厢向响巷想橡湘相祥箱翔芗葙襄详象镶项香 xiao哓哮啸嚣孝宵小效晓校消淆硝笑肖萧销霄 xie些亵偕写勰协卸屑懈挟携撷斜械楔歇泄泻燮胁薤蝎蟹谐谢邪鞋 ',
+    'xin信囟心忻新欣芯薪衅辛锌馨 xing兴刑型姓幸形性惺擤星杏猩腥荇荥行邢醒陉 xiong兄凶匈汹熊胸雄 xiu休修咻嗅朽秀绣羞袖锈 xu勖叙吁嘘墟婿序徐恤戌旭絮绪续蓄蓿虚许诩酗需须 xuan儇喧宣悬揎旋炫玄癣眩绚萱谖轩选 xue削学穴薛血谑雪靴 ',
+    'xun勋埙寻巡巽循旬殉汛熏荀荨蕈薰训讯询迅逊驯 ya丫亚伢压吖呀哑垭崖押揠涯牙芽蚜衙讶轧雅鸦鸭 yan严俨偃兖厌厣咽唁堰奄宴岩延彦掩沿淹演炎烟焉焰燕盐眼研砚艳芫菸蜒衍言讠谚谳赝郾鄢阉阎雁颜验 yang仰佯养央扬杨样殃氧洋漾疡痒秧羊阳鸯 ',
+    'yao吆咬夭妖姚尧摇爻瑶窑耀腰舀药要谣遥邀钥 ye业也冶叶噎夜掖揶曳椰液爷耶腋谒邺野靥页 yi一义乙亦亿以仪伊佚佾依倚刈劓医呓咦咿圯埸壹夷奕姨宜屹已异弈弋彝役忆意懿抑挹揖易椅毅沂溢疑疫益矣移绎翌翼肄胰臆艺苡薏蚁衣裔议译诒诣谊逸遗邑铱颐 ',
+    'yin印吟吲因垠堙姻寅尹廴引殷淫胤茚茵荫鄞银阴隐音饮 ying嘤婴嬴应影撄映樱盈硬缨英茔荧莹莺萤营萦蓥蝇赢迎郢颖鹰 yo哟 yong佣俑勇咏墉壅庸恿拥永泳涌用痈臃蛹踊雍 you优佑侑卣又友右呦尢尤幼幽忧悠攸有油游犹由莜莠莸诱邮酉釉铀 ',
+    'yu与予于伛余俞俣喻域娱宇寓屿峪御愈愉愚揄榆欲毓浴淤渔渝煜狱玉盂禹禺羽育舆芋萸蓣虞裕誉语谀谕豫迂逾遇郁隅雨预驭鱼 yuan元冤原员园圆垣垸塬怨愿掾援渊源猿缘苑袁辕远院鸳 yue岳悦曰月粤约越跃阅龠 yun云允匀孕晕耘芸蕴运郓郧酝陨韵 za匝咂咋拶杂砸 ',
+    'zai再哉在宰栽灾载 zan咱攒暂赞 zang奘脏葬赃 zao凿唣噪早枣澡灶燥皂糟藻蚤躁造遭 ze仄则啧择泽责赜 zei贼 zen怎谮 zeng增憎赠 zha乍吒咤哳喳扎揸札柞栅榨渣炸眨诈铡闸 zhai债宅寨摘斋窄 zhan占展崭战搌斩栈毡沾湛盏瞻站粘绽蘸詹谵 ',
+    'zhang丈仉仗帐张彰掌杖樟涨漳瘴章胀账鄣长障 zhao兆召啁找招昭沼照爪罩肇诏赵 zhe哲折摺浙着者著蔗蛰谪辙这遮锗 zhen侦圳振斟枕珍甄疹真砧臻蓁诊贞针镇阵震 zheng争帧征怔拯挣政整正狰症睁蒸证诤郑 ',
+    'zhi之侄值制卮只吱址埴峙帜志执指挚掷摭支旨智枝植止殖汁治滞炙痔直知秩稚窒纸织置职肢脂至致芝芷蜘质趾郅陟 zhong中仲众冢忠盅种终肿衷重钟 zhou周咒宙州帚昼洲皱粥肘舟荮诌轴骤 zhu丶主伫住侏助嘱拄朱柱株注烛煮猪珠瞩祝竹筑苎茱蛀蛛诛诸贮逐邾铸驻 zhua抓 ',
+    'zhuai拽 zhuan专啭撰砖篆赚转 zhuang壮妆庄撞桩状装 zhui坠缀赘追锥 zhun准谆 zhuo倬卓啄拙捉擢桌浊灼茁诼酌 zi仔兹咨姿子字孜淄渍滋滓籽紫自谘资龇 zong偬宗总棕粽纵综踪鬃 zou奏揍诹走邹鄹陬 zu俎卒族祖租组诅足阻 zuan攥纂钻 ',
+    'zui嘴最罪蕞醉 zun尊撙遵 zuo佐作做唑坐左座昨琢阼',
+  ].join('');
+  var emojiPinyinMap = null;
+  var CJK_RE = /[\u3400-\u9fff\uf900-\ufaff]/;
+
+  function emojiPinyinChars() {
+    if (emojiPinyinMap) return emojiPinyinMap;
+    emojiPinyinMap = Object.create(null);
+    EMOJI_PINYIN_TABLE.split(' ').forEach(function (entry) {
+      var m = /^[a-z]+/.exec(entry);
+      if (!m) return;
+      var chars = entry.slice(m[0].length);
+      for (var i = 0; i < chars.length; i++) {
+        if (!emojiPinyinMap[chars[i]]) emojiPinyinMap[chars[i]] = m[0];
+      }
+    });
+    return emojiPinyinMap;
+  }
+
+  /*
+   * 文本的拼音：{ full: 全拼串, initials: 首字母串 }，小写。字母数字原样保留，其余字符（标点、未收录的汉字、
+   * Emoji）作为分隔（连续的只记一个空格），避免跨词误配。
+   */
+  function emojiPinyin(text) {
+    var map = emojiPinyinChars();
+    var full = '';
+    var initials = '';
+    var s = String(text || '').toLowerCase();
+    for (var i = 0; i < s.length; i++) {
+      var ch = s[i];
+      var py = map[ch];
+      if (py) { full += py; initials += py[0]; }
+      else if (/[a-z0-9]/.test(ch)) { full += ch; initials += ch; }
+      else if (!/[\s'_-]/.test(ch) && full.slice(-1) !== ' ') { full += ' '; initials += ' '; }
+    }
+    return { full: full, initials: initials };
+  }
+
+  // 搜索词规范化：小写、去声调（ü 记作 v）、去掉空格与隔音符
+  function normalizeEmojiQuery(query) {
+    var q = String(query || '').trim().toLowerCase();
+    if (typeof q.normalize === 'function') q = q.normalize('NFD').replace(/u\u0308/g, 'v').replace(/[\u0300-\u036f]/g, '');
+    return { raw: q, compact: q.replace(/[\s'’_-]+/g, '') };
+  }
+
+  /*
+   * 一个 Emoji 与搜索词的匹配度：0 完全相等、1 前缀、2 包含、-1 不匹配。
+   * fields：中文名、英文 key、别名等字符串；只有 ASCII 搜索词才按拼音（全拼、首字母）匹配含汉字的字段。
+   */
+  function emojiMatchRank(fields, query) {
+    var q = typeof query === 'string' ? normalizeEmojiQuery(query) : query;
+    if (!q || !q.raw) return 0;
+    var ascii = /^[a-z0-9]+$/.test(q.compact);
+    var best = -1;
+    var consider = function (text, needle) {
+      if (!text || !needle) return;
+      var at = text.indexOf(needle);
+      if (at === -1) return;
+      var rank = text === needle ? 0 : at === 0 ? 1 : 2;
+      if (best === -1 || rank < best) best = rank;
+    };
+    (fields || []).forEach(function (f) {
+      if (f == null || f === '') return;
+      var text = String(f).toLowerCase();
+      consider(text, q.raw);
+      if (ascii) {
+        consider(text.replace(/[\s_-]+/g, ''), q.compact);
+        if (CJK_RE.test(text)) {
+          var py = emojiPinyin(text);
+          consider(py.full.replace(/ /g, ''), q.compact);
+          consider(py.initials.replace(/ /g, ''), q.compact);
+        }
+      }
+    });
+    return best;
+  }
+
+  /*
+   * 过滤并排序 Emoji：entries 为任意对象，fieldsOf(entry) 返回参与匹配的字符串数组。
+   * 按匹配度（相等、前缀、包含）分档，同档内保持原有顺序；搜索词为空时原样返回。
+   */
+  function searchEmojis(entries, query, fieldsOf) {
+    var list = Array.isArray(entries) ? entries : [];
+    var q = normalizeEmojiQuery(query);
+    if (!q.raw) return list.slice();
+    var ranked = [];
+    list.forEach(function (entry, i) {
+      var rank = emojiMatchRank(fieldsOf(entry), q);
+      if (rank !== -1) ranked.push({ entry: entry, rank: rank, i: i });
+    });
+    ranked.sort(function (a, b) { return a.rank - b.rank || a.i - b.i; });
+    return ranked.map(function (r) { return r.entry; });
+  }
+
+  // ---------------------------------------------------------------- Emoji 页：原生 Emoji + 后端 Emoji 包（AKKIA-868）
+  /*
+   * 数据来源（实机诊断确认）：
+   * - 飞书原生 Emoji：原生 Emoji 页签内容组件的 hooks 里有分组数组 [{ type, title: '默认表情', keys: [...],
+   *   emojis: { key: { key, text, imageKey, isDeleted, skinKeys } }, skinKeyToDefaultKey }]（顺序与原生面板一致，
+   *   只含默认肤色），「最常使用」组件的 hooks 里有 { keys, emojis }。只读数组与对象属性，不调用任何函数。
+   *   读不到（原生 Emoji 页签未挂载且本机没有缓存）时退回 SDK：GET_EMOJIS 只读查询返回全量 map（含各肤色变体），去掉已删除与肤色变体后按 map 顺序作为一个分组。
+   * - 图片：native-resource://sdk/image?key=<imageKey>（飞书客户端本机图片通道，实测可加载原图）；
+   *   后端 Emoji 包的图片只用本后端 /api/emoji-media/ 的签名地址，其他地址一律丢弃。
+   * - 插入（实机源码）：原生表情弹层组件实例的 addEmoji(text, key, larkEmojiKey) 调用
+   *   editor.execCommand('emoji', { text, key, larkEmojiKey }) 并把焦点还给输入框，面板不关闭；
+   *   onEmojiClick 会在插入后关闭面板，只作最后的退路。text 与原生一致，为 '[名称]'。
+   */
+  var EMOJI_IMAGE_KEY_RE = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}$/;
+  var EMOJI_TEXT_MAX = 64;
+  var EMOJI_COLUMNS = 8;
+  var EMOJI_RECENT_SHOW = 24;
+  var EMOJI_NATIVE_MAX = 1000;
+  var EMOJI_COMMAND = 'emoji';
+  var NATIVE_EMOJI_SRC_PREFIX = 'native-resource://sdk/image?key=';
+  var GET_EMOJIS_CMD = '4140|im.v1.GetEmojisRequest|im.v1.GetEmojisResponse|1|GET_EMOJIS';
+
+  function emojiText(v) {
+    return typeof v === 'string' ? v.replace(/\s+/g, ' ').trim().slice(0, EMOJI_TEXT_MAX) : '';
+  }
+
+  // 一条原生 Emoji：{ key, text, imageKey }；已删除或字段不合法时返回 null（只读数据属性）
+  function emojiRecord(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    var key = dataProp(raw, 'key');
+    var imageKey = dataProp(raw, 'imageKey');
+    if (dataProp(raw, 'isDeleted') === true) return null;
+    if (typeof key !== 'string' || !EMOJI_KEY_RE.test(key)) return null;
+    if (typeof imageKey !== 'string' || !EMOJI_IMAGE_KEY_RE.test(imageKey) || imageKey.indexOf('..') !== -1) return null;
+    return { key: key, text: emojiText(dataProp(raw, 'text')) || key, imageKey: imageKey };
+  }
+
+  function emojiKeysOf(list, emojis, out, seen) {
+    var n = arrayLength(list);
+    for (var i = 0; i < n && out.length < EMOJI_NATIVE_MAX; i++) {
+      var k = dataProp(list, String(i));
+      if (typeof k !== 'string' || seen[k] || !emojis[k]) continue;
+      seen[k] = true;
+      out.push(k);
+    }
+    return out;
+  }
+
+  function collectEmojiMap(map, into) {
+    if (!map || typeof map !== 'object') return;
+    var keys;
+    try { keys = Object.keys(map).slice(0, EMOJI_NATIVE_MAX * 4); } catch (e) { return; }
+    keys.forEach(function (k) {
+      if (into[k]) return;
+      var r = emojiRecord(dataProp(map, k));
+      if (r && r.key === k) into[k] = r;
+    });
+  }
+
+  /*
+   * 原生面板里的 Emoji 数据 → { groups: [{ title, keys }], emojis: { key: { key, text, imageKey } }, frequent: [keys] }。
+   * groupsRaw 为分组数组（元素含 title、keys、emojis），frequentRaw 为 { keys, emojis }（可为空）。
+   * 分组里的 key 只保留在 emojis 里有有效记录的；没有任何可用分组时返回 null。
+   */
+  function nativeEmojiSet(groupsRaw, frequentRaw) {
+    var emojis = {};
+    var groups = [];
+    var n = Array.isArray(groupsRaw) ? arrayLength(groupsRaw) : 0;
+    for (var i = 0; i < n && i < 50; i++) {
+      var g = dataProp(groupsRaw, String(i));
+      if (!g || typeof g !== 'object') continue;
+      collectEmojiMap(dataProp(g, 'emojis'), emojis);
+    }
+    var seen = {};
+    for (var j = 0; j < n && j < 50; j++) {
+      var grp = dataProp(groupsRaw, String(j));
+      if (!grp || typeof grp !== 'object') continue;
+      var keys = emojiKeysOf(dataProp(grp, 'keys'), emojis, [], seen);
+      if (keys.length) groups.push({ title: emojiText(dataProp(grp, 'title')) || '飞书表情', keys: keys });
+    }
+    if (!groups.length) return null;
+    var frequent = [];
+    if (frequentRaw && typeof frequentRaw === 'object') {
+      collectEmojiMap(dataProp(frequentRaw, 'emojis'), emojis);
+      frequent = emojiKeysOf(dataProp(frequentRaw, 'keys'), emojis, [], {});
+    }
+    return { groups: groups, emojis: emojis, frequent: frequent, source: 'panel' };
+  }
+
+  /*
+   * SDK 退路：GET_EMOJIS 响应（{ data: { emojis: map, version } } 或直接 { emojis }）→ 同 nativeEmojiSet 的结构，
+   * 一个分组。去掉已删除的、作为其他 Emoji 肤色变体出现的（skinKeys）；没有可用条目时返回 null。
+   */
+  function nativeEmojiFromSdk(resp) {
+    var data = resp && typeof resp === 'object' ? dataProp(resp, 'data') : null;
+    var payload = data && typeof data === 'object' ? data : resp;
+    var map = payload && typeof payload === 'object' ? dataProp(payload, 'emojis') : null;
+    if (!map || typeof map !== 'object') return null;
+    var emojis = {};
+    collectEmojiMap(map, emojis);
+    var variants = {};
+    var order;
+    try { order = Object.keys(map); } catch (e) { order = []; }
+    order.forEach(function (k) {
+      var raw = dataProp(map, k);
+      var skins = raw && typeof raw === 'object' ? dataProp(raw, 'skinKeys') : null;
+      var n = Array.isArray(skins) ? arrayLength(skins) : 0;
+      for (var i = 0; i < n; i++) {
+        var s = dataProp(skins, String(i));
+        if (typeof s === 'string' && s !== k) variants[s] = true;
+      }
+    });
+    var keys = order.filter(function (k) { return emojis[k] && !variants[k]; }).slice(0, EMOJI_NATIVE_MAX);
+    if (!keys.length) return null;
+    return { groups: [{ title: '飞书表情', keys: keys }], emojis: emojis, frequent: [], source: 'sdk' };
+  }
+
+  // 本机缓存的原生 Emoji（localStorage）还原：结构不符时返回 null
+  function restoreNativeEmojiSet(raw) {
+    if (!raw || typeof raw !== 'object' || !Array.isArray(raw.groups)) return null;
+    var groupsRaw = raw.groups.map(function (g) {
+      return g && typeof g === 'object' ? { title: g.title, keys: g.keys, emojis: raw.emojis } : null;
+    });
+    var set = nativeEmojiSet(groupsRaw, { keys: raw.frequent, emojis: raw.emojis });
+    if (set) set.source = raw.source === 'sdk' ? 'sdk' : 'panel';
+    return set;
+  }
+
+  /*
+   * 在原生面板宿主 Fiber（当前提交树，path 为从树根到它的路径）附近找 Emoji 数据与插入入口：
+   * - 沿 path 向上（至多 60 层）找类组件实例自身的 addEmoji 函数（原生表情弹层组件），同时记下它的 props.editor
+   *   （带 execCommand）与 onEmojiClick；
+   * - 在子树里（限定节点数）找分组数组与「最常使用」数据。
+   * 返回 { groups, frequent, inserter: { addEmoji, editor, onEmojiClick, owner } }，找不到的为 null。只读属性。
+   */
+  function findNativeEmojiData(hostFiber, options) {
+    var out = { groups: null, frequent: null, inserter: null };
+    if (!hostFiber) return out;
+    var o = options || {};
+    var path = Array.isArray(o.path) ? o.path : [hostFiber];
+    for (var p = path.length - 1, k = 0; p >= 0 && k < 60 && !out.inserter; p--, k++) {
+      var f = path[p];
+      var inst = f && f.tag === 1 ? f.stateNode : null;
+      if (!inst || typeof inst !== 'object') continue;
+      var add = dataProp(inst, 'addEmoji');
+      if (typeof add !== 'function') continue;
+      var props = dataProp(inst, 'props');
+      var editor = props && typeof props === 'object' ? dataProp(props, 'editor') : null;
+      var click = props && typeof props === 'object' ? dataProp(props, 'onEmojiClick') : null;
+      out.inserter = {
+        owner: inst, addEmoji: add,
+        editor: editor && typeof editor === 'object' && typeof dataProp(editor, 'execCommand') === 'function' ? editor : null,
+        onEmojiClick: typeof click === 'function' ? click : typeof dataProp(inst, 'handleEmojiClick') === 'function' ?
+          dataProp(inst, 'handleEmojiClick') : null,
+      };
+    }
+    var limit = o.subtree || NATIVE_DATA_SUBTREE;
+    var stack = hostFiber.child ? [hostFiber.child] : [];
+    for (var n = 0; stack.length && n < limit && !(out.groups && out.frequent); n++) {
+      var node = stack.pop();
+      var holders;
+      try { holders = nativeDataHolders(node); } catch (e) { holders = []; }
+      for (var i = 0; i < holders.length; i++) {
+        var h = holders[i];
+        if (!h || typeof h !== 'object') continue;
+        if (Array.isArray(h)) {
+          var first = dataProp(h, '0');
+          if (!out.groups && first && typeof first === 'object' && typeof dataProp(first, 'title') === 'string' &&
+            Array.isArray(dataProp(first, 'keys')) && dataProp(first, 'emojis') && typeof dataProp(first, 'emojis') === 'object') {
+            out.groups = h;
+          }
+        } else if (!out.frequent && dataProp(h, 'title') === undefined && Array.isArray(dataProp(h, 'keys')) &&
+          dataProp(h, 'emojis') && typeof dataProp(h, 'emojis') === 'object') {
+          out.frequent = h;
+        }
+      }
+      if (node.sibling) stack.push(node.sibling);
+      if (node.child) stack.push(node.child);
+    }
+    return out;
+  }
+
+  function nativeEmojiSrc(imageKey) {
+    return typeof imageKey === 'string' && EMOJI_IMAGE_KEY_RE.test(imageKey) && imageKey.indexOf('..') === -1
+      ? NATIVE_EMOJI_SRC_PREFIX + encodeURIComponent(imageKey) : '';
+  }
+
+  // 后端下发的图片地址：只接受本后端 /api/emoji-media/<数字> 的签名地址
+  function emojiMediaUrl(url, server) {
+    var base = normalizeServer(server);
+    if (!base || typeof url !== 'string' || url.length > 1024) return '';
+    var prefix = base + '/api/emoji-media/';
+    if (url.indexOf(prefix) !== 0) return '';
+    return /^\d{1,18}\?[A-Za-z0-9=&%._-]*$/.test(url.slice(prefix.length)) ? url : '';
+  }
+
+  /*
+   * 解析 /api/sync/emoji-packs 响应 → [{ id, name, groups: { id: name }, items: [{ key, text, group, src }] }]；
+   * 非法条目（key 不合法、图片地址不是本后端签名地址）跳过，没有条目的包不保留。结构不符时返回 null。
+   */
+  function parseEmojiPacks(json, server) {
+    if (!json || typeof json !== 'object' || !Array.isArray(json.packs)) return null;
+    var out = [];
+    json.packs.slice(0, 200).forEach(function (p) {
+      if (!p || typeof p !== 'object' || typeof p.id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(p.id)) return;
+      var groups = {};
+      (Array.isArray(p.groups) ? p.groups : []).forEach(function (g) {
+        if (g && typeof g.id === 'string') groups[g.id] = emojiText(g.name) || g.id;
+      });
+      var seen = {};
+      var items = [];
+      (Array.isArray(p.items) ? p.items : []).slice(0, 5000).forEach(function (it) {
+        if (!it || typeof it.key !== 'string' || !EMOJI_KEY_RE.test(it.key) || seen[it.key]) return;
+        var src = emojiMediaUrl(it.url, server);
+        if (!src) return;
+        seen[it.key] = true;
+        items.push({ key: it.key, text: emojiText(it.label) || it.key, group: typeof it.group === 'string' ? it.group : '', src: src });
+      });
+      if (items.length) out.push({ id: p.id, name: emojiText(p.name) || p.id, groups: groups, items: items });
+    });
+    return out;
+  }
+
+  function emojiEntry(key, text, src, source, packName) {
+    return { id: key, key: key, text: text, src: src, source: source, packName: packName || '' };
+  }
+
+  // 按 key 查找一个 Emoji 的显示信息：先原生，再各后端包（同一 key 以先出现者为准）
+  function emojiIndex(native, packs) {
+    var index = {};
+    if (native && native.emojis) {
+      Object.keys(native.emojis).forEach(function (k) {
+        var r = native.emojis[k];
+        var src = nativeEmojiSrc(r.imageKey);
+        if (src) index[k] = emojiEntry(k, r.text, src, 'native');
+      });
+    }
+    (packs || []).forEach(function (p) {
+      p.items.forEach(function (it) { if (!index[it.key]) index[it.key] = emojiEntry(it.key, it.text, it.src, 'pack', p.name); });
+    });
+    return index;
+  }
+
+  /*
+   * Emoji 页的滚动流分区（与「表情」页同一套布局）：最近使用 → 原生各分组 → 各后端 Emoji 包。
+   * input：{ recent: [key], native: nativeEmojiSet 的结果, packs: parseEmojiPacks 的结果, query }。
+   * 有搜索词时只返回一个搜索结果分区（原生与后端包一起按中文名、key、全拼与首字母匹配，同一 key 只出现一次）。
+   */
+  function buildEmojiSections(input) {
+    var inp = input || {};
+    var native = inp.native || null;
+    var packs = inp.packs || [];
+    var index = emojiIndex(native, packs);
+    if (String(inp.query || '').trim()) {
+      var all = [];
+      var seen = {};
+      var push = function (e) { if (e && !seen[e.key]) { seen[e.key] = true; all.push(e); } };
+      if (native) native.groups.forEach(function (g) { g.keys.forEach(function (k) { push(index[k]); }); });
+      packs.forEach(function (p) {
+        p.items.forEach(function (it) { push(emojiEntry(it.key, it.text, it.src, 'pack', p.name)); });
+      });
+      return [{
+        key: 'e-search', kind: 'emoji-search', title: '搜索结果',
+        entries: searchEmojis(all, inp.query, function (e) { return [e.text, e.key]; }),
+      }];
+    }
+    var recent = [];
+    (inp.recent || []).forEach(function (k) { if (index[k] && recent.length < EMOJI_RECENT_SHOW) recent.push(index[k]); });
+    var sections = [{ key: 'e-recent', kind: 'emoji-recent', title: '最近使用', icon: '🕘', entries: recent }];
+    if (native) {
+      native.groups.forEach(function (g, i) {
+        var entries = g.keys.map(function (k) { return index[k]; }).filter(Boolean);
+        sections.push({ key: 'e-native:' + i, kind: 'emoji-native', title: g.title, count: entries.length, entries: entries });
+      });
+    } else {
+      sections.push({ key: 'e-native:none', kind: 'emoji-native', title: '飞书表情', count: 0, entries: [], unavailable: true });
+    }
+    packs.forEach(function (p) {
+      var entries = p.items.map(function (it) { return emojiEntry(it.key, it.text, it.src, 'pack', p.name); });
+      sections.push({ key: 'e-pack:' + p.id, kind: 'emoji-pack', title: p.name, count: entries.length, cover: entries[0].src, entries: entries });
+    });
+    return sections;
+  }
+
+  /*
+   * 插入一个 Emoji 到输入框：依次尝试 addEmoji（原生插入、面板不关闭）、editor.execCommand('emoji', …)、
+   * onEmojiClick（会关闭面板）。inserter 见 findNativeEmojiData。成功返回所用入口名，全部失败返回 ''。
+   * 入口返回 false 或抛错视为失败，继续下一个。
+   */
+  function insertEmoji(inserter, emoji) {
+    if (!inserter || !emoji || !EMOJI_KEY_RE.test(String(emoji.key || ''))) return '';
+    var text = '[' + (emojiText(emoji.text) || emoji.key) + ']';
+    var key = emoji.key;
+    var attempts = [
+      ['addEmoji', function () { return inserter.addEmoji.call(inserter.owner, text, key, key); }, inserter.addEmoji],
+      ['execCommand', function () {
+        return inserter.editor.execCommand(EMOJI_COMMAND, { text: text, key: key, larkEmojiKey: key });
+      }, inserter.editor],
+      ['onEmojiClick', function () {
+        return inserter.onEmojiClick.call(inserter.owner, { stopPropagation: function () {}, preventDefault: function () {} }, text, key, key);
+      }, inserter.onEmojiClick],
+    ];
+    for (var i = 0; i < attempts.length; i++) {
+      if (!attempts[i][2]) continue;
+      try {
+        if (attempts[i][1]() !== false) return attempts[i][0];
+      } catch (e) { /* 试下一个入口 */ }
+    }
+    return '';
   }
 
   function recentId(packId, itemId) {
@@ -846,6 +1307,32 @@ var SHL = (function () {
     return s.indexOf(NATIVE_PREFIX) === 0 && isValidKey(s.slice(NATIVE_PREFIX.length));
   }
 
+  /*
+   * 最近使用的记录编解码：贴纸（默认）与 Emoji 共用同一套本机缓存、待上传队列、账号归属与同步控制器，
+   * 只在记录格式与同步地址上不同。Emoji 记录就是飞书 Emoji key（字符串），同步到 /api/sync/recent-emoji，
+   * 与贴纸最近使用分开存储（后端也是两张表）。
+   */
+  var EMOJI_KEY_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  var STICKER_RECENT_CODEC = {
+    record: function (entry) { return recentRecord(entry); },
+    validId: function (id) { return validRecentId(id); },
+    parseItem: function (x, id) {
+      return id.indexOf(NATIVE_PREFIX) === 0
+        ? recentRecord({ key: x.key, width: x.width, height: x.height, preview: x.preview })
+        : recentRecord(id);
+    },
+    url: function (server) { return recentSyncUrl(server); },
+  };
+  var EMOJI_RECENT_CODEC = {
+    record: function (entry) { return typeof entry === 'string' && EMOJI_KEY_RE.test(entry) ? { id: entry, entry: entry } : null; },
+    validId: function (id) { return typeof id === 'string' && EMOJI_KEY_RE.test(id); },
+    parseItem: function (x, id) { return EMOJI_RECENT_CODEC.record(id); },
+    url: function (server) {
+      var base = normalizeServer(server);
+      return base ? base + '/api/sync/recent-emoji' : '';
+    },
+  };
+
   // 规范化一条记录为 { id, entry }；无法识别时返回 null
   function recentRecord(entry) {
     if (typeof entry === 'string') return HUB_RECENT_ID_RE.test(entry) ? { id: entry, entry: entry } : null;
@@ -871,12 +1358,13 @@ var SHL = (function () {
   }
 
   // 读取本机缓存：兼容旧结构 { fp, list }（只存在本机），旧记录转为待上传的使用操作（归属旧凭据）
-  function migrateRecentStore(raw) {
+  function migrateRecentStore(raw, codec) {
+    var cd = codec || STICKER_RECENT_CODEC;
     var store = emptyRecentStore();
     if (raw && typeof raw === 'object' && raw.v === RECENT_STORE_VERSION) {
       store.listOwner = typeof raw.listOwner === 'string' ? raw.listOwner : '';
       (Array.isArray(raw.list) ? raw.list : []).forEach(function (x) {
-        var r = x && recentRecord(x.entry);
+        var r = x && cd.record(x.entry);
         var at = x && validAt(x.at);
         if (r && at) store.list.push({ id: r.id, entry: r.entry, at: at });
       });
@@ -889,9 +1377,9 @@ var SHL = (function () {
       (Array.isArray(raw.pending) ? raw.pending : []).forEach(function (x) {
         if (!x || !validOwner(x.owner) || !validAt(x.at)) return;
         if (x.op === 'use') {
-          var r = recentRecord(x.entry);
+          var r = cd.record(x.entry);
           if (r) store.pending.push({ op: 'use', id: r.id, entry: r.entry, at: validAt(x.at), owner: x.owner });
-        } else if (x.op === 'remove' && validRecentId(x.id)) {
+        } else if (x.op === 'remove' && cd.validId(x.id)) {
           store.pending.push({ op: 'remove', id: x.id, entry: null, at: validAt(x.at), owner: x.owner });
         } else if (x.op === 'pack' && validPackUseId(x.id)) {
           store.pending.push({ op: 'pack', id: x.id, entry: null, at: validAt(x.at), owner: x.owner });
@@ -901,7 +1389,8 @@ var SHL = (function () {
       store.packs = mergePackUses([raw.packs]);
       return store;
     }
-    if (raw && typeof raw === 'object' && typeof raw.fp === 'string' && raw.fp && Array.isArray(raw.list)) {
+    if (cd === STICKER_RECENT_CODEC && raw && typeof raw === 'object' && typeof raw.fp === 'string' && raw.fp &&
+      Array.isArray(raw.list)) {
       var n = 0;
       raw.list.forEach(function (entry) {
         var r = recentRecord(entry);
@@ -992,17 +1481,19 @@ var SHL = (function () {
   // 记录一次本机操作：op 为 { op: 'use', entry }、{ op: 'remove', id } 或 { op: 'pack', id }（贴纸包最近发送）；
   // 返回新的缓存（不修改入参）。
   // 时间戳严格递增，保证同一毫秒内的多次操作仍按先后排序。
-  function recordRecentOp(store, op, fp, nowMs) {
+  function recordRecentOp(store, op, fp, nowMs, codec) {
+    var cd = codec || STICKER_RECENT_CODEC;
     if (!fp || !op) return store;
     var base = store && store.v === RECENT_STORE_VERSION ? store : emptyRecentStore();
     var id;
     var entry = null;
     if (op.op === 'use') {
-      var r = recentRecord(op.entry);
+      var r = cd.record(op.entry);
       if (!r) return base;
       id = r.id;
       entry = r.entry;
-    } else if ((op.op === 'remove' && validRecentId(op.id)) || (op.op === 'pack' && validPackUseId(op.id))) {
+    } else if ((op.op === 'remove' && cd.validId(op.id)) ||
+      (op.op === 'pack' && cd === STICKER_RECENT_CODEC && validPackUseId(op.id))) {
       id = op.id;
     } else {
       return base;
@@ -1079,7 +1570,8 @@ var SHL = (function () {
   }
 
   // 解析后端返回的列表；结构不符时返回 null（按同步失败处理，不改本机缓存）
-  function parseRecentResponse(json) {
+  function parseRecentResponse(json, codec) {
+    var cd = codec || STICKER_RECENT_CODEC;
     if (!json || typeof json !== 'object' || !Array.isArray(json.items)) return null;
     var account = json.account == null ? '' : String(json.account);
     if (!account) return null;
@@ -1088,9 +1580,7 @@ var SHL = (function () {
       if (!x || typeof x !== 'object') return;
       var at = validAt(x.used_at);
       var id = typeof x.id === 'string' ? x.id : '';
-      var r = id.indexOf(NATIVE_PREFIX) === 0
-        ? recentRecord({ key: x.key, width: x.width, height: x.height, preview: x.preview })
-        : recentRecord(id);
+      var r = id ? cd.parseItem(x, id) : null;
       if (r && at && r.id === id) list.push({ id: r.id, entry: r.entry, at: at });
     });
     // packs：贴纸包最近发送时间；旧版本后端没有这个字段时为 null（本机降级保存）
@@ -1160,6 +1650,7 @@ var SHL = (function () {
    * 两者都返回 Promise，结果为 'ok' / 'failed' / 'skipped' / 'queued'。
    */
   function createRecentSync(deps) {
+    var codec = deps.codec || STICKER_RECENT_CODEC;
     var st = { inflight: false, again: false, seq: 0, lastAttemptAt: 0, lastOkAt: 0, error: '', unsupportedFp: '' };
 
     function post(ctx, ops) {
@@ -1175,7 +1666,7 @@ var SHL = (function () {
         init.body = JSON.stringify(recentRequestBody(ops));
       }
       var request;
-      try { request = Promise.resolve(deps.fetch(recentSyncUrl(ctx.server), init)); } catch (e) { request = Promise.reject(e); }
+      try { request = Promise.resolve(deps.fetch(codec.url(ctx.server), init)); } catch (e) { request = Promise.reject(e); }
       return request.then(function (resp) {
         if (resp.status === 404) {
           st.unsupportedFp = ctx.fp;
@@ -1184,14 +1675,14 @@ var SHL = (function () {
         if (!resp.ok) throw new Error('HTTP ' + resp.status);
         return resp.json();
       }).then(function (json) {
-        var parsed = parseRecentResponse(json);
+        var parsed = parseRecentResponse(json, codec);
         if (!parsed) throw new Error('响应格式不符');
         return parsed;
       });
     }
 
     function usable(ctx) {
-      return Boolean(ctx && ctx.fp && ctx.token && recentSyncUrl(ctx.server) && st.unsupportedFp !== ctx.fp);
+      return Boolean(ctx && ctx.fp && ctx.token && codec.url(ctx.server) && st.unsupportedFp !== ctx.fp);
     }
 
     function sync(round) {
@@ -4747,6 +5238,7 @@ var SHL = (function () {
       'white-space:pre-wrap;color:var(--text-caption,#646a73);font-size:12px}',
       '.shl-overlay .shl-cell{padding:4px;position:relative;min-width:0;min-height:0}',
       '.shl-overlay .shl-cell img{width:100%;height:100%;object-fit:contain}',
+      '.shl-overlay .shl-cell.shl-emoji{padding:6px}',
       '.shl-overlay .shl-add{font-size:24px;color:var(--text-caption,#646a73);',
       'box-shadow:inset 0 0 0 1px var(--line-border-card,rgba(31,35,41,.15))}',
       '.shl-overlay .shl-cell .shl-ph{display:flex;flex-direction:column;align-items:center;justify-content:center;',
@@ -5369,6 +5861,23 @@ var SHL = (function () {
     packsForConfig: packsForConfig,
     shouldApplySync: shouldApplySync,
     searchItems: searchItems,
+    emojiPinyin: emojiPinyin,
+    normalizeEmojiQuery: normalizeEmojiQuery,
+    emojiMatchRank: emojiMatchRank,
+    searchEmojis: searchEmojis,
+    EMOJI_COLUMNS: EMOJI_COLUMNS,
+    EMOJI_RECENT_CODEC: EMOJI_RECENT_CODEC,
+    GET_EMOJIS_CMD: GET_EMOJIS_CMD,
+    emojiRecord: emojiRecord,
+    nativeEmojiSet: nativeEmojiSet,
+    nativeEmojiFromSdk: nativeEmojiFromSdk,
+    restoreNativeEmojiSet: restoreNativeEmojiSet,
+    findNativeEmojiData: findNativeEmojiData,
+    nativeEmojiSrc: nativeEmojiSrc,
+    emojiMediaUrl: emojiMediaUrl,
+    parseEmojiPacks: parseEmojiPacks,
+    buildEmojiSections: buildEmojiSections,
+    insertEmoji: insertEmoji,
     recentId: recentId,
     recentEntryId: recentEntryId,
     nativeRecent: nativeRecent,
@@ -5497,13 +6006,25 @@ function stickerhubLarkBoot(win, doc, config) {
   var LS_EMOJI_ICON = 'stickerhub_lark_emoji_icon';
   var EDITOR_SEL = '.lark__editor--chat .editor-kit-container, .editor-kit-container[contenteditable="true"]';
   var LS_PANEL_TAB = 'stickerhub_lark_panel_tab';
+  // Emoji 页：原生 Emoji 的本机缓存（下次打开在原生页签挂载前即可显示）、后端 Emoji 包缓存、Emoji 最近使用
+  var LS_EMOJI_NATIVE = 'stickerhub_lark_emoji_native';
+  var LS_EMOJI_PACKS = 'stickerhub_lark_emoji_packs';
+  var LS_EMOJI_RECENT = 'stickerhub_lark_emoji_recent';
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var POLL_MS = 400;
 
   var state = {
     overlayOpen: false, // StickerHub 内容层是否覆盖在原生内容区上
     view: 'grid', // grid | settings
-    panelTab: SHL.panelTabOf(load(LS_PANEL_TAB, 'stickers')), // 顶栏页签：stickers（表情）| emoji（飞书原生小黄脸）
+    panelTab: SHL.panelTabOf(load(LS_PANEL_TAB, 'stickers')), // 顶栏页签：stickers（表情）| emoji（Emoji 页）
+    // Emoji 页数据：native 原生 Emoji（见 SHL.nativeEmojiSet）、packs 后端 Emoji 包、inserter 原生插入入口
+    emoji: {
+      native: SHL.restoreNativeEmojiSet(load(LS_EMOJI_NATIVE, null)), nativeSig: '',
+      packs: [], packsFp: '', packsAt: 0, packsLoading: false, inserter: null, sdkTried: false, scanAt: 0,
+    },
+    emojiRecentStore: SHL.migrateRecentStore(load(LS_EMOJI_RECENT, null), SHL.EMOJI_RECENT_CODEC),
+    emojiRecentSnapshot: null, // 本次打开 Emoji 页时的最近使用：连续点选时不重排，下次打开生效
+    emojiUsedThisOpen: false,
     query: '',
     section: 'recent', // 滚动流当前所在分区（底栏高亮）
     // 原生面板上读到的 ❤️ 收藏与原生贴纸包（raw 为原始数组，用于判断是否变化）
@@ -5892,8 +6413,9 @@ function stickerhubLarkBoot(win, doc, config) {
     harvest.host = null;
     cellLog = {};
     resetScroll();
-    // 记住的页签：表情页签直接盖住原生面板（原生面板保持挂载，❤️ 收藏与原生包从它读取）
-    state.overlayOpen = state.panelTab === 'stickers';
+    // 两个页签都盖住原生面板（原生面板保持挂载，❤️ 收藏、原生包与原生 Emoji 从它读取）
+    state.overlayOpen = true;
+    if (state.panelTab === 'emoji') enterEmojiTab();
     learnEmojiButton();
     render();
     // 飞书定位库可能在弹窗长高后重新定位，稍后再校正几次
@@ -5910,6 +6432,8 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function dropAttachment() {
     cancelFavAdd();
+    state.emoji.inserter = null;
+    state.emojiUsedThisOpen = false;
     closeMenu();
     closeConfirm();
     SHL.detachFromPanel(root.att);
@@ -5936,7 +6460,12 @@ function stickerhubLarkBoot(win, doc, config) {
       root.scroller = found.scroller;
       settle();
       // 飞书收藏 / 原生贴纸包有变化（例如在原生面板里添加或删除了收藏）时重画滚动流
-      if (refreshNativeData() && state.overlayOpen && state.view === 'grid') renderContent();
+      var nativeChanged = refreshNativeData();
+      if (state.overlayOpen && state.panelTab === 'emoji' && state.view === 'grid') {
+        if (refreshNativeEmoji(false)) renderContent();
+      } else if (nativeChanged && state.overlayOpen && state.view === 'grid') {
+        renderContent();
+      }
       harvestNativeImages();
     }
     // 原生表情面板打开时预先解析一次绑定输入框的发送入口
@@ -5952,18 +6481,190 @@ function stickerhubLarkBoot(win, doc, config) {
 
   // ---------------------------------------------------------------- 顶栏页签与飞书原生面板
 
-  // 点顶栏页签：记住选择；Emoji 切回飞书原生小黄脸，表情显示 StickerHub 统一面板
+  // 点顶栏页签：记住选择；Emoji 显示 Emoji 页（原生 Emoji + 后端 Emoji 包），表情显示 StickerHub 统一面板
   function choosePanelTab(tab) {
     state.panelTab = SHL.panelTabOf(tab);
     if (state.panelTab === 'emoji') cancelFavAdd();
     save(LS_PANEL_TAB, state.panelTab);
-    if (state.panelTab === 'emoji') {
-      setOverlay(false);
-      clickNativeTab(SHL.NATIVE_TAB_EMOJI);
+    state.view = 'grid';
+    state.query = '';
+    if (state.panelTab === 'emoji') enterEmojiTab();
+    resetScroll();
+    setOverlay(true);
+  }
+
+  // ---------------------------------------------------------------- Emoji 页（AKKIA-868）
+
+  // 进入 Emoji 页：原生面板在覆盖层下切到小黄脸页签（原生 Emoji 分组数据随该页签挂载），读取数据并同步
+  function enterEmojiTab() {
+    state.emojiRecentSnapshot = emojiRecentList();
+    clickNativeTab(SHL.NATIVE_TAB_EMOJI);
+    refreshNativeEmoji(true);
+    // 原生页签切换后下一帧才挂载
+    fx.timeout(function () { if (refreshNativeEmoji(true) && state.panelTab === 'emoji') renderContent(); }, 150);
+    loadEmojiPacks(false);
+    maybeSyncEmojiRecent();
+  }
+
+  /*
+   * 从原生面板读取原生 Emoji 与插入入口（见 SHL.findNativeEmojiData）。读到分组时更新并缓存到本机；
+   * 原生页签没挂载且本机没有缓存时，本次会话退回 SDK 查询一次（GET_EMOJIS，只读）。
+   * force 为假时最多每 2 秒扫描一次。内容有变化时返回 true。
+   */
+  function refreshNativeEmoji(force) {
+    var now = Date.now();
+    if (!force && now - state.emoji.scanAt < 2000) return false;
+    state.emoji.scanAt = now;
+    var found = { groups: null, frequent: null, inserter: null };
+    try { if (state.nativeHost) found = SHL.findNativeEmojiData(state.nativeHost, { path: state.nativePath }); } catch (e) { /* 保持空 */ }
+    if (found.inserter) state.emoji.inserter = found.inserter;
+    var changed = false;
+    var set = found.groups ? SHL.nativeEmojiSet(found.groups, found.frequent) : null;
+    if (set) {
+      var sig = JSON.stringify([set.groups, set.emojis]);
+      if (sig !== state.emoji.nativeSig) {
+        changed = state.emoji.native === null || JSON.stringify([state.emoji.native.groups, state.emoji.native.emojis]) !== sig;
+        state.emoji.nativeSig = sig;
+        state.emoji.native = set;
+        save(LS_EMOJI_NATIVE, set);
+      }
+    } else if (!state.emoji.native && !state.emoji.sdkTried) {
+      loadNativeEmojiFromSdk();
+    }
+    return changed;
+  }
+
+  function loadNativeEmojiFromSdk() {
+    var call = sdkUploader();
+    state.emoji.sdkTried = true;
+    if (!call) return;
+    var pending;
+    try {
+      pending = Promise.resolve(call(SHL.GET_EMOJIS_CMD, { triggerKeys: [] }, { parentContextId: '', collectTrace: false }));
+    } catch (e) { return; }
+    pending.then(function (resp) {
+      var set = SHL.nativeEmojiFromSdk(resp);
+      if (!set || fx.isDisposed() || (state.emoji.native && state.emoji.native.source === 'panel')) return;
+      state.emoji.native = set;
+      save(LS_EMOJI_NATIVE, set);
+      if (state.overlayOpen && state.panelTab === 'emoji' && state.view === 'grid') renderContent();
+    }, function () { /* 读不到时 Emoji 页只显示后端 Emoji 包与提示 */ });
+  }
+
+  var EMOJI_PACKS_TTL_MS = 30 * 60 * 1000;
+
+  // 后端 Emoji 包：按凭据缓存，30 分钟内不重复请求（签名图片地址至少 6 小时有效）；后端未升级（404）时为空
+  function loadEmojiPacks(force) {
+    var fp = currentFp();
+    var server = SHL.normalizeServer(state.settings.server);
+    var token = String(state.settings.token || '').trim();
+    var em = state.emoji;
+    if (!fp || !server || !token) { em.packs = []; em.packsFp = ''; return; }
+    if (em.packsFp !== fp) {
+      var cached = load(LS_EMOJI_PACKS, null);
+      var parsed = cached && cached.fp === fp ? SHL.parseEmojiPacks(cached.json, server) : null;
+      em.packs = parsed || [];
+      em.packsAt = parsed ? Number(cached.at) || 0 : 0;
+      em.packsFp = fp;
+    }
+    if (em.packsLoading || (!force && Date.now() - em.packsAt < EMOJI_PACKS_TTL_MS)) return;
+    em.packsLoading = true;
+    var request;
+    try {
+      request = Promise.resolve(fx.fetch(server + '/api/sync/emoji-packs', {
+        headers: { Authorization: 'Bearer ' + token }, credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
+      }));
+    } catch (e) { request = Promise.reject(e); }
+    request.then(function (resp) {
+      if (resp.status === 404) return { packs: [] };
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (json) {
+      em.packsLoading = false;
+      var packsNow = SHL.parseEmojiPacks(json, server);
+      if (!packsNow || currentFp() !== fp || fx.isDisposed()) return;
+      em.packs = packsNow;
+      em.packsAt = Date.now();
+      save(LS_EMOJI_PACKS, { fp: fp, at: em.packsAt, json: json });
+      if (state.overlayOpen && state.panelTab === 'emoji' && state.view === 'grid') renderContent();
+    }, function () { em.packsLoading = false; });
+  }
+
+  function emojiRecentList() {
+    return SHL.recentView(state.emojiRecentStore, currentFp());
+  }
+
+  var emojiRecentTimer = null;
+  var emojiRecentSync = SHL.createRecentSync({
+    codec: SHL.EMOJI_RECENT_CODEC,
+    fetch: function (url, init) { return fx.fetch(url, init); },
+    now: function () { return Date.now(); },
+    context: function () {
+      return { server: SHL.normalizeServer(state.settings.server), fp: currentFp(), token: String(state.settings.token || '').trim() };
+    },
+    getStore: function () { return state.emojiRecentStore; },
+    setStore: function (store) {
+      state.emojiRecentStore = store;
+      save(LS_EMOJI_RECENT, store);
+    },
+    onApplied: function () {
+      // 其他设备的最近使用：本次还没有点选过时才刷新（连续点选时不重排）
+      if (!state.emojiUsedThisOpen) state.emojiRecentSnapshot = emojiRecentList();
+      if (state.overlayOpen && state.panelTab === 'emoji' && state.view === 'grid') renderContent();
+    },
+  });
+
+  function maybeSyncEmojiRecent() {
+    if (Date.now() - emojiRecentSync.state().lastAttemptAt < RECENT_PULL_INTERVAL_MS) return;
+    emojiRecentSync.sync();
+  }
+
+  // 记一次 Emoji 使用：立即写入本机（未登录或后端不可达时只存本机），稍后合并上传
+  function recordEmojiRecent(key) {
+    state.emojiRecentStore = SHL.recordRecentOp(state.emojiRecentStore, { op: 'use', entry: key }, currentFp(), Date.now(),
+      SHL.EMOJI_RECENT_CODEC);
+    save(LS_EMOJI_RECENT, state.emojiRecentStore);
+    state.emojiUsedThisOpen = true;
+    fx.clear(emojiRecentTimer);
+    emojiRecentTimer = fx.timeout(function () { emojiRecentTimer = null; emojiRecentSync.sync(); }, RECENT_PUSH_DELAY_MS);
+  }
+
+  /*
+   * 点选 Emoji：插入输入框（不发送，面板保持打开，可以连续点），见 SHL.insertEmoji 的回退顺序。
+   * 全部入口都不可用时提示，并切回飞书原生 Emoji 页由用户在原生面板里点选。
+   */
+  function useEmoji(e) {
+    var how = SHL.insertEmoji(state.emoji.inserter, e);
+    if (!how) {
+      refreshNativeData();
+      refreshNativeEmoji(true);
+      how = SHL.insertEmoji(state.emoji.inserter, e);
+    }
+    if (how) {
+      recordEmojiRecent(e.key);
       return;
     }
-    state.view = 'grid';
-    setOverlay(true);
+    toast('没能把 Emoji 插入输入框，已切回飞书原生 Emoji 页', 3500);
+    showNativeEmoji();
+  }
+
+  // 露出飞书原生 Emoji 页（收起覆盖层并切到原生小黄脸页签）；点顶栏任一页签回到 StickerHub 面板
+  function showNativeEmoji() {
+    setOverlay(false);
+    clickNativeTab(SHL.NATIVE_TAB_EMOJI);
+  }
+
+  function emojiImg(src, alt) {
+    var node = el('img', { alt: alt || '', loading: 'lazy', decoding: 'async', referrerpolicy: 'no-referrer', draggable: 'false' });
+    node.src = src;
+    return node;
+  }
+
+  function emojiCellNode(e) {
+    return el('button', {
+      class: 'shl-cell shl-emoji', title: e.text + (e.packName ? ' · ' + e.packName : ''),
+      onclick: function () { useEmoji(e); },
+    }, [emojiImg(e.src, e.text)]);
   }
 
   // 点原生底栏的某个页签（0 小黄脸、1 ❤️ 收藏）；找不到时返回 false
@@ -6154,11 +6855,13 @@ function stickerhubLarkBoot(win, doc, config) {
     var raw = { favorites: null, sets: null };
     if (root.att) {
       state.nativeHost = null;
+      state.nativePath = null;
     try {
       var tree = SHL.currentRootOf(SHL.nearestFiber(root.att.root));
       var path = tree ? SHL.hostPathOf(tree, root.att.root) : null;
       if (path && path.length) {
         state.nativeHost = path[path.length - 1];
+        state.nativePath = path;
         raw = SHL.findNativeStickerData(state.nativeHost, { path: path });
       }
     } catch (e) { raw = { favorites: null, sets: null }; }
@@ -6641,7 +7344,8 @@ function stickerhubLarkBoot(win, doc, config) {
       diagBusy: diag.busy || diag.countdown > 0 || up.busy,
       loginBusy: phase === 'starting' || phase === 'waiting',
       // 最近使用有待上传或正在同步的操作：等上传完成再切换
-      recentBusy: recentTimer !== null || recentSync.state().inflight || Object.keys(recentFlushes).length > 0,
+      recentBusy: recentTimer !== null || recentSync.state().inflight || Object.keys(recentFlushes).length > 0 ||
+        emojiRecentTimer !== null || emojiRecentSync.state().inflight,
     });
   }
 
@@ -7361,6 +8065,7 @@ function stickerhubLarkBoot(win, doc, config) {
     if (!state.overlayOpen) return;
     var grid = state.view === 'grid';
     root.search.className = 'shl-search' + (grid ? ' open' : '');
+    root.searchInput.placeholder = state.panelTab === 'emoji' ? '搜索 Emoji（中文名、拼音或英文）' : '搜索 StickerHub 贴纸（emoji 或包名）';
     if (root.searchInput.value !== state.query) root.searchInput.value = state.query;
     renderContent();
   }
@@ -7375,11 +8080,11 @@ function stickerhubLarkBoot(win, doc, config) {
     if (msg) root.banner.appendChild(el('div', { class: 'shl-msg', text: msg }));
   }
 
-  // 顶栏：当前显示的是 StickerHub 面板时「表情」高亮，否则「Emoji」高亮；有新版本时「表情」带红点
+  // 顶栏：当前页签高亮（覆盖层关闭、露出原生面板时「Emoji」高亮）；有新版本时「表情」带红点
   function renderTop() {
-    var on = state.overlayOpen;
-    root.modeStickers.className = 'shl-mode' + (on ? ' active' : '') + (pendingUpdate() ? ' shl-dot' : '');
-    root.modeEmoji.className = 'shl-mode' + (on ? '' : ' active');
+    var stickers = state.overlayOpen && state.panelTab === 'stickers';
+    root.modeStickers.className = 'shl-mode' + (stickers ? ' active' : '') + (pendingUpdate() ? ' shl-dot' : '');
+    root.modeEmoji.className = 'shl-mode' + (stickers ? '' : ' active');
   }
 
   function toggleSettings() {
@@ -7401,6 +8106,11 @@ function stickerhubLarkBoot(win, doc, config) {
   function packUsage() { return SHL.packUseView(state.recentStore, currentFp()); }
 
   function currentSections(query) {
+    if (state.panelTab === 'emoji') {
+      return SHL.buildEmojiSections({
+        recent: state.emojiRecentSnapshot || emojiRecentList(), native: state.emoji.native, packs: state.emoji.packs, query: query,
+      });
+    }
     var nat = state.native;
     var live = [nat.favorites].concat(nat.sets.map(function (s) { return s.entries; }));
     return SHL.buildSections({
@@ -7415,7 +8125,8 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function resetScroll() {
     if (root.content) root.content.scrollTop = 0;
-    state.section = state.query ? 'search' : 'recent';
+    var emoji = state.panelTab === 'emoji';
+    state.section = state.query ? (emoji ? 'e-search' : 'search') : (emoji ? 'e-recent' : 'recent');
   }
 
   function statusMessage() {
@@ -7442,8 +8153,9 @@ function stickerhubLarkBoot(win, doc, config) {
     }
     flow.sections = currentSections(state.query);
     var width = content.clientWidth || (SHL.rectOf(root.overlay) || {}).w || 420;
-    var cellSize = Math.max(40, Math.floor((width - CELL_GAP_PX) / SHL.GRID_COLUMNS));
-    flow.layout = SHL.layoutRows(flow.sections, { cellSize: cellSize });
+    var columns = state.panelTab === 'emoji' ? SHL.EMOJI_COLUMNS : SHL.GRID_COLUMNS;
+    var cellSize = Math.max(columns > SHL.GRID_COLUMNS ? 32 : 40, Math.floor((width - CELL_GAP_PX) / columns));
+    flow.layout = SHL.layoutRows(flow.sections, { cellSize: cellSize, columns: columns });
     flow.list = el('div', { class: 'shl-vlist' });
     flow.list.style.height = px(SHL.flowHeight(flow.layout, content.clientHeight));
     content.appendChild(flow.list);
@@ -7486,6 +8198,9 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function emptyHint(s) {
     if (s.kind === 'search') return '没有匹配的贴纸';
+    if (s.kind === 'emoji-search') return '没有匹配的 Emoji';
+    if (s.kind === 'emoji-recent') return '还没有最近使用的 Emoji';
+    if (s.kind === 'emoji-native') return '暂时没读到飞书表情，可以先在飞书原生 Emoji 页里点选';
     if (s.kind === 'recent') {
       return packs().length || state.native.favorites ? '还没有最近使用的贴纸' :
         currentFp() ? '暂无贴纸包：在 Telegram 机器人登记表情包，并在 Web 控制台启用同步' : '还没有最近使用的贴纸';
@@ -7501,14 +8216,26 @@ function stickerhubLarkBoot(win, doc, config) {
     var style = 'top:' + row.top + 'px;height:' + row.height + 'px';
     var s = row.section;
     if (row.type === 'header') {
-      var count = s.kind === 'search' ? s.entries.length : s.count;
+      var count = s.kind === 'search' || s.kind === 'emoji-search' ? s.entries.length : s.count;
       return el('div', { class: 'shl-row-h', style: style, title: s.kind === 'pack' || s.kind === 'lark' ? s.title : '' }, [
         el('span', { class: 'shl-sec-name', text: (s.icon ? s.icon + ' ' : '') + s.title }),
         count != null ? el('span', { class: 'shl-sec-count', text: String(count) }) : null,
       ]);
     }
-    if (row.type === 'empty') return el('div', { class: 'shl-row-e', style: style, text: emptyHint(s) });
-    return el('div', { class: 'shl-row-c', style: style }, row.cells.map(function (e) { return cellNode(s, e); }));
+    if (row.type === 'empty') {
+      // 原生 Emoji 读不到（分组、本机缓存与 SDK 都不可用）时给出直接切回飞书原生 Emoji 页的按钮
+      if (s.kind === 'emoji-native' && s.unavailable) {
+        return el('div', { class: 'shl-row-e', style: style }, [
+          el('span', { text: emptyHint(s) + ' ' }),
+          el('button', { class: 'shl-link-btn shl-native-emoji', text: '打开飞书原生 Emoji', onclick: showNativeEmoji }),
+        ]);
+      }
+      return el('div', { class: 'shl-row-e', style: style, text: emptyHint(s) });
+    }
+    var emojiRow = String(s.kind).indexOf('emoji') === 0;
+    return el('div', { class: 'shl-row-c' + (emojiRow ? ' shl-row-emoji' : ''), style: style }, row.cells.map(function (e) {
+      return emojiRow ? emojiCellNode(e) : cellNode(s, e);
+    }));
   }
 
   function cellTitle(e) {
@@ -7539,7 +8266,9 @@ function stickerhubLarkBoot(win, doc, config) {
   // ---------------------------------------------------------------- 底栏
 
   function navTitle(s) {
-    if (s.kind === 'recent') return '最近使用';
+    if (s.kind === 'recent' || s.kind === 'emoji-recent') return '最近使用';
+    if (s.kind === 'emoji-native') return '飞书表情 · ' + s.title;
+    if (s.kind === 'emoji-pack') return 'Emoji 包 · ' + s.title + '（' + s.count + '）';
     if (s.kind === 'favorites') return '飞书收藏';
     return (s.kind === 'lark' ? '飞书贴纸包 · ' : 'StickerHub · ') + s.title + '（' + s.count + '）';
   }
@@ -7594,6 +8323,8 @@ function stickerhubLarkBoot(win, doc, config) {
     root.navButtons = {};
     (sections || []).forEach(function (s) {
       var icon = s.icon ? el('span', { text: s.icon, style: 'font-size:16px;color:inherit' }) :
+        (s.kind === 'emoji-native' || s.kind === 'emoji-pack') && s.entries[0] ? emojiImg(s.entries[0].src, s.title) :
+        s.kind === 'emoji-native' ? el('span', { text: '😀', style: 'font-size:16px;color:inherit' }) :
         s.kind === 'lark' ? larkCover(s) :
           s.cover ? coverImg(s.cover, s.title, s.kind === 'pack') : el('span', { text: s.title.slice(0, 2) });
       var btn = el('button', { class: 'shl-navbtn', title: navTitle(s), onclick: function () { jumpTo(s.key); } }, [icon]);
@@ -7728,7 +8459,13 @@ function stickerhubLarkBoot(win, doc, config) {
       if (!currentFp()) {
         state.recentStore = SHL.dropRecentList(state.recentStore);
         save(LS_RECENT, state.recentStore);
+        state.emojiRecentStore = SHL.dropRecentList(state.emojiRecentStore);
+        save(LS_EMOJI_RECENT, state.emojiRecentStore);
       }
+      state.emoji.packs = [];
+      state.emoji.packsFp = '';
+      state.emoji.packsAt = 0;
+      state.emojiRecentSnapshot = null;
       resetRecentSync();
       state.syncSeq++;
       state.loading = false;
@@ -7745,7 +8482,11 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function flushRecentFor(ctx) {
     if (!ctx.fp || !ctx.token) return;
-    var done = recentSync.flush(ctx).catch(function () { return 'failed'; });
+    // 贴纸与 Emoji 的最近使用一起补传，吊销旧令牌前等两者都结束
+    var done = Promise.all([
+      recentSync.flush(ctx).catch(function () { return 'failed'; }),
+      emojiRecentSync.flush(ctx).catch(function () { return 'failed'; }),
+    ]);
     recentFlushes[ctx.token] = done;
     done.then(function () { if (recentFlushes[ctx.token] === done) delete recentFlushes[ctx.token]; });
   }
@@ -7761,6 +8502,9 @@ function stickerhubLarkBoot(win, doc, config) {
     recentSync.reset();
     fx.clear(recentTimer);
     recentTimer = null;
+    emojiRecentSync.reset();
+    fx.clear(emojiRecentTimer);
+    emojiRecentTimer = null;
   }
 
   // ---------------------------------------------------------------- 浏览器一键登录

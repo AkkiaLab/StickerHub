@@ -799,12 +799,14 @@ test('the unified sticker panel renders, jumps, opens the context menu, switches
   assert.doesNotMatch(overlay.className, /\bopen\b/);
   assert.match(toastText(env), /。.*右键这张贴纸选择删除/);
 
-  // 顶栏页签切换并记住
+  // 顶栏页签切换并记住：Emoji 页同样盖住原生面板，显示 Emoji 分区（假数据读不到原生 Emoji 时保留提示分区）
   fire(byClass(bar, 'shl-mode')[1], 'click');
   assert.match(overlay.className, /\bopen\b/);
   fire(byClass(bar, 'shl-mode')[0], 'click');
-  assert.doesNotMatch(overlay.className, /\bopen\b/);
+  assert.match(overlay.className, /\bopen\b/);
+  assert.match(byClass(bar, 'shl-mode')[0].className, /\bactive\b/);
   assert.equal(JSON.parse(env.win.localStorage.getItem('stickerhub_lark_panel_tab')), 'emoji');
+  assert.ok(byClass(overlay, 'shl-row-h').some((h) => textOf(h).indexOf('飞书表情') !== -1));
 
   // ⚙ 进入设置页，顶部有「← 返回」
   fire(byClass(bar, 'shl-mode')[1], 'click');
@@ -1045,7 +1047,7 @@ test('switching to Emoji while waiting for the native ＋ cancels the add: no la
   const toastBefore = toastText(env);
   await drainTimeouts(env, 200, 25);
   assert.deepEqual(clicks, ['t-fav', 't-emoji']); // 最后停在 Emoji，没有迟到的 ❤️
-  assert.doesNotMatch(overlay.className, /\bopen\b/);
+  assert.match(byClass(bar, 'shl-mode')[0].className, /\bactive\b/); // Emoji 页（覆盖层显示 Emoji 分区）
   assert.equal(toastText(env), toastBefore); // 没有退路提示
   assert.equal(JSON.parse(env.win.localStorage.getItem('stickerhub_lark_panel_tab')), 'emoji');
 
@@ -1321,6 +1323,94 @@ test('a broken borrowed pack icon falls back to the first sticker, then to text'
   sticker.listeners.filter((l) => l.type === 'error').forEach((l) => l.fn({}));
   assert.equal(textOf(btn), '飞书');
   inst.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+// AKKIA-868：Emoji 页显示原生 Emoji 与后端 Emoji 包，点选经原生 addEmoji 插入，最近使用写入本机并上传（虚构数据）
+test('the Emoji tab shows native emojis and backend packs, inserts via addEmoji and records recents', async () => {
+  const { env, panelRoot } = panelEnv();
+  const host = panelRoot['__reactFiber$test'];
+  const current = host.return;
+  const inserted = [];
+  const owner = { props: { editor: { execCommand() {} } }, addEmoji(t, k, l) { inserted.push([t, k, l]); } };
+  const popup = { tag: 1, stateNode: owner, memoizedProps: owner.props, memoizedState: null, child: host, sibling: null, return: current };
+  current.child = popup;
+  host.return = popup;
+  const emojis = {
+    OK: { key: 'OK', text: 'OK', imageKey: 'emoji_ok_v2.png', isDeleted: false, skinKeys: [] },
+    FACEPALM: { key: 'FACEPALM', text: '捂脸', imageKey: 'emoji_facepalm.png', isDeleted: false, skinKeys: [] },
+  };
+  host.child = {
+    tag: 0, memoizedProps: {}, child: null, sibling: null, return: host,
+    memoizedState: { memoizedState: [{ type: 1, title: '默认表情', keys: ['OK', 'FACEPALM'], emojis }], next: null },
+  };
+  env.routes[HOT_SERVER + '/api/sync/emoji-packs'] = () => ({
+    ok: true, status: 200,
+    json: async () => ({ version: 1, revision: 1, packs: [{ id: 'fake-cats', name: '猫猫', groups: [], items: [
+      { key: '7000000000000000001', label: '猫猫点头', group: '', url: HOT_SERVER + '/api/emoji-media/1?u=1&exp=9&sig=ab' },
+    ] }] }),
+  });
+  const recentPosts = [];
+  env.routes[HOT_SERVER + '/api/sync/recent-emoji'] = (url, init) => {
+    if (init.body) recentPosts.push(JSON.parse(init.body));
+    return { ok: true, status: 200, json: async () => ({ account: '1', items: [] }) };
+  };
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  clampScroll(byClass(overlay, 'shl-content')[0]);
+  fire(byClass(bar, 'shl-mode')[0], 'click');
+  await drainTimeouts(env, 200, 10);
+  const titles = byClass(overlay, 'shl-row-h').map(textOf);
+  assert.ok(titles.some((t) => t.indexOf('默认表情') !== -1), titles.join('|'));
+  assert.ok(titles.some((t) => t.indexOf('猫猫') !== -1), titles.join('|'));
+  const cells = byClass(overlay, 'shl-emoji');
+  assert.equal(cells.length, 3);
+  assert.equal(cells[0].children[0].src, 'native-resource://sdk/image?key=emoji_ok_v2.png');
+  assert.equal(cells[2].children[0].src, HOT_SERVER + '/api/emoji-media/1?u=1&exp=9&sig=ab');
+  fire(cells[1], 'click');
+  fire(cells[2], 'click');
+  assert.deepEqual(inserted, [['[捂脸]', 'FACEPALM', 'FACEPALM'], ['[猫猫点头]', '7000000000000000001', '7000000000000000001']]);
+  assert.match(overlay.className, /\bopen\b/); // 面板保持打开，可以连续点
+  await drainTimeouts(env, 2000, 10);
+  assert.deepEqual(recentPosts[0].used.map((u) => u.id), ['FACEPALM', '7000000000000000001']);
+  const stored = JSON.parse(env.win.localStorage.getItem('stickerhub_lark_emoji_recent'));
+  assert.ok(stored && stored.v);
+  inst.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+});
+
+// AKKIA-868：原生 Emoji 读不到（无分组、无本机缓存、SDK 失败）且没有后端 Emoji 包时，提供直接切回原生 Emoji 页的按钮
+test('the Emoji tab offers the native Emoji page when no emoji data can be read', async () => {
+  const { env, panelRoot } = panelEnv({ token: '' });
+  let sdkCalls = 0;
+  const realLark = env.win.LarkAPI;
+  env.win.LarkAPI = { transport: { callSdkApi: () => { sdkCalls++; return Promise.reject(new Error('sdk down')); } } };
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  fire(byClass(bar, 'shl-mode')[0], 'click');
+  await drainTimeouts(env, 200, 10);
+  assert.ok(sdkCalls >= 1);
+  assert.equal(byClass(overlay, 'shl-emoji').length, 0); // 没有可点的格子
+  assert.equal(env.win.localStorage.getItem('stickerhub_lark_emoji_native'), null);
+  const [btn] = byClass(overlay, 'shl-native-emoji');
+  assert.ok(btn, '应提供切回原生 Emoji 页的按钮');
+  assert.match(textOf(btn.parentNode || overlay), /飞书原生 Emoji/);
+  fire(btn, 'click');
+  assert.doesNotMatch(overlay.className, /\bopen\b/); // 露出飞书原生面板
+  assert.match(byClass(bar, 'shl-mode')[0].className, /\bactive\b/);
+  // 点顶栏页签回到 StickerHub 面板
+  fire(byClass(bar, 'shl-mode')[1], 'click');
+  assert.match(overlay.className, /\bopen\b/);
+  inst.dispose();
+  env.win.LarkAPI = realLark;
   env.body.removeChild(panelRoot);
   assert.deepEqual(env.counts(), ZERO);
 });

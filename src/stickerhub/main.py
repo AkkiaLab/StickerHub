@@ -17,10 +17,16 @@ from stickerhub.core.errors import UserFacingError
 from stickerhub.services.auth import AuthService
 from stickerhub.services.binding import BindingService, BindingStore
 from stickerhub.services.diagnostics import DiagnosticsService
+from stickerhub.services.emoji_packs import EmojiPackService, httpx_fetcher
 from stickerhub.services.media_converter import FfmpegMediaNormalizer
 from stickerhub.services.pack_library import PackLibraryService, default_sticker_storage_dir
 from stickerhub.services.pack_store import PackStore
-from stickerhub.services.recent_stickers import RecentStickerService
+from stickerhub.services.recent_stickers import (
+    RECENT_EMOJI_ID_PATTERN,
+    RECENT_EMOJI_MAX,
+    RECENT_EMOJI_TABLE,
+    RecentStickerService,
+)
 from stickerhub.services.relay import RelayStickerUseCase
 from stickerhub.utils.logging import setup_logging
 
@@ -184,6 +190,18 @@ async def _build_web_server(
     await recents.initialize()
     diagnostics_service = DiagnosticsService(settings.binding_db_path)
     await diagnostics_service.initialize()
+    emoji_service = EmojiPackService(
+        settings.binding_db_path,
+        fetch=httpx_fetcher(),
+        registry_url=settings.emoji_market_registry_url,
+    )
+    await emoji_service.initialize()
+    emoji_recents = RecentStickerService(
+        settings.binding_db_path,
+        max_entries=RECENT_EMOJI_MAX,
+        table=RECENT_EMOJI_TABLE,
+        entry_pattern=RECENT_EMOJI_ID_PATTERN,
+    )
 
     app = create_web_app(
         auth=auth_service,
@@ -200,6 +218,9 @@ async def _build_web_server(
         recents=recents,
         diagnostics=diagnostics_service,
         diagnostics_admin_token=settings.web_diagnostics_admin_token,
+        emoji=emoji_service,
+        emoji_recents=emoji_recents,
+        emoji_auto_sync=settings.emoji_market_auto_sync,
     )
     logger.info(
         "Web 控制台与同步 API 已启用: registration=%s cors_origins=%s diagnostics_admin=%s",
