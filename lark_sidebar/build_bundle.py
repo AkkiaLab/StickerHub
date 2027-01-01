@@ -5,7 +5,8 @@
   stickerhub-lark-sidebar-<版本>.tar.gz   注入工具、侧边栏脚本与许可证
   stickerhub-lark-sidebar-<版本>.tar.gz.sha256   shasum -a 256 -c 可直接校验
   install.sh                              下载、校验并安装补丁包的引导脚本
-  manifest.json                           版本、文件名、大小与 SHA-256
+  sidebar.js                              侧边栏脚本原文，供已安装的侧边栏热更新拉取
+  manifest.json                           版本、文件名、大小与 SHA-256（含 sidebar.js 与热更新协议版本）
 
 打包是确定性的（固定 mtime、属主与权限，gzip 不写时间戳），同一份源码多次构建得到相同字节。
 Docker 镜像构建时执行本脚本，发版 workflow 从镜像中取出同一份产物上传到 GitHub Release。
@@ -30,6 +31,7 @@ REPO_ROOT = os.path.dirname(HERE)
 BUNDLE_NAME = "stickerhub-lark-sidebar"
 MANIFEST_NAME = "manifest.json"
 INSTALLER_NAME = "install.sh"
+SIDEBAR_NAME = "sidebar.js"
 MANIFEST_SCHEMA = 1
 # 包内文件：(源路径, 包内文件名, 权限)
 BUNDLE_FILES = (
@@ -43,6 +45,7 @@ FIXED_MTIME = 1577836800
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _PY_VERSION_RE = re.compile(r'^VERSION = "([^"]+)"$', re.M)
 _JS_VERSION_RE = re.compile(r"^var STICKERHUB_LARK_VERSION = '([^']+)';$", re.M)
+_JS_HOT_PROTOCOL_RE = re.compile(r"^var STICKERHUB_LARK_HOT_PROTOCOL = (\d+);$", re.M)
 
 
 class BuildError(Exception):
@@ -67,6 +70,14 @@ def bundle_version() -> str:
     if not VERSION_RE.fullmatch(py.group(1)):
         raise BuildError(f"版本号必须是 X.Y.Z：{py.group(1)}")
     return py.group(1)
+
+
+def hot_protocol() -> int:
+    """sidebar.js 声明的热更新协议版本（内置 Loader 只执行协议一致的远程脚本）。"""
+    match = _JS_HOT_PROTOCOL_RE.search(_read_text(os.path.join(HERE, SIDEBAR_NAME)))
+    if not match:
+        raise BuildError("找不到 sidebar.js 的 STICKERHUB_LARK_HOT_PROTOCOL")
+    return int(match.group(1))
 
 
 def build_tarball(version: str) -> bytes:
@@ -103,6 +114,8 @@ def build(out_dir: str) -> dict:
     tarball = build_tarball(version)
     with open(os.path.join(HERE, INSTALLER_NAME), "rb") as f:
         installer = f.read()
+    with open(os.path.join(HERE, SIDEBAR_NAME), "rb") as f:
+        sidebar = f.read()
     file_name = f"{BUNDLE_NAME}-{version}.tar.gz"
     manifest = {
         "schema": MANIFEST_SCHEMA,
@@ -112,6 +125,9 @@ def build(out_dir: str) -> dict:
         "size": len(tarball),
         "sha256": sha256_hex(tarball),
         "installer_sha256": sha256_hex(installer),
+        "sidebar_size": len(sidebar),
+        "sidebar_sha256": sha256_hex(sidebar),
+        "hot_protocol": hot_protocol(),
     }
     os.makedirs(out_dir, exist_ok=True)
     _write(os.path.join(out_dir, file_name), tarball)
@@ -120,6 +136,7 @@ def build(out_dir: str) -> dict:
         f"{manifest['sha256']}  {file_name}\n".encode(),
     )
     _write(os.path.join(out_dir, INSTALLER_NAME), installer)
+    _write(os.path.join(out_dir, SIDEBAR_NAME), sidebar)
     _write(
         os.path.join(out_dir, MANIFEST_NAME),
         (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8"),

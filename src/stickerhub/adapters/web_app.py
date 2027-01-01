@@ -7,6 +7,8 @@
 
 侧边栏补丁包（`/api/lark-sidebar*`）无需登录：内容与公开仓库源码一致，不含任何实例配置，
 匿名可下载才能支持终端一行命令安装；后端地址由安装命令参数传入，不写进补丁包。
+已安装的侧边栏经 `/api/lark-sidebar/hot` 与 `/api/lark-sidebar/sidebar.js` 热更新渲染层脚本，
+同样匿名只读：传输安全由部署方选择的 HTTP/HTTPS 承担，与补丁包下载一致。
 """
 
 import asyncio
@@ -80,6 +82,9 @@ class RateLimits:
         default_factory=lambda: SlidingWindowRateLimiter(1200, 60)
     )
     sidebar_download_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(60, 600)
+    )
+    sidebar_hot_ip: SlidingWindowRateLimiter = field(
         default_factory=lambda: SlidingWindowRateLimiter(60, 600)
     )
 
@@ -469,6 +474,14 @@ def create_web_app(
 
     BundleDep = Annotated[LarkSidebarBundle, Depends(require_sidebar_bundle)]
 
+    def require_sidebar_hot(request: Request) -> LarkSidebarBundle:
+        _enforce(limits.sidebar_hot_ip, _client_ip(request))
+        if lark_sidebar is None:
+            raise HTTPException(status_code=404, detail="当前部署未内置飞书侧边栏补丁包")
+        return lark_sidebar
+
+    HotDep = Annotated[LarkSidebarBundle, Depends(require_sidebar_hot)]
+
     @app.get("/api/lark-sidebar")
     async def lark_sidebar_manifest(bundle: BundleDep) -> dict[str, Any]:
         return {
@@ -489,6 +502,20 @@ def create_web_app(
     @app.get("/api/lark-sidebar/install.sh")
     async def lark_sidebar_installer(bundle: BundleDep) -> Response:
         return FileResponse(bundle.installer_path, media_type="text/plain; charset=utf-8")
+
+    @app.get("/api/lark-sidebar/hot")
+    async def lark_sidebar_hot_meta(bundle: HotDep) -> dict[str, Any]:
+        """热更新元信息（不含任何 URL：侧边栏只向本机配置的后端固定路径拉取脚本）。"""
+        return {
+            "protocol": bundle.hot_protocol,
+            "version": bundle.version,
+            "size": bundle.sidebar_size,
+            "sha256": bundle.sidebar_sha256,
+        }
+
+    @app.get("/api/lark-sidebar/sidebar.js")
+    async def lark_sidebar_script(bundle: HotDep) -> Response:
+        return FileResponse(bundle.sidebar_path, media_type="text/javascript; charset=utf-8")
 
     # ---- P3 Web 控制台静态资源挂载点 ----
 

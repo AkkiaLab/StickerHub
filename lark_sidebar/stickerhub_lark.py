@@ -9,7 +9,7 @@ MIT License, Copyright (c) 2026 Juns. https://github.com/Juns-g/lark-inline-emoj
 
 用法：
   python3 stickerhub_lark.py status
-  python3 stickerhub_lark.py install [--server https://sticker.example.com]
+  python3 stickerhub_lark.py install [--server https://sticker.example.com] [--no-hot-update]
   python3 stickerhub_lark.py reinject      # 飞书更新后按上次的设置重新注入
   python3 stickerhub_lark.py restore       # 还原原版 lark-api.asar
   python3 stickerhub_lark.py watch install|status|uninstall
@@ -38,7 +38,7 @@ import time
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
-VERSION = "1.5.0"
+VERSION = "1.6.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_JS = os.path.join(HERE, "sidebar.js")
 DEFAULT_HOME = os.path.expanduser("~/.stickerhub-lark")
@@ -224,10 +224,14 @@ def normalize_server(url: str | None) -> str:
     return value
 
 
-def build_block(js_source: str, server: str) -> bytes:
+def build_block(js_source: str, server: str, hot_update: bool = True) -> bytes:
     if CONFIG_PLACEHOLDER not in js_source:
         raise CliError("sidebar.js 缺少配置占位符，脚本文件可能被改坏，已中止")
-    config = json.dumps({"defaultServer": server, "injector": VERSION}, ensure_ascii=False)
+    config_obj: dict = {"defaultServer": server, "injector": VERSION}
+    if not hot_update:
+        # 本地安全开关：侧边栏只运行注入的内置版本，设置页不能再开启热更新
+        config_obj["hotUpdate"] = False
+    config = json.dumps(config_obj, ensure_ascii=False)
     # 防止 JSON 中的 </script> 等序列提前结束脚本上下文
     config = config.replace("</", "<\\/")
     js = js_source.replace(CONFIG_PLACEHOLDER, config, 1).encode("utf-8")
@@ -583,6 +587,8 @@ class Options:
     action: str | None = None
     watch: bool = False
     launch_agents_dir: str = DEFAULT_LAUNCH_AGENTS
+    # None 表示沿用上次安装的选择（默认开启）
+    hot_update: bool | None = None
 
 
 def _read(path: str) -> bytes:
@@ -668,6 +674,7 @@ def cmd_status(opts: Options) -> dict:
         "patched": patched,
         "sidebarVersion": embedded_version(js),
         "server": state.get("server") or None,
+        "hotUpdate": state.get("hotUpdate") is not False,
         "toolVersion": VERSION,
         "lastToolVersion": state.get("toolVersion") or None,
         "lastToolPath": state.get("toolPath") or None,
@@ -702,7 +709,10 @@ def _do_inject(opts: Options, server: str) -> str:
             "检测到 P0 PoC 注入仍在（STICKERHUB_POC）。请先用 PoC 工具执行 "
             "`python3 shpoc.py restore` 还原，再安装正式版侧边栏。"
         )
-    combined = inject(current, build_block(js_source, server))
+    hot_update = opts.hot_update
+    if hot_update is None:
+        hot_update = home.load_state().get("hotUpdate") is not False
+    combined = inject(current, build_block(js_source, server, hot_update))
     out = replace_injected_js(data, combined)
     if MARKER_START not in (injected_js(out) or b""):
         raise CliError("自检失败：重建后的 asar 不含侧边栏标记，已中止")
@@ -743,6 +753,7 @@ def _do_inject(opts: Options, server: str) -> str:
             "lastKey": lark.key,
             "toolVersion": VERSION,
             "toolPath": os.path.abspath(__file__),
+            "hotUpdate": hot_update,
             "updatedAt": datetime.datetime.now().isoformat(timespec="seconds"),
         }
     )
@@ -1115,6 +1126,20 @@ def parse_args(argv: list[str] | None = None) -> tuple[str, Options]:
     )
     parser.add_argument("--no-restart", action="store_true", help="不自动退出/重启飞书")
     parser.add_argument("--dry-run", action="store_true", help="只检查，不写入任何文件")
+    hot = parser.add_mutually_exclusive_group()
+    hot.add_argument(
+        "--no-hot-update",
+        dest="hot_update",
+        action="store_false",
+        default=None,
+        help="关闭渲染层热更新（安全模式）：只运行本次注入的侧边栏版本，之后的重注沿用该选择",
+    )
+    hot.add_argument(
+        "--hot-update",
+        dest="hot_update",
+        action="store_true",
+        help="重新开启渲染层热更新（默认开启）",
+    )
     parser.add_argument("--version", action="version", version=VERSION)
     ns = parser.parse_args(argv)
     if ns.command == "watch" and not ns.action:
@@ -1131,6 +1156,7 @@ def parse_args(argv: list[str] | None = None) -> tuple[str, Options]:
         action=ns.action,
         watch=ns.watch,
         launch_agents_dir=ns.launch_agents_dir,
+        hot_update=ns.hot_update,
     )
 
 

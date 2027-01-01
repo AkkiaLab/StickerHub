@@ -48,6 +48,11 @@ def test_build_is_deterministic_and_manifest_matches(tmp_path: Path) -> None:
     assert (tmp_path / "a" / f"{name}.sha256").read_text() == f"{first['sha256']}  {name}\n"
     installer = (tmp_path / "a" / "install.sh").read_bytes()
     assert first["installer_sha256"] == hashlib.sha256(installer).hexdigest()
+    sidebar = (tmp_path / "a" / "sidebar.js").read_bytes()
+    assert sidebar == (ROOT / "lark_sidebar" / "sidebar.js").read_bytes()
+    assert first["sidebar_size"] == len(sidebar)
+    assert first["sidebar_sha256"] == hashlib.sha256(sidebar).hexdigest()
+    assert first["hot_protocol"] == 1
 
 
 def test_bundle_contents_and_version(tmp_path: Path) -> None:
@@ -97,6 +102,9 @@ def test_loader_accepts_valid_bundle(tmp_path: Path) -> None:
     assert bundle.version == manifest["version"]
     assert bundle.sha256 == manifest["sha256"]
     assert bundle.archive_path == tmp_path / manifest["file"]
+    assert bundle.sidebar_path == tmp_path / "sidebar.js"
+    assert bundle.sidebar_sha256 == manifest["sidebar_sha256"]
+    assert bundle.hot_protocol == manifest["hot_protocol"]
 
 
 def test_loader_disabled_or_missing(tmp_path: Path) -> None:
@@ -112,8 +120,20 @@ def test_loader_rejects_tampered_files(tmp_path: Path) -> None:
     assert load_lark_sidebar_bundle(str(tmp_path)) is None
 
     archive.write_bytes(original)
-    (tmp_path / "install.sh").write_text("#!/bin/sh\necho tampered\n")
+    installer = tmp_path / "install.sh"
+    installer_original = installer.read_bytes()
+    installer.write_text("#!/bin/sh\necho tampered\n")
     assert load_lark_sidebar_bundle(str(tmp_path)) is None
+
+    installer.write_bytes(installer_original)
+    sidebar = tmp_path / "sidebar.js"
+    sidebar_original = sidebar.read_bytes()
+    sidebar.write_bytes(sidebar_original.replace(b"STICKERHUB_LARK", b"STICKERHUB_LARX", 1))
+    assert load_lark_sidebar_bundle(str(tmp_path)) is None
+    sidebar.unlink()
+    assert load_lark_sidebar_bundle(str(tmp_path)) is None
+    sidebar.write_bytes(sidebar_original)
+    assert load_lark_sidebar_bundle(str(tmp_path)) is not None
 
 
 @pytest.mark.parametrize(
@@ -123,6 +143,10 @@ def test_loader_rejects_tampered_files(tmp_path: Path) -> None:
         {"file": "../../etc/passwd"},
         {"sha256": "zz"},
         {"size": "123"},
+        {"sidebar_sha256": "zz"},
+        {"sidebar_size": None},
+        {"hot_protocol": 0},
+        {"hot_protocol": True},
     ],
 )
 def test_loader_rejects_invalid_manifest(tmp_path: Path, changes: dict) -> None:
