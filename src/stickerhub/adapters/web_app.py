@@ -15,27 +15,41 @@
 匿名可下载才能支持终端一行命令安装；后端地址由安装命令参数传入，不写进补丁包。
 已安装的侧边栏经 `/api/lark-sidebar/hot` 与 `/api/lark-sidebar/sidebar.js` 热更新渲染层脚本，
 同样匿名只读：传输安全由部署方选择的 HTTP/HTTPS 承担，与补丁包下载一致。
+
+一键上传诊断分两侧，鉴权同样互不通用：
+- 侧边栏侧 `/api/sync/diagnostics`：Sync Token，上传、列出与删除本账号自己的脱敏诊断（不返回内容）。
+- 管理端 `/api/admin/diagnostics`：只认 `Authorization: Bearer <WEB_DIAGNOSTICS_ADMIN_TOKEN>`（服务端管理令牌，
+  与 Sync Token、会话 Cookie 均不通用），未配置时整组接口返回 404；可跨账号列表、按编号读取、删除与按时间批量清理。
 """
 
 import asyncio
+import hmac
+import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlencode, urlparse
 
 import uvicorn
-from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response, status
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.base import BaseHTTPMiddleware, RequestResponseEndpoint
 
 from stickerhub.adapters.lark_sidebar_bundle import LarkSidebarBundle
-from stickerhub.core.errors import PackBusyError, UserFacingError
+from stickerhub.core.errors import (
+    DiagnosticsQuotaError,
+    DiagnosticsTooLargeError,
+    PackBusyError,
+    UserFacingError,
+)
 from stickerhub.core.models import (
+    DiagnosticSummary,
     PackDetail,
     PackItemView,
     PackSummary,
@@ -52,6 +66,7 @@ from stickerhub.services.auth import (
     AuthService,
 )
 from stickerhub.services.binding import BindingService
+from stickerhub.services.diagnostics import DiagnosticsService, format_diagnostic_code
 from stickerhub.services.pack_library import PackLibraryService
 from stickerhub.services.recent_stickers import (
     DIMENSION_MAX,
@@ -61,12 +76,17 @@ from stickerhub.services.recent_stickers import (
 )
 from stickerhub.utils.media_signing import media_expiry, sign_media, verify_media_signature
 from stickerhub.utils.rate_limit import SlidingWindowRateLimiter
+from stickerhub.utils.tokens import hash_token
 
 logger = logging.getLogger(__name__)
 
 SESSION_COOKIE = "stickerhub_session"
 MEDIA_URL_TTL_SECONDS = 3600
 MAX_BODY_BYTES = 64 * 1024
+# 诊断上传的请求体上限（入库内容另有 MAX_DIAGNOSTIC_BYTES 限制，见 DiagnosticsService）
+DIAGNOSTICS_UPLOAD_PATH = "/api/sync/diagnostics"
+DIAGNOSTICS_MAX_BODY_BYTES = 512 * 1024
+DIAGNOSTICS_PURGE_INTERVAL_SECONDS = 3600
 DISPLAY_NAME_MAX_LENGTH = 64
 SYNC_API_VERSION = 1
 RECENT_API_VERSION = 1
@@ -133,6 +153,13 @@ class RateLimits:
     device_verify_ip: SlidingWindowRateLimiter = field(
         default_factory=lambda: SlidingWindowRateLimiter(30, 600)
     )
+    diagnostics_upload_user: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(10, 600)
+    )
+    # 管理接口按 IP 限流（鉴权前计数，失败与成功一并计入）
+    diagnostics_admin_ip: SlidingWindowRateLimiter = field(
+        default_factory=lambda: SlidingWindowRateLimiter(60, 60)
+    )
 
 
 # ---- 请求/响应模型 ----
@@ -176,6 +203,30 @@ class DeviceApproveIn(DeviceCodeIn):
     label: str = Field(default="", max_length=DEVICE_LABEL_MAX_LENGTH)
 
 
+class ConsoleSummaryIn(BaseModel):
+    """调试控制台摘要：只有行数与各级别计数，不接受任何代码、输出或返回值文本。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    lines: int = Field(default=0, ge=0, le=100000)
+    dropped: int = Field(default=0, ge=0, le=10**9)
+    input: int = Field(default=0, ge=0, le=100000)
+    result: int = Field(default=0, ge=0, le=100000)
+    info: int = Field(default=0, ge=0, le=100000)
+    log: int = Field(default=0, ge=0, le=100000)
+    warn: int = Field(default=0, ge=0, le=100000)
+    error: int = Field(default=0, ge=0, le=100000)
+    csp_blocked: bool = False
+
+
+class DiagnosticUploadIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    diagnostics: dict[str, Any]
+    console: ConsoleSummaryIn | None = None
+    sidebar_version: str = Field(default="", max_length=32)
+
+
 class FeishuKeyIn(BaseModel):
     # 飞书客户端上传返回的 token（如 img_v3_...），只允许安全字符
     image_key: str = Field(pattern=r"^[A-Za-z0-9_-]{1,128}$")
@@ -216,18 +267,41 @@ def create_web_app(
     lark_sidebar: LarkSidebarBundle | None = None,
     clock: Callable[[], float] = time.time,
     recents: RecentStickerService | None = None,
+    diagnostics: DiagnosticsService | None = None,
+    diagnostics_admin_token: str = "",
 ) -> FastAPI:
     limits = rate_limits or RateLimits()
+    # 只在内存里保留管理令牌的哈希，比较时用常量时间
+    admin_token_hash = hash_token(diagnostics_admin_token) if diagnostics_admin_token else ""
     secure_cookie = config.base_url.startswith("https://")
     trusted_origin = _origin_of(config.base_url) if config.base_url else None
     running_resyncs: set[int] = set()
     background_tasks: set[asyncio.Task[None]] = set()
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        purge_task = asyncio.create_task(_purge_diagnostics_loop()) if diagnostics else None
+        try:
+            yield
+        finally:
+            if purge_task is not None:
+                purge_task.cancel()
+
+    async def _purge_diagnostics_loop() -> None:
+        assert diagnostics is not None  # narrowing：只在启用诊断时启动
+        while True:
+            try:
+                await diagnostics.purge_expired()
+            except Exception:  # noqa: BLE001
+                logger.exception("定期清理过期诊断失败")
+            await asyncio.sleep(DIAGNOSTICS_PURGE_INTERVAL_SECONDS)
 
     app = FastAPI(
         title="StickerHub API",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
 
     # ---- 中间件 ----
@@ -293,7 +367,27 @@ def create_web_app(
     ) -> WebUser:
         return session[0]
 
+    def require_diagnostics() -> DiagnosticsService:
+        if diagnostics is None:
+            raise HTTPException(status_code=404, detail="当前部署未启用诊断上传")
+        return diagnostics
+
+    async def diagnostics_admin(request: Request) -> DiagnosticsService:
+        """管理端鉴权：只认服务端管理令牌，不读 Sync Token 与会话 Cookie；未配置令牌时整组接口不存在。"""
+        if diagnostics is None or not admin_token_hash:
+            raise HTTPException(status_code=404, detail="Not Found")
+        _enforce(limits.diagnostics_admin_ip, _client_ip(request))
+        token = _bearer_token(request)
+        if not token or not hmac.compare_digest(hash_token(token), admin_token_hash):
+            logger.warning("诊断管理接口鉴权失败: ip=%s", _client_ip(request))
+            raise HTTPException(
+                status_code=401, detail="管理令牌无效", headers={"WWW-Authenticate": "Bearer"}
+            )
+        return diagnostics
+
     UserDep = Annotated[WebUser, Depends(current_user)]
+    DiagDep = Annotated[DiagnosticsService, Depends(require_diagnostics)]
+    AdminDiagDep = Annotated[DiagnosticsService, Depends(diagnostics_admin)]
     SyncUserDep = Annotated[WebUser, Depends(sync_user)]
     SyncSessionDep = Annotated[tuple[WebUser, SyncTokenInfo], Depends(sync_session)]
 
@@ -632,6 +726,76 @@ def create_web_app(
         )
         return _recent_json(user, service, entries)
 
+    # ---- 飞书侧边栏一键上传诊断（Sync Token，只能操作本账号自己的诊断） ----
+
+    @app.post(DIAGNOSTICS_UPLOAD_PATH, status_code=201)
+    async def upload_diagnostic(
+        body: DiagnosticUploadIn, request: Request, session: SyncSessionDep, service: DiagDep
+    ) -> dict[str, Any]:
+        user, info = session
+        _enforce(limits.diagnostics_upload_user, str(user.user_id))
+        try:
+            summary = await service.upload(
+                user.user_id,
+                body.diagnostics,
+                console=body.console.model_dump() if body.console else None,
+                sidebar_version=body.sidebar_version,
+                token_id=info.token_id,
+                device_label=info.label,
+                secrets=[_bearer_token(request)],
+            )
+        except DiagnosticsTooLargeError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except DiagnosticsQuotaError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        data = _diagnostic_json(summary, admin=False)
+        data["expires_at"] = summary.created_at + service.retention_seconds
+        return data
+
+    @app.get(DIAGNOSTICS_UPLOAD_PATH)
+    async def list_own_diagnostics(user: SyncUserDep, service: DiagDep) -> dict[str, Any]:
+        items = await service.list_for_user(user.user_id)
+        return {
+            "diagnostics": [_diagnostic_json(d, admin=False) for d in items],
+            "max": service.max_per_user,
+            "retention_seconds": service.retention_seconds,
+        }
+
+    @app.delete(DIAGNOSTICS_UPLOAD_PATH + "/{code}", status_code=204)
+    async def delete_own_diagnostic(code: str, user: SyncUserDep, service: DiagDep) -> Response:
+        if not await service.delete_for_user(user.user_id, code):
+            raise _diagnostic_not_found()
+        return Response(status_code=204)
+
+    # ---- 诊断管理端（独立管理令牌） ----
+
+    @app.get("/api/admin/diagnostics")
+    async def admin_list_diagnostics(service: AdminDiagDep) -> dict[str, Any]:
+        items = await service.list_all()
+        return {"diagnostics": [_diagnostic_json(d, admin=True) for d in items]}
+
+    @app.get("/api/admin/diagnostics/{code}")
+    async def admin_get_diagnostic(code: str, service: AdminDiagDep) -> dict[str, Any]:
+        report = await service.get(code)
+        if report is None:
+            raise _diagnostic_not_found()
+        data = _diagnostic_json(report.summary, admin=True)
+        data["content"] = json.loads(report.content)
+        return data
+
+    @app.delete("/api/admin/diagnostics/{code}", status_code=204)
+    async def admin_delete_diagnostic(code: str, service: AdminDiagDep) -> Response:
+        if not await service.delete(code):
+            raise _diagnostic_not_found()
+        return Response(status_code=204)
+
+    @app.delete("/api/admin/diagnostics")
+    async def admin_purge_diagnostics(
+        service: AdminDiagDep, before: Annotated[int, Query(ge=0)]
+    ) -> dict[str, Any]:
+        """按时间批量清理：删除 created_at 早于 before（Unix 秒）的全部诊断。"""
+        return {"deleted": await service.purge_before(before)}
+
     @app.get("/api/media/{item_id}")
     async def get_media(
         item_id: int,
@@ -744,8 +908,13 @@ def _reject_unsafe_request(request: Request, trusted_origin: str | None) -> Resp
     """写操作的 CSRF 与请求体大小防护。"""
     content_length = request.headers.get("content-length")
     if content_length is not None:
+        limit = (
+            DIAGNOSTICS_MAX_BODY_BYTES
+            if request.method == "POST" and request.url.path == DIAGNOSTICS_UPLOAD_PATH
+            else MAX_BODY_BYTES
+        )
         try:
-            too_large = int(content_length) > MAX_BODY_BYTES
+            too_large = int(content_length) > limit
         except ValueError:
             return JSONResponse(status_code=400, content={"detail": "Content-Length 不合法"})
         if too_large:
@@ -811,6 +980,23 @@ def _device_code_not_found() -> HTTPException:
     return HTTPException(
         status_code=404, detail="确认码无效、已过期或已处理，请回到飞书重新发起登录"
     )
+
+
+def _diagnostic_not_found() -> HTTPException:
+    return HTTPException(status_code=404, detail="诊断不存在或已删除")
+
+
+def _diagnostic_json(summary: DiagnosticSummary, admin: bool) -> dict[str, Any]:
+    data: dict[str, Any] = {
+        "code": format_diagnostic_code(summary.code),
+        "device_label": summary.device_label,
+        "sidebar_version": summary.sidebar_version,
+        "size": summary.size,
+        "created_at": summary.created_at,
+    }
+    if admin:
+        data["user"] = {"id": summary.user_id, "username": summary.username}
+    return data
 
 
 def _pack_not_found() -> HTTPException:

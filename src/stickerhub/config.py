@@ -3,6 +3,8 @@ from urllib.parse import urlparse
 from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+DIAGNOSTICS_ADMIN_TOKEN_MIN_LENGTH = 32
+
 
 class Settings(BaseSettings):
     telegram_bot_api_token: str = Field(
@@ -70,6 +72,14 @@ class Settings(BaseSettings):
         alias="WEB_STATIC_DIR",
         description="Web 控制台前端构建产物目录；为空时不挂载静态资源",
     )
+    web_diagnostics_admin_token: str = Field(
+        default="",
+        alias="WEB_DIAGNOSTICS_ADMIN_TOKEN",
+        description=(
+            "诊断管理接口（/api/admin/diagnostics）的管理令牌，至少 32 位；为空时管理接口关闭。"
+            "与用户 Sync Token、会话 Cookie 互不通用"
+        ),
+    )
     web_lark_sidebar_dir: str = Field(
         default="",
         alias="WEB_LARK_SIDEBAR_DIR",
@@ -96,6 +106,16 @@ class Settings(BaseSettings):
             raise ValueError("WEB_BASE_URL 必须是 http(s)://host[:port] 形式")
         if parsed.path or parsed.query or parsed.fragment:
             raise ValueError("WEB_BASE_URL 只能包含协议、主机与端口，不能带路径")
+        return normalized
+
+    @field_validator("web_diagnostics_admin_token")
+    @classmethod
+    def _validate_admin_token(cls, value: str) -> str:
+        normalized = value.strip()
+        if normalized and len(normalized) < DIAGNOSTICS_ADMIN_TOKEN_MIN_LENGTH:
+            raise ValueError(
+                f"WEB_DIAGNOSTICS_ADMIN_TOKEN 至少 {DIAGNOSTICS_ADMIN_TOKEN_MIN_LENGTH} 位"
+            )
         return normalized
 
     @field_validator("web_cors_allowed_origins")

@@ -46,6 +46,7 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 - **贴纸包管理**：查看已登记的包与贴纸、启用/隐藏包、屏蔽/恢复单张贴纸、修改分组名、调整排序、删除包、触发重新同步
 - **浏览器一键登录（Device Flow）**：飞书侧边栏发起登录后唤起系统浏览器，用户在已登录的 Web 控制台核对确认码并点「授权」，侧边栏轮询拿到本设备专属的 Sync Token 自动保存，用户无需手动复制令牌。确认码 5 分钟内有效、只能使用一次；库中只保存设备码与确认码的哈希，令牌明文只在授权后的第一次轮询中返回
 - **多设备 Sync Token**：每台设备一个独立的 Sync Token（一键登录自动签发，也可在控制台手动签发，明文只在签发时返回一次），可按设备查看最近使用时间并单独吊销，吊销一台不影响其他设备；每个账号最多 20 台。Sync Token 专供飞书桌面端侧边栏拉取贴纸并上报客户端上传得到的 `image_key`，不能访问管理接口
+- **一键上传诊断**：飞书侧边栏设置页「上传诊断」以本设备 Sync Token 上传脱敏诊断 JSON，返回短编号（`XXXX-XXXX`）；用户只能列出与删除自己的诊断。只保留结构化诊断：`diagnostics` 只留白名单分区（界面结构、渲染层与原生能力探测、热更新状态等），调试控制台只接受行数与各级别计数的摘要，任何代码、输出、命令或返回值文本都会被拒绝（422）或丢弃，不会入库。单条入库内容不超过 256 KB、单个字符串截断到 2000 字符，每个账号最多保留 20 条，服务端每小时清理超过 7 天的诊断；入库前再兜底去掉 `shst_` 令牌、Bearer 凭据、Cookie 与 URL 查询参数。维护者用独立的管理令牌（`WEB_DIAGNOSTICS_ADMIN_TOKEN`）跨账号读取与清理，管理令牌与 Sync Token、会话 Cookie 互不通用
 - **安全基线**：所有接口按账号隔离；登录、注册、一键登录、同步与素材接口带限流；会话写操作（含一键登录的核对、批准与拒绝）校验请求来源（Origin）；`/api/sync/` 下的写请求只认 Sync Token、一键登录的发起与轮询只凭设备码，两者都不读会话 Cookie，因此不做来源校验；跨域响应头只对同步、素材与一键登录发起/轮询接口、且仅对 `WEB_CORS_ALLOWED_ORIGINS` 中列出的来源返回
 
 主要接口（JSON）：
@@ -68,6 +69,9 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 | `GET /api/sync/packs` | `Authorization: Bearer <Sync Token>` | 侧边栏同步：启用的包与可用贴纸（宽高、动/静态、`feishu_image_key`、素材 URL） |
 | `PUT /api/sync/items/{item_id}/feishu-key` | `Authorization: Bearer <Sync Token>` | 侧边栏上报经飞书客户端上传得到的 key（`{"image_key": "..."}`，仅字母、数字、`_`、`-`，最长 128）；只能写自己启用包内未屏蔽的贴纸，其他情况一律 404 |
 | `GET`/`POST /api/sync/recent` | `Authorization: Bearer <Sync Token>` | 侧边栏「最近使用」按账号同步：`GET` 读取，`POST` 合并本机的使用 / 移除事件后返回合并结果（见下文） |
+| `POST`/`GET /api/sync/diagnostics`、`DELETE /api/sync/diagnostics/{code}` | `Authorization: Bearer <Sync Token>` | 侧边栏上传诊断（`{"diagnostics": {...}, "console": {"lines": 0, "dropped": 0, "input": 0, "result": 0, "info": 0, "log": 0, "warn": 0, "error": 0, "csp_blocked": false}, "sidebar_version": "x.y.z"}`，`console` 只接受这些计数字段，返回 `code` 与 `expires_at`；超过大小上限 413、达到条数上限 409）、列出本账号的诊断（不含内容）、删除自己的诊断 |
+| `GET /api/admin/diagnostics`、`GET`/`DELETE /api/admin/diagnostics/{code}` | `Authorization: Bearer <WEB_DIAGNOSTICS_ADMIN_TOKEN>` | 管理端：跨账号列出诊断（含上传账号）、按编号读取内容、删除；未配置管理令牌时返回 404 |
+| `DELETE /api/admin/diagnostics?before=<Unix 秒>` | `Authorization: Bearer <WEB_DIAGNOSTICS_ADMIN_TOKEN>` | 管理端按时间批量清理：删除早于 `before` 上传的全部诊断，返回 `{"deleted": n}` |
 | `GET /api/media/{item_id}` | 签名 URL / Sync Token / 会话 | 读取素材原图；同步接口返回的 URL 自带短期签名，可直接用于 `<img>` |
 | `GET /api/lark-sidebar`、`/download`、`/install.sh` | 无 | 内置的飞书侧边栏补丁包：版本与 SHA-256、补丁包下载、安装脚本；未内置时返回 404 |
 | `GET /api/lark-sidebar/hot`、`/sidebar.js` | 无 | 侧边栏热更新：元信息（热更新协议版本、版本号、`sidebar.js` 字节数与 SHA-256，不含任何 URL）与 `sidebar.js` 原文；未内置时返回 404 |
@@ -120,6 +124,8 @@ npm run typecheck && npm test && npm run build
 - 「🕘 最近」按 StickerHub 账号保存在后端，同一账号的所有设备看到同一份列表（含移除），重新登录或换设备后不丢失。本机保留一份离线缓存：后端不可达时照常显示与记录，恢复后自动补传；从只存本机的旧版本升级后，第一次同步会把本机已有的记录合并上传（排在其他设备的真实使用记录之后）。设置页「登录」下方显示最近一次同步状态与待上传条数
 - 设置页「诊断信息」：一键采集飞书界面结构（元素类名、位置、计算样式、输入框工具栏的按钮与 SVG 图标结构及其外层容器、原生表情面板的内容区 / 根容器 / 外层弹窗定位结果、原生表情按钮识别方式、主题 CSS 变量）为 JSON 并复制，用于飞书客户端升级后排查适配（飞书桌面端没有开发者控制台）。设置页本身就在表情面板里，「立即采集并复制」直接采集当前页面；需要采集原生贴纸页时用「3 秒后采集并复制」，点击后在倒计时内切到飞书原生贴纸 Tab。剪贴板不可用时改为在设置页显示只读文本框供手动复制。采集只读：不改动页面，也不改动侧边栏的发送状态；不读取任何文本内容、输入框内容、图片地址、Cookie 或 localStorage 中的数据，因此不含聊天内容、昵称、会话名、后端地址和 Sync Token。按钮的 `aria-label` / `title` 只保留内置白名单中的通用界面标签（如「表情」「图片」「Emoji」），其他一律置空；SVG 只记录是否使用 fill / stroke，不记录取值；样式与主题变量中含 `url(...)` 或网址的值会被丢弃；某一项采集出错时只记录固定错误码。原生表情面板只认可见的节点，已隐藏的残留节点不算
 - 诊断信息还附带两项排查数据（同样只读、脱敏）：`runtimeProbe` 探测渲染层能力——`<meta>` CSP 原文、`new Function` / 内联 `<script>` / `blob:` `<script>` 能否执行（测试脚本只设置一个探测标志，执行后立即移除并撤销 blob 地址）、能否写入 200 KB 本地存储（测试键写入后立即删除）、`LarkAPI` / `ShellAPI` 上名字与外链相关的属性路径及类型（只读枚举，不调用）；`nativeStickerProbe` 取前 2 个可见的原生贴纸格，从其 React Fiber 向上最多 15 层输出组件类型、宿主标签与类名、props 键名，以及形如图片 key 的字段路径、长度和前缀类别，另附最近一次点击原生贴纸的摘要（只有匹配的选择器、是否找到树根 / 格子路径、停止原因码、是否找到 key 五项）；不输出任何 key 值、图片地址或文本。枚举 props、组件名、`LarkAPI` / `ShellAPI` 以及诊断用的发送入口检查都只看自身属性描述符：getter 只标记为 accessor、不执行，数组只按下标 0–2 取描述符，非字符串的 key 不做字符串转换；类名中含网址、图片 key 或长数字串的词整体丢弃。设置页另有「测试 <a> 打开浏览器」「测试 window.open」两个外链测试按钮，只打开已配置的后端根地址（未配置时为 `https://example.com`），不带 Token 或其他参数，`window.open` 只记录返回值类型与异常名。
+- 设置页「诊断信息」的「上传诊断」：采集与「立即采集并复制」相同的诊断 JSON（另含下面的 `nativeCapabilities`），以本设备的 Sync Token 上传到后端，成功后显示诊断编号（`XXXX-XXXX`），把编号告诉维护者即可，不用复制粘贴。只上传白名单内的结构化分区；调试控制台只上传行数、被丢弃行数、各级别计数与是否被 CSP 拦截，不上传代码和输出内容（输出可能含聊天正文）。上传前在本机去掉本设备 Sync Token、后端地址、`shst_` 令牌、Bearer 凭据、Cookie 与 URL 查询参数。「我上传的诊断」列出本账号已上传的编号并可逐条删除，诊断在后端保留 7 天后自动删除
+- 诊断信息中的 `nativeCapabilities` 为表情面板改版探测四项飞书原生能力：`readFavorites`（不依赖原生面板能否读到 ❤️ 收藏列表的 key、缩略图与顺序）、`addFavorite`（原生「添加到收藏」入口）、`deleteFavorite`（删除一条收藏的入口，只定位，**绝不调用**）、`listStickerSets`（能否枚举其他原生贴纸包），每项给出 `available` / `partial` / `entry_found`（只找到函数、命令或接口入口，未调用）/ `unavailable` 与入口路径：`readFavorites` 需要名字像收藏、元素带 key 与缩略图的列表才算 `available`；`listStickerSets` 需要包标识、包名、封面与贴纸列表四项结构证据齐全才算 `available`，只有部分字段时为 `partial`；其他贴纸数组（如最近使用）只记入 `scan.stickerListClues` 作为线索，不参与判定。线索来自所有 React 根的 Fiber（组件 props、hooks 状态、类组件实例字段，只看自身数据属性）、Redux 形态 store 的 `getState()`（唯一会调用的页面函数，纯读取）、webpack 模块源码中的飞书 SDK 命令常量（只读源码文本，不执行模块）以及 `LarkAPI` / `ShellAPI` 的属性路径；输出只有组件名、键名路径、命令常量、数组长度与字段名，不含 key、图片地址或文本；`panelOpen` 标明采集时原生表情面板是否打开（探测「不依赖面板」时请关闭面板后在设置页采集）
 - 设置页「诊断信息」下方有默认收起的「调试控制台（高级）」，供没有开发者工具时排查：多行输入框（⌘+Enter 或「运行」执行，按键不会传给飞书快捷键）、「清空」「复制输出」，输出区限长并在内部滚动。代码通过 `new Function` 执行：单个表达式显示返回值，多条语句需要返回值时写 `return`，Promise 会等待结果，异常会显示出来；代码中的 `console.log` / `warn` / `error` 会显示在输出区，同时转发给飞书原生 console。飞书 CSP 禁止 `new Function` 时会提示不可用，不会崩溃。这里执行的是任意 JS，不要粘贴来源不明的代码；输出可能包含聊天内容或 Token，转发前请自行检查。
 
 工具只依赖 macOS 自带的 Python 3 标准库，修改的唯一文件是飞书 App 内的 `lark-api.asar`（在其中的 `lark-api-injected.js` 末尾追加一段带标记的脚本），不修改 `Info.plist`。
@@ -266,6 +272,7 @@ WEB_CORS_ALLOWED_ORIGINS=
 WEB_FORWARDED_ALLOW_IPS=127.0.0.1
 WEB_STATIC_DIR=
 WEB_LARK_SIDEBAR_DIR=
+WEB_DIAGNOSTICS_ADMIN_TOKEN=
 ```
 
 说明：
@@ -287,6 +294,7 @@ WEB_LARK_SIDEBAR_DIR=
 - `WEB_FORWARDED_ALLOW_IPS`：信任其 `X-Forwarded-For` / `X-Forwarded-Proto` 头的反向代理 IP（逗号分隔），默认 `127.0.0.1`；用于限流识别真实客户端 IP
 - `WEB_STATIC_DIR`：Web 控制台前端构建产物目录；留空时 Docker 镜像使用内置的控制台（`/app/web`），本地 `uv run` 不挂载
 - `WEB_LARK_SIDEBAR_DIR`：飞书 macOS 侧边栏补丁包目录（`python3 lark_sidebar/build_bundle.py --out <目录>` 的产物）；留空时 Docker 镜像使用内置的补丁包（`/app/lark-sidebar`），本地 `uv run` 不提供下载。启动时按 `manifest.json` 校验大小与 SHA-256，不符时不对外提供
+- `WEB_DIAGNOSTICS_ADMIN_TOKEN`：诊断管理接口（`/api/admin/diagnostics`）的管理令牌，至少 32 位（可用 `openssl rand -hex 32` 生成）；留空时管理接口关闭（返回 404），侧边栏仍可上传与删除自己的诊断。只在服务端配置，不要发给侧边栏用户
 - 环境变量留空（如 `KEY=`）等同于未设置，使用默认值
 - 飞书需在应用后台开启机器人收发消息权限(im:message)以及获取与上传图片或文件资源权限(im:resource) ![lark_permission.png](docs/lark_permission.png)
 - 飞书事件添加接收消息(im.message.receive_v1)并启用长连接事件能力。 ![lark_event.png](docs/lark_event.png)
@@ -350,6 +358,7 @@ docker compose -f docker-compose.local.yml logs -f stickerhub
 - 程序启动时自动升级库结构（版本记录在 SQLite `user_version`）。已有数据的库升级前会在同目录生成 `stickerhub.db.bak-v<旧版本>-<时间戳>` 备份（如 `bak-v0-…`、`bak-v2-…`），原有绑定会自动关联到新的账号记录，升级后可确认运行正常再自行删除备份。
 - schema v3 把 `sync_tokens` 从每个账号一个令牌改为每台设备一个（同一事务内重建该表），已签发的令牌原样保留，已连接的侧边栏无需重新登录；同时新增一键登录的授权请求表 `device_auth_requests`。v3 库无法被旧版本程序打开，回退旧版本需要恢复升级前的备份。
 - schema v4 只新增「最近使用」同步表 `recent_stickers`，不改动已有表与数据；v4 库同样无法被旧版本程序打开，回退需要恢复升级前的 `bak-v3-…` 备份。
+- schema v5 只新增一键上传诊断表 `diagnostic_reports`，不改动已有表与数据（`recent_stickers` 原样保留）；v5 库同样无法被旧版本程序打开，回退需要恢复升级前的 `bak-v4-…` 备份。
 - 降级到旧版本前请先恢复升级前的备份；新版本程序拒绝打开高于自身支持版本的库。
 - 使用 Docker Compose 时，`./data` 已挂载到容器内 `/app/data`，库与素材都会持久化。
 - 启用 Web 后，会话、Sync Token、绑定码以及一键登录的设备码与确认码在库中只保存哈希；素材签名 URL 的密钥在首次启动时随机生成并保存在库中，更换库会使已签发的素材链接失效。

@@ -35,7 +35,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.0';
+var STICKERHUB_LARK_VERSION = '1.8.1';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -2274,7 +2274,8 @@ var SHL = (function () {
   }
 
   // 只读枚举：只通过属性描述符判断类型，不执行 getter、不调用函数、不写入；路径段一律按标识符过滤
-  function probeExternalApi(win, name) {
+  function probeExternalApi(win, name, nameRe) {
+    var re = nameRe || PROBE_API_RE;
     var top = describeProp(win, name);
     if (top.accessor) return { type: 'accessor', candidates: [], scanned: 0, truncated: false };
     if (top.error) return { type: 'throws', candidates: [], scanned: 0, truncated: false };
@@ -2296,7 +2297,7 @@ var SHL = (function () {
         var desc = describeProp(cur.obj, names[i]);
         var v = desc.value;
         var type = desc.accessor ? 'accessor' : desc.error ? 'throws' : 'value' in desc ? valueType(v) : 'unknown';
-        if (PROBE_API_RE.test(seg)) {
+        if (re.test(seg)) {
           if (out.candidates.length >= PROBE_API_HITS_MAX) { out.truncated = true; return out; }
           out.candidates.push({ path: path, type: type });
         }
@@ -2343,6 +2344,498 @@ var SHL = (function () {
         anchorTestClicks: toNumber(env.anchorClicks),
       };
     });
+  }
+
+  // ---------------------------------------------------------------- diagnostics：面板改版原生能力探测（只读、脱敏）
+  /*
+   * nativeCapabilities：表情面板改版前确认四项飞书原生能力，只定位入口，不调用任何写操作：
+   * - readFavorites：不依赖原生面板界面，能否读到 ❤️ 收藏列表（key、缩略图、顺序）；
+   * - addFavorite：原生「添加到收藏」（＋）入口；
+   * - deleteFavorite：删除一条 ❤️ 收藏的入口（只定位，绝不调用）；
+   * - listStickerSets：能否枚举其他原生贴纸包（包名、封面、贴纸列表）。
+   * 线索来源（都只读自身数据属性，不执行 getter）：
+   * 1. 所有 React 根的已提交 Fiber 树：组件 props、函数组件 hooks 的 memoizedState、类组件实例字段，
+   *    按键名找函数入口，按结构找「元素形如贴纸」的数组（收藏列表）与「元素含贴纸数组」的数组（贴纸包）；
+   *    遇到 Redux 形态的 store（自身带 getState / dispatch / subscribe 函数）时调用一次 getState()
+   *    （Redux 约定的纯读取）再按同样规则查找，这是本探测唯一会调用的页面函数；
+   * 2. webpack 模块工厂函数的源码文本（Function.prototype.toString，不执行模块）里的飞书 SDK 命令常量
+   *    （形如 UPLOAD_SECURE_IMAGE_CMD 的 `编号|Request|Response|版本|命令名`）；
+   * 3. LarkAPI / ShellAPI 上名字与贴纸、表情、收藏相关的属性路径（同 externalLinkApis 的只读枚举）。
+   * 输出只有组件名、键名路径、命令常量、数组长度与字段名，不含任何 key、URL、文本取值。
+   * 每项状态：available（读到完整数据结构）/ partial（读到数据但结构证据不全）/ entry_found（只找到可调用入口，
+   * 未调用）/ unavailable；判定见 capFinalize。
+   */
+  var CAP_NAMES = ['readFavorites', 'addFavorite', 'deleteFavorite', 'listStickerSets'];
+  var CAP_SUBJECT = '(sticker|emoji|emotion|face|favou?r|collect|meme)';
+  var CAP_FN_RES = {
+    readFavorites: new RegExp('^(on|handle)?(get|fetch|load|pull|query|list|refresh|sync|read)\\w*' + CAP_SUBJECT, 'i'),
+    addFavorite: new RegExp('^(on|handle)?(add|create|save|collect|favou?r|upload|put|insert)\\w*' + CAP_SUBJECT, 'i'),
+    deleteFavorite: new RegExp('^(on|handle)?(delete|remove|del|unfavou?r|uncollect|cancel|drop)\\w*' + CAP_SUBJECT, 'i'),
+    listStickerSets: /(sticker|emotion|emoji)_?(set|pack|package|group|album|tab)s?/i,
+  };
+  var CAP_FAVORITE_NAME_RE = /favou?r|collect|custom|my|user|self|heart|like/i;
+  var CAP_SET_FIELD_RE = /^(sticker_?set_?id|set_?id|pack_?id|package_?id|stickerSetId|stickerPackId)$/i;
+  var CAP_SET_NAME_RE = /^(name|title|display_?name|set_?name|pack_?name|label)$/i;
+  var CAP_SET_COVER_RE = /cover|icon|thumb|logo|preview|poster/i;
+  var CAP_API_RE = /sticker|emoji|emotion|favou?r|collect/i;
+  var CAP_CMD_RE = /(\d{1,5})\|([A-Za-z0-9_.]{1,80})\|([A-Za-z0-9_.]{1,80})\|(\d{1,3})\|([A-Z][A-Z0-9_]{2,60})/g;
+  var CAP_CONST_RE = /["']([A-Z][A-Z0-9_]{0,40}(?:STICKER|EMOTION|FAVOR|COLLECT)[A-Z0-9_]{0,40})["']/g;
+  var CAP_CMD_SUBJECT_RE = /STICKER|EMOJI|EMOTION|FAVOR|COLLECT|MEME/;
+  var CAP_CMD_VERBS = {
+    readFavorites: /GET|PULL|FETCH|MGET|LIST|QUERY|LOAD|SYNC/,
+    addFavorite: /ADD|CREATE|PUT|UPLOAD|SAVE|PATCH|UPDATE/,
+    deleteFavorite: /DELETE|REMOVE|DEL_|PATCH|UPDATE/,
+  };
+  var CAP_CMD_SET_RE = /STICKER_?SET|PACK|PACKAGE/;
+  var CAP_HITS_MAX = 20;
+  var CAP_FIELDS_MAX = 24;
+  var CAP_WALK_DEPTH = 4;
+  var CAP_WALK_BUDGET = 300000;
+  var CAP_HOOKS_MAX = 30;
+  var CAP_MODULES_MAX = 40000;
+  var CAP_SOURCE_CHARS_MAX = 80 * 1024 * 1024;
+  var CAP_CMDS_MAX = 80;
+
+  // 已访问对象集合：优先 WeakSet（大树下避免数组 indexOf 的平方开销）
+  function seenSet() {
+    if (typeof WeakSet === 'function') return new WeakSet();
+    var list = [];
+    return {
+      has: function (v) { return list.indexOf(v) !== -1; },
+      add: function (v) { list.push(v); },
+    };
+  }
+
+  function capResult() {
+    var out = {};
+    CAP_NAMES.forEach(function (n) { out[n] = { status: 'unavailable', entries: [] }; });
+    return out;
+  }
+
+  function capAdd(result, name, entry) {
+    var cap = result[name];
+    if (cap.entries.length >= CAP_HITS_MAX) { cap.truncated = true; return; }
+    if (cap.entries.some(function (e) { return e.kind === entry.kind && e.path === entry.path; })) return;
+    cap.entries.push(entry);
+  }
+
+  // 形如贴纸的数组元素：只看第一个元素，结构判断同 stickerImageOf（只读数据属性）
+  function stickerShape(value) {
+    var found = stickerImageOf(value, dataProp);
+    if (!found) return null;
+    var image = objProp(value, 'image', dataProp) || objProp(value, 'imageSource', dataProp) || value;
+    // 缩略图证据：thumbnail / middle 对象或 urls 数组（source 只是 key 所在位置，不算缩略图）
+    var thumb = Boolean(objProp(image, 'thumbnail', dataProp) || Array.isArray(dataProp(image, 'urls')) ||
+      objProp(image, 'middle', dataProp));
+    return { hasKey: true, hasThumb: thumb };
+  }
+
+  function firstItem(arr) {
+    var d = describeProp(arr, '0');
+    return d.value && typeof d.value === 'object' ? d.value : null;
+  }
+
+  function arrayLength(arr) {
+    var n = dataProp(arr, 'length');
+    return typeof n === 'number' ? n : 0;
+  }
+
+  // 某个键名命中 re 且取值非空（只看取值类型，不输出取值）
+  function hasFieldLike(value, keys, re, accept) {
+    return keys.some(function (k) {
+      if (!re.test(k)) return false;
+      var v = dataProp(value, k);
+      return accept(v);
+    });
+  }
+
+  function isNonEmptyString(v) { return typeof v === 'string' && v.length > 0; }
+  function isCoverValue(v) { return isNonEmptyString(v) || (v !== null && typeof v === 'object' && !Array.isArray(v)); }
+
+  /*
+   * 贴纸包结构证据：包标识（setId 类字段）、包名（字符串）、封面（字符串或对象）、贴纸列表（元素形如贴纸的数组）。
+   * 既没有贴纸列表、也没有包标识的元素不算贴纸包；四项齐全才算 complete。
+   */
+  function stickerSetShape(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    if (stickerImageOf(value, dataProp)) return null; // 元素本身是贴纸，不是包
+    var keys;
+    try { keys = Object.keys(value).slice(0, 60); } catch (e) { return null; }
+    var stickersField = '';
+    for (var i = 0; i < keys.length && !stickersField; i++) {
+      var v = dataProp(value, keys[i]);
+      if (Array.isArray(v) && arrayLength(v) > 0 && stickerShape(firstItem(v))) stickersField = safeSegment(keys[i]);
+    }
+    var isId = function (v) { return isNonEmptyString(v) || typeof v === 'number'; };
+    var hasExplicitId = hasFieldLike(value, keys, CAP_SET_FIELD_RE, isId);
+    // 泛名 id 只在已有贴纸列表时算包标识，避免把任意带 id 的对象数组（消息、成员等）当成贴纸包
+    if (!stickersField && !hasExplicitId) return null;
+    var hasSetId = hasExplicitId || hasFieldLike(value, keys, /^id$/i, isId);
+    var hasName = hasFieldLike(value, keys, CAP_SET_NAME_RE, isNonEmptyString);
+    var hasCover = hasFieldLike(value, keys, CAP_SET_COVER_RE, isCoverValue);
+    return {
+      stickersField: stickersField, hasSetId: hasSetId, hasName: hasName, hasCover: hasCover,
+      hasStickers: Boolean(stickersField), complete: Boolean(stickersField) && hasSetId && hasName && hasCover,
+    };
+  }
+
+  function classifyFnName(name) {
+    var hits = [];
+    if (CAP_FN_RES.deleteFavorite.test(name)) hits.push('deleteFavorite');
+    else if (CAP_FN_RES.addFavorite.test(name)) hits.push('addFavorite');
+    else if (CAP_FN_RES.readFavorites.test(name)) hits.push('readFavorites');
+    if (CAP_FN_RES.listStickerSets.test(name)) hits.push('listStickerSets');
+    return hits;
+  }
+
+  function isReduxStore(v) {
+    return typeof dataProp(v, 'getState') === 'function' && typeof dataProp(v, 'dispatch') === 'function' &&
+      typeof dataProp(v, 'subscribe') === 'function';
+  }
+
+  /*
+   * 在一个值里按键名 / 结构找线索。ctx：{ result, budget, seen, stores }；path 为已过滤的标识符路径。
+   * 数组只看第一个元素，不遍历下标；DOM、React 元素与 Fiber 不展开。
+   */
+  function capWalk(ctx, value, path, depth) {
+    if (!value || typeof value !== 'object' || depth > CAP_WALK_DEPTH) return;
+    if (ctx.seen.has(value) || isOpaqueValue(value)) return;
+    ctx.seen.add(value);
+    if (isReduxStore(value)) {
+      ctx.stores.push({ store: value, path: path });
+      return;
+    }
+    if (Array.isArray(value)) {
+      var first = firstItem(value);
+      if (first) capWalk(ctx, first, path + '[0]', depth + 1);
+      return;
+    }
+    var keys;
+    try { keys = Object.keys(value); } catch (e) { return; }
+    for (var i = 0; i < keys.length; i++) {
+      if (ctx.budget.left-- <= 0) { ctx.budget.truncated = true; return; }
+      var seg = safeSegment(keys[i]);
+      if (seg === '*' || DIAG_SKIP_PROPS.indexOf(seg) !== -1) continue;
+      var v = dataProp(value, keys[i]);
+      var p = path + '.' + seg;
+      if (typeof v === 'function') {
+        classifyFnName(seg).forEach(function (cap) { capAdd(ctx.result, cap, { kind: 'function', path: p }); });
+        continue;
+      }
+      if (Array.isArray(v) && arrayLength(v) > 0) {
+        var item = firstItem(v);
+        var shape = item ? stickerShape(item) : null;
+        if (shape) {
+          var list = {
+            kind: 'sticker_list', path: p, length: arrayLength(v), fields: safeKeysOf(item, CAP_FIELDS_MAX),
+            hasKey: shape.hasKey, hasThumb: shape.hasThumb, ordered: true,
+          };
+          // 名字像收藏的列表才归到 readFavorites；其他贴纸数组（最近使用、某个包的内容等）只作线索，不判定任何能力
+          if (CAP_FAVORITE_NAME_RE.test(seg)) capAdd(ctx.result, 'readFavorites', list);
+          else if (ctx.clues.length < CAP_HITS_MAX) ctx.clues.push(list);
+          continue;
+        }
+        var set = item ? stickerSetShape(item) : null;
+        if (set) {
+          capAdd(ctx.result, 'listStickerSets', {
+            kind: 'sticker_sets', path: p, length: arrayLength(v), fields: safeKeysOf(item, CAP_FIELDS_MAX),
+            stickersField: set.stickersField, hasSetId: set.hasSetId, hasName: set.hasName,
+            hasCover: set.hasCover, hasStickers: set.hasStickers, complete: set.complete,
+          });
+          continue;
+        }
+      }
+      if (v && typeof v === 'object') capWalk(ctx, v, p, depth + 1);
+    }
+  }
+
+  // 函数组件的 hooks 链（memoizedState.next），最多 CAP_HOOKS_MAX 个
+  function hookStates(fiber) {
+    var out = [];
+    var hook = dataProp(fiber, 'memoizedState');
+    for (var i = 0; hook && typeof hook === 'object' && i < CAP_HOOKS_MAX; i++) {
+      if (!('next' in hook) || isOpaqueValue(hook)) break;
+      out.push(dataProp(hook, 'memoizedState'));
+      hook = dataProp(hook, 'next');
+    }
+    return out;
+  }
+
+  function fiberLabel(fiber) {
+    return fiberTypeName(dataProp(fiber, 'type')) || ('tag' + String(dataProp(fiber, 'tag')));
+  }
+
+  function capScanFiberRoot(ctx, root, limit) {
+    var stack = [root];
+    var visited = 0;
+    while (stack.length) {
+      if (visited >= limit) { ctx.fiberTruncated = true; return visited; }
+      var node = stack.pop();
+      visited++;
+      var tag = dataProp(node, 'tag');
+      var label = fiberLabel(node);
+      if (tag !== 5 && tag !== 6) {
+        capWalk(ctx, dataProp(node, 'memoizedProps'), label + '.props', 1);
+        if (tag === 0 || tag === 11 || tag === 15) {
+          hookStates(node).forEach(function (st, i) { capWalk(ctx, st, label + '.hook' + i, 1); });
+        } else if (tag === 1) {
+          var inst = dataProp(node, 'stateNode');
+          if (inst && typeof inst === 'object' && !isOpaqueValue(inst)) capWalk(ctx, inst, label + '.instance', 1);
+        }
+      }
+      var sib = dataProp(node, 'sibling');
+      if (sib) stack.push(sib);
+      var child = dataProp(node, 'child');
+      if (child) stack.push(child);
+    }
+    return visited;
+  }
+
+  // Redux store：调用一次 getState()（纯读取），再按同样规则查找
+  function capScanStores(ctx) {
+    var out = [];
+    ctx.stores.slice(0, 5).forEach(function (s) {
+      var state;
+      try { state = dataProp(s.store, 'getState').call(s.store); } catch (e) {
+        out.push({ path: s.path, error: errorName(e) });
+        return;
+      }
+      var keys = state && typeof state === 'object' ? safeKeysOf(state, 60) : [];
+      out.push({ path: s.path, stateKeys: keys });
+      capWalk(ctx, state, s.path + '.getState()', 1);
+    });
+    return out;
+  }
+
+  function fnSource(fn) {
+    try { return Function.prototype.toString.call(fn); } catch (e) { return ''; }
+  }
+
+  // webpack 模块工厂源码里的飞书 SDK 命令常量（只读源码文本，不执行模块）
+  function capScanModules(win) {
+    var out = { chunkGlobals: [], modules: 0, commands: [], constants: [], truncated: false };
+    var chars = 0;
+    ownNames(win).filter(function (n) { return /^webpack(Chunk|Jsonp)/.test(n); }).slice(0, 5).forEach(function (name) {
+      out.chunkGlobals.push(safeSegment(name));
+      var chunks = dataProp(win, name);
+      if (!Array.isArray(chunks)) return;
+      var n = arrayLength(chunks);
+      for (var i = 0; i < n && !out.truncated; i++) {
+        var chunk = dataProp(chunks, String(i));
+        var mods = Array.isArray(chunk) ? dataProp(chunk, '1') : null;
+        if (!mods || typeof mods !== 'object') continue;
+        var ids;
+        try { ids = Object.keys(mods); } catch (e) { continue; }
+        for (var j = 0; j < ids.length; j++) {
+          if (out.modules >= CAP_MODULES_MAX || chars >= CAP_SOURCE_CHARS_MAX) { out.truncated = true; break; }
+          var fn = dataProp(mods, ids[j]);
+          if (typeof fn !== 'function') continue;
+          out.modules++;
+          var src = fnSource(fn);
+          chars += src.length;
+          if (!CAP_CMD_SUBJECT_RE.test(src)) continue;
+          var m;
+          CAP_CMD_RE.lastIndex = 0;
+          while ((m = CAP_CMD_RE.exec(src)) && out.commands.length < CAP_CMDS_MAX) {
+            if (CAP_CMD_SUBJECT_RE.test(m[5]) && out.commands.indexOf(m[0]) === -1) out.commands.push(m[0]);
+          }
+          CAP_CONST_RE.lastIndex = 0;
+          while ((m = CAP_CONST_RE.exec(src)) && out.constants.length < CAP_CMDS_MAX) {
+            if (out.constants.indexOf(m[1]) === -1) out.constants.push(m[1]);
+          }
+        }
+      }
+    });
+    return out;
+  }
+
+  function commandName(cmd) {
+    var parts = String(cmd).split('|');
+    return parts[parts.length - 1];
+  }
+
+  function classifyCommand(name) {
+    var hits = [];
+    if (CAP_CMD_SET_RE.test(name)) hits.push('listStickerSets');
+    if (CAP_CMD_VERBS.deleteFavorite.test(name)) hits.push('deleteFavorite');
+    if (CAP_CMD_VERBS.addFavorite.test(name)) hits.push('addFavorite');
+    if (CAP_CMD_VERBS.readFavorites.test(name) && !CAP_CMD_SET_RE.test(name)) hits.push('readFavorites');
+    return hits;
+  }
+
+  /*
+   * 状态判定：
+   * - readFavorites：名字像收藏、元素带 key 与缩略图的列表 → available；列表缺缩略图 → partial；
+   * - listStickerSets：包标识、包名、封面、贴纸列表四项齐全的包列表 → available；只有部分字段 → partial；
+   * - 其余：只找到函数 / 命令 / 接口入口 → entry_found；什么都没有 → unavailable。
+   */
+  function capFinalize(result) {
+    CAP_NAMES.forEach(function (name) {
+      var cap = result[name];
+      var data = cap.entries.filter(function (e) { return e.kind === 'sticker_list' || e.kind === 'sticker_sets'; });
+      var complete = data.some(function (e) { return e.kind === 'sticker_sets' ? e.complete : e.hasKey && e.hasThumb; });
+      if (complete) cap.status = 'available';
+      else if (data.length) cap.status = 'partial';
+      else if (cap.entries.length) cap.status = 'entry_found';
+    });
+    return result;
+  }
+
+  /*
+   * env：{ win, roots: FiberRoot.current 数组, panelOpen: 采集时原生表情面板是否打开, fiberLimit }
+   */
+  function probeNativeCapabilities(env) {
+    var win = env.win;
+    var result = capResult();
+    var ctx = {
+      result: result, budget: { left: CAP_WALK_BUDGET, truncated: false }, seen: seenSet(), stores: [], clues: [],
+    };
+    var roots = (env.roots || []).filter(Boolean).slice(0, 5);
+    var fibers = 0;
+    roots.forEach(function (root) { fibers += capScanFiberRoot(ctx, root, env.fiberLimit || FIBER_SCAN_LIMIT); });
+    var stores = capScanStores(ctx);
+    var modules = diagSection(function () { return capScanModules(win); });
+    (modules.commands || []).forEach(function (cmd) {
+      classifyCommand(commandName(cmd)).forEach(function (cap) { capAdd(result, cap, { kind: 'sdk_command', path: cmd }); });
+    });
+    (modules.constants || []).forEach(function (c) {
+      classifyCommand(c).forEach(function (cap) { capAdd(result, cap, { kind: 'sdk_constant', path: c }); });
+    });
+    var apis = {};
+    PROBE_API_NAMES.forEach(function (name) {
+      try { apis[name] = probeExternalApi(win, name, CAP_API_RE); } catch (e) { apis[name] = { error: DIAG_ERROR_CODE }; }
+      (apis[name].candidates || []).forEach(function (c) {
+        var seg = c.path.split('.').pop();
+        var caps = c.type === 'function' ? classifyFnName(seg) : [];
+        caps.forEach(function (cap) { capAdd(result, cap, { kind: 'lark_api', path: c.path }); });
+      });
+    });
+    return {
+      panelOpen: Boolean(env.panelOpen),
+      capabilities: capFinalize(result),
+      scan: {
+        roots: roots.length, fibers: fibers, fiberTruncated: Boolean(ctx.fiberTruncated),
+        walkTruncated: ctx.budget.truncated, stores: stores, modules: modules, larkApis: apis,
+        // 非收藏名的贴纸数组：只作线索（可能是最近使用或某个包的内容），不计入任何能力的判定
+        stickerListClues: ctx.clues,
+      },
+    };
+  }
+
+  // 页面上所有 React 根（从 body 下前若干元素的 Fiber 上溯得到，去重）
+  function reactRootsOf(doc, max) {
+    var roots = [];
+    var nodes = [];
+    try { nodes = Array.prototype.slice.call(doc.body.querySelectorAll('*'), 0, max || 800); } catch (e) { nodes = []; }
+    nodes.forEach(function (n) {
+      var f = fiberOf(n);
+      var root = f ? currentRootOf(f) : null;
+      if (root && roots.indexOf(root) === -1) roots.push(root);
+    });
+    return roots;
+  }
+
+  // ---------------------------------------------------------------- diagnostics：一键上传（脱敏载荷）
+  /*
+   * 设置页「上传诊断」：把脱敏诊断 JSON 以本设备 Sync Token 上传到后端，换回一个短编号。
+   * 只上传允许的结构化分区（DIAG_UPLOAD_SECTIONS，与后端白名单一致）；调试控制台只上传行数与各级别计数，
+   * 不上传任何代码、输出、命令或返回值文本（可能含聊天正文）。
+   * 上传前在本机再做一次脱敏（后端入库前还会兜底一次）：本机 Sync Token 与后端地址按原文抹去，
+   * 另去掉 shst_ 令牌、Bearer 凭据、Cookie 与 URL 查询参数。
+   */
+  var DIAG_UPLOAD_MAX = 256 * 1024;
+  var DIAG_UPLOAD_SECTIONS = [
+    'version', 'viewport', 'editors', 'nativePanel', 'toolbarScope', 'toolbarButtons', 'themeVars', 'emojiPanel',
+    'emojiButton', 'nativeStickerProbe', 'runtimeProbe', 'hotUpdate', 'nativeCapabilities',
+  ];
+  var CONSOLE_SUMMARY_LEVELS = ['input', 'result', 'info', 'log', 'warn', 'error'];
+  var DIAG_REDACTED = '[REDACTED]';
+  var DIAG_REDACTIONS = [
+    [/shst_[A-Za-z0-9_-]+/g, 'shst_' + DIAG_REDACTED],
+    [/\b(bearer)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 ' + DIAG_REDACTED],
+    [/\b(set-cookie|cookie)(\s*[:=]\s*)[^\r\n"\\]*/gi, '$1$2' + DIAG_REDACTED],
+    [/(https?:\/\/[^\s"'\\?#]*)\?[^\s"'\\#]*/gi, '$1?' + DIAG_REDACTED],
+  ];
+  var DIAG_CODE_RE = /^[A-Z2-9]{4}-[A-Z2-9]{4}$/;
+
+  function redactText(text, secrets) {
+    var out = String(text == null ? '' : text);
+    // 先按规则去掉链接参数与凭据，再按原文抹去本机令牌与后端地址（反过来会让链接规则匹配不到）
+    DIAG_REDACTIONS.forEach(function (r) { out = out.replace(r[0], r[1]); });
+    (secrets || []).forEach(function (s) {
+      var v = String(s == null ? '' : s);
+      if (v.length >= 8) out = out.split(v).join(DIAG_REDACTED);
+    });
+    return out;
+  }
+
+  function redactValue(value, secrets, depth) {
+    var d = depth || 0;
+    if (typeof value === 'string') return redactText(value, secrets);
+    if (!value || typeof value !== 'object' || d > 40) return value;
+    if (Array.isArray(value)) return value.map(function (v) { return redactValue(v, secrets, d + 1); });
+    var out = {};
+    Object.keys(value).forEach(function (k) { out[redactText(k, secrets)] = redactValue(value[k], secrets, d + 1); });
+    return out;
+  }
+
+  // 调试控制台摘要：只有行数、被丢弃的行数、各级别计数与是否被 CSP 拦截，不含任何文本
+  function summarizeConsole(lines, dropped) {
+    var out = { lines: 0, dropped: Math.max(0, toInt(dropped, 0)), csp_blocked: false };
+    CONSOLE_SUMMARY_LEVELS.forEach(function (l) { out[l] = 0; });
+    (Array.isArray(lines) ? lines : []).forEach(function (line) {
+      if (!line) return;
+      out.lines++;
+      if (CONSOLE_SUMMARY_LEVELS.indexOf(line.level) !== -1) out[line.level]++;
+      if (line.level === 'error' && line.text === CONSOLE_CSP_HINT) out.csp_blocked = true;
+    });
+    return out;
+  }
+
+  /*
+   * opts：{ report: 诊断对象, consoleLines: runner.lines(), consoleDropped, version, secrets: [token, server] }
+   * 返回 { body, bytes }；bytes 超过 DIAG_UPLOAD_MAX 时调用方应提示而非上传。
+   */
+  function buildDiagnosticUpload(opts) {
+    var o = opts || {};
+    var secrets = (o.secrets || []).filter(function (s) { return typeof s === 'string' && s; });
+    var report = o.report && typeof o.report === 'object' ? o.report : {};
+    var allowed = {};
+    DIAG_UPLOAD_SECTIONS.forEach(function (k) {
+      if (Object.prototype.hasOwnProperty.call(report, k)) allowed[k] = report[k];
+    });
+    var body = {
+      diagnostics: redactValue(allowed, secrets),
+      console: summarizeConsole(o.consoleLines, o.consoleDropped),
+      sidebar_version: VERSION_RE.test(String(o.version || '')) ? String(o.version) : '',
+    };
+    return { body: body, bytes: utf8Length(JSON.stringify(body)) };
+  }
+
+  function diagnosticsUrl(server, code) {
+    var srv = normalizeServer(server);
+    if (!srv) return '';
+    var base = srv + '/api/sync/diagnostics';
+    if (code == null) return base;
+    var c = String(code).toUpperCase();
+    return DIAG_CODE_RE.test(c) ? base + '/' + c : '';
+  }
+
+  function parseDiagnosticUpload(json) {
+    var code = json && typeof json.code === 'string' ? json.code.toUpperCase() : '';
+    if (!DIAG_CODE_RE.test(code)) throw new Error('上传诊断返回格式无效');
+    return { code: code, createdAt: toInt(json.created_at, 0), expiresAt: toInt(json.expires_at, 0) };
+  }
+
+  function parseDiagnosticList(json) {
+    var list = json && Array.isArray(json.diagnostics) ? json.diagnostics : [];
+    return list.filter(function (d) { return d && typeof d.code === 'string' && DIAG_CODE_RE.test(d.code.toUpperCase()); })
+      .map(function (d) {
+        return {
+          code: d.code.toUpperCase(), createdAt: toInt(d.created_at, 0), size: toInt(d.size, 0),
+          version: typeof d.sidebar_version === 'string' ? d.sidebar_version : '',
+        };
+      });
   }
 
   // ---------------------------------------------------------------- 轻量调试控制台（设置页「调试控制台（高级）」）
@@ -2500,6 +2993,7 @@ var SHL = (function () {
       console: local,
       clear: function () { buf = []; dropped = 0; if (typeof o.onChange === 'function') o.onChange(); },
       lines: function () { return buf.slice(); },
+      dropped: function () { return dropped; },
       text: function () {
         var head = dropped ? ['…已丢弃较早的 ' + dropped + ' 行'] : [];
         return head.concat(buf.map(function (l) { return l.text; })).join('\n');
@@ -3266,6 +3760,19 @@ var SHL = (function () {
     matchNativeCell: matchNativeCell,
     summarizeNativeClick: summarizeNativeClick,
     runRuntimeProbe: runRuntimeProbe,
+    probeNativeCapabilities: probeNativeCapabilities,
+    reactRootsOf: reactRootsOf,
+    classifyFnName: classifyFnName,
+    classifyCommand: classifyCommand,
+    redactText: redactText,
+    redactValue: redactValue,
+    buildDiagnosticUpload: buildDiagnosticUpload,
+    diagnosticsUrl: diagnosticsUrl,
+    parseDiagnosticUpload: parseDiagnosticUpload,
+    parseDiagnosticList: parseDiagnosticList,
+    summarizeConsole: summarizeConsole,
+    DIAG_UPLOAD_SECTIONS: DIAG_UPLOAD_SECTIONS,
+    DIAG_UPLOAD_MAX: DIAG_UPLOAD_MAX,
     probeLocalStorage: probeLocalStorage,
     probeExternalApis: probeExternalApis,
     externalTestUrl: externalTestUrl,
@@ -4769,6 +5276,8 @@ function stickerhubLarkBoot(win, doc, config) {
   // ---------------------------------------------------------------- diagnostics
 
   var diag = { countdown: 0, timer: null, output: '', busy: false, windowOpen: null, anchorClicks: 0 };
+  // 一键上传：mine 为「我上传的诊断」列表（null 表示未加载）
+  var up = { busy: false, code: '', expiresAt: 0, error: '', mine: null, listing: false };
 
   function renderDiagnostics(box) {
     box.appendChild(el('div', { class: 'shl-section', text: '诊断信息' }));
@@ -4797,9 +5306,165 @@ function stickerhubLarkBoot(win, doc, config) {
       el('button', { text: '测试 window.open', onclick: function () { testWindowOpen(testUrl); } }),
     ]));
     box.appendChild(out);
+    renderUpload(box);
     renderConsole(box);
     root.diag = { delayBtn: delayBtn, nowBtn: nowBtn, out: out };
     paintDiagnostics();
+  }
+
+  // ---------------------------------------------------------------- 一键上传诊断
+
+  function renderUpload(box) {
+    box.appendChild(el('div', {
+      class: 'shl-hint',
+      text: '上传诊断：把上面的诊断信息（另含面板改版所需的原生能力探测）以本设备的登录凭据上传到 StickerHub 后端，' +
+        '成功后显示一个编号，把编号告诉维护者即可，不用再复制粘贴。只上传界面结构与探测结果；调试控制台只上传行数与各级别' +
+        '计数，不上传代码和输出内容。上传前会在本机去掉 Token、Cookie、后端地址与链接参数。诊断在后端保留 7 天后自动删除，' +
+        '也可以随时在下面删除。',
+    }));
+    var uploadBtn = el('button', { class: 'shl-primary', onclick: uploadDiagnostics });
+    var mineBtn = el('button', { onclick: loadMyDiagnostics });
+    var status = el('div', {});
+    box.appendChild(el('div', { class: 'shl-row' }, [uploadBtn, mineBtn]));
+    box.appendChild(status);
+    root.up = { uploadBtn: uploadBtn, mineBtn: mineBtn, status: status };
+    paintUpload();
+  }
+
+  // 只更新上传区块，不整页重绘
+  function paintUpload() {
+    var u = root.up;
+    if (!u) return;
+    var busy = up.busy || diag.busy || diag.countdown > 0;
+    u.uploadBtn.textContent = up.busy ? '正在上传…' : '上传诊断';
+    u.uploadBtn.disabled = busy || !loggedIn();
+    u.mineBtn.textContent = up.listing ? '正在加载…' : '我上传的诊断';
+    u.mineBtn.disabled = up.listing || !loggedIn();
+    while (u.status.firstChild) u.status.removeChild(u.status.firstChild);
+    if (!loggedIn()) {
+      u.status.appendChild(el('div', { class: 'shl-hint', text: '登录后才能上传诊断。' }));
+      return;
+    }
+    if (up.error) u.status.appendChild(el('div', { class: 'shl-hint', text: up.error }));
+    if (up.code) {
+      u.status.appendChild(el('div', {}, [
+        doc.createTextNode('已上传，诊断编号：'),
+        el('code', { text: up.code }),
+        doc.createTextNode(' '),
+        el('button', { text: '复制编号', onclick: function () { copyText(up.code, '编号已复制'); } }),
+      ]));
+    }
+    if (up.mine) {
+      if (!up.mine.length) u.status.appendChild(el('div', { class: 'shl-hint', text: '当前账号没有已上传的诊断。' }));
+      up.mine.forEach(function (d) {
+        u.status.appendChild(el('div', { class: 'shl-row' }, [
+          el('code', { text: d.code }),
+          doc.createTextNode(' ' + formatTime(d.createdAt) + ' · ' + Math.ceil(d.size / 1024) + ' KB'),
+          el('button', { text: '删除', onclick: function () { deleteMyDiagnostic(d.code); } }),
+        ]));
+      });
+    }
+  }
+
+  function formatTime(sec) {
+    if (!sec) return '';
+    try { return new Date(sec * 1000).toLocaleString(); } catch (e) { return ''; }
+  }
+
+  function copyText(text, okMsg) {
+    var pending;
+    try { pending = win.navigator.clipboard.writeText(text); } catch (e) { pending = Promise.reject(e); }
+    Promise.resolve(pending).then(function () { toast(okMsg, 2000); }, function () {
+      toast('无法写入剪贴板，请手动选中复制', 3000);
+    });
+  }
+
+  function diagRequest(url, method, body) {
+    var init = {
+      method: method,
+      headers: { Authorization: 'Bearer ' + String(state.settings.token).trim() },
+      credentials: 'omit',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer',
+    };
+    if (body !== undefined) {
+      init.headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    return win.fetch(url, init).then(function (resp) {
+      if (resp.status === 204) return null;
+      return resp.json().catch(function () { return {}; }).then(function (json) {
+        if (resp.ok) return json;
+        if (resp.status === 401) throw new Error('登录已失效或本设备已被吊销，请重新「浏览器一键登录」');
+        if (resp.status === 404) throw new Error(json && json.detail ? String(json.detail) : '后端未启用诊断上传，请先升级后端');
+        if (resp.status === 429) throw new Error('操作过于频繁，请稍后再试');
+        throw new Error(json && typeof json.detail === 'string' ? json.detail : '请求失败（HTTP ' + resp.status + '）');
+      });
+    }, function () {
+      throw new Error('网络请求失败：请检查后端地址是否正确、能否从本机访问');
+    });
+  }
+
+  function uploadDiagnostics() {
+    if (up.busy || diag.busy || diag.countdown > 0 || !loggedIn()) return;
+    var url = SHL.diagnosticsUrl(state.settings.server);
+    if (!url) { toast('后端地址无效'); return; }
+    up.busy = true;
+    up.error = '';
+    up.code = '';
+    paintUpload();
+    runtimeProbe().then(function (runtime) {
+      var payload = SHL.buildDiagnosticUpload({
+        report: diagnosticsReport(runtime),
+        consoleLines: consoleRunner().lines(),
+        consoleDropped: consoleRunner().dropped(),
+        version: STICKERHUB_LARK_VERSION,
+        secrets: [String(state.settings.token || '').trim(), SHL.normalizeServer(state.settings.server)],
+      });
+      if (payload.bytes > SHL.DIAG_UPLOAD_MAX) {
+        throw new Error('诊断内容过大（' + Math.ceil(payload.bytes / 1024) + ' KB），请联系维护者处理，不要改为转发截图或日志（其中的内容未经脱敏）');
+      }
+      return diagRequest(url, 'POST', payload.body);
+    }).then(function (json) {
+      var res = SHL.parseDiagnosticUpload(json);
+      up.code = res.code;
+      up.expiresAt = res.expiresAt;
+      up.mine = null;
+      toast('诊断已上传，编号 ' + res.code, 4000);
+    }).catch(function (e) {
+      up.error = '上传失败：' + String((e && e.message) || e);
+    }).then(function () {
+      up.busy = false;
+      paintUpload();
+    });
+  }
+
+  function loadMyDiagnostics() {
+    var url = SHL.diagnosticsUrl(state.settings.server);
+    if (!url || up.listing) return;
+    up.listing = true;
+    up.error = '';
+    paintUpload();
+    diagRequest(url, 'GET').then(function (json) {
+      up.mine = SHL.parseDiagnosticList(json);
+    }).catch(function (e) {
+      up.error = '加载失败：' + String((e && e.message) || e);
+    }).then(function () {
+      up.listing = false;
+      paintUpload();
+    });
+  }
+
+  function deleteMyDiagnostic(code) {
+    var url = SHL.diagnosticsUrl(state.settings.server, code);
+    if (!url) return;
+    diagRequest(url, 'DELETE').then(function () {
+      if (up.mine) up.mine = up.mine.filter(function (d) { return d.code !== code; });
+      if (up.code === code) up.code = '';
+      toast('已删除诊断 ' + code, 2500);
+    }).catch(function (e) {
+      up.error = '删除失败：' + String((e && e.message) || e);
+    }).then(paintUpload);
   }
 
   // 只更新诊断区块，不整页重绘，避免冲掉设置页里尚未保存的输入
@@ -4859,6 +5524,7 @@ function stickerhubLarkBoot(win, doc, config) {
   }
 
   function paintDiagnostics() {
+    paintUpload();
     var d = root.diag;
     if (!d) return;
     var busy = diag.countdown > 0 || diag.busy;
@@ -4890,7 +5556,17 @@ function stickerhubLarkBoot(win, doc, config) {
     }, 1000);
   }
 
+  function nativeCapabilitiesProbe() {
+    var open = false;
+    try { open = Boolean(root.att && SHL.isAttached(root.att) && SHL.isPanelOpen(root.att, getStyle)); } catch (e) { open = false; }
+    return SHL.probeNativeCapabilities({ win: win, roots: SHL.reactRootsOf(doc), panelOpen: open });
+  }
+
   function diagnosticsText(runtime) {
+    return JSON.stringify(diagnosticsReport(runtime), null, 2);
+  }
+
+  function diagnosticsReport(runtime) {
     var editor = currentEditor();
     var status = 'no-editor';
     if (editor) {
@@ -4911,7 +5587,10 @@ function stickerhubLarkBoot(win, doc, config) {
       runtimeProbe: runtime || null,
     });
     try { report.hotUpdate = hotSummary(); } catch (e) { report.hotUpdate = { error: 'section_failed' }; }
-    return JSON.stringify(report, null, 2);
+    try { report.nativeCapabilities = nativeCapabilitiesProbe(); } catch (e) {
+      report.nativeCapabilities = { error: 'section_failed' };
+    }
+    return report;
   }
 
   function runtimeProbe() {
