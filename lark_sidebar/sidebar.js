@@ -538,28 +538,31 @@ var SHL = (function () {
   /*
    * 「最近使用」按账号同步到后端（POST/GET /api/sync/recent，Bearer Sync Token）。
    *
-   * 本机 localStorage 只是离线缓存，结构 { v: 2, server, account, accountFp, list, pending }：
-   * - list：最近一次从后端拿到的列表 [{ id, entry, at }]（entry 为 'packId:itemId' 或原生贴纸对象，at 为毫秒）；
-   * - pending：尚未确认上传的操作 [{ op: 'use'|'remove', id, entry, at, owner }]，每条记录只保留最后一次操作；
-   * - account / accountFp：后端返回的账号标识，以及得到它时所用的登录凭据指纹。
-   * 操作的 owner 标明它属于哪个账号：已知当前凭据对应的账号时为 'a:<账号>'，否则为 'f:<凭据指纹>'。
-   * 同步时只上传属于当前凭据的操作；后端返回账号后，其他账号的缓存与操作一律丢弃，
-   * 换账号登录不会把别人的记录合并进来。后端按记录取「使用 / 移除」中较新的时间戳，移除会留下墓碑，
-   * 其他设备的旧缓存合并上传时不会把已移除的条目加回来。后端不可达时照常读写本机缓存，恢复后再补传。
+   * 本机 localStorage 只是离线缓存，结构 { v: 3, list, listOwner, bindings, pending }：
+   * - list / listOwner：最近一次从后端拿到的列表 [{ id, entry, at }]（entry 为 'packId:itemId' 或原生贴纸对象，
+   *   at 为毫秒）及其所属账号（'<后端>|<账号>'）；
+   * - bindings：已确认的「登录凭据指纹 → 账号」对应关系 [{ fp, account }]，只有后端用该凭据返回过账号才记录；
+   * - pending：尚未确认上传的操作 [{ op: 'use'|'remove', id, entry, at, owner }]，每个归属下每条记录只保留最后一次操作。
+   * 操作的 owner 标明归属：凭据已确认账号时为 'a:<后端>|<账号>'，否则为 'f:<凭据指纹>'。
+   * 只有确认属于当前凭据对应账号的列表和操作才会显示和上传；未确认前只显示当前凭据自己的操作。
+   * 换凭据或退出登录时不删除待上传操作：先用旧凭据补传（再吊销旧令牌），补传失败的留在本机，
+   * 同一账号再次登录后补传；归属无法确认的操作既不显示也不交给其他账号。
+   * 后端按记录取「使用 / 移除」中较新的时间戳，移除会留下墓碑；重试同一操作由后端去重。
    */
-  var RECENT_STORE_VERSION = 2;
+  var RECENT_STORE_VERSION = 3;
   var RECENT_SYNC_BATCH = 20; // 单次请求最多的操作数
   // 单次请求体的字节预算：原生贴纸可能带最长 16 KB 的缩略图，按字节分批，保证不超过后端 64 KB 的请求体上限
   var RECENT_SYNC_BYTES = 56 * 1024;
   var RECENT_PENDING_MAX = 60;
+  var RECENT_BINDINGS_MAX = 8;
   // 旧版本（只存在本机、没有时间戳）的记录迁移时使用极早的时间戳：保持原有顺序，
   // 排在任何真实使用之后，也不会盖过其他设备已经同步的移除
   var RECENT_LEGACY_AT_BASE = 1000000;
   var HUB_RECENT_ID_RE = /^\d{1,18}:\d{1,18}$/;
   var MAX_SAFE_MS = 9007199254740991;
 
-  function emptyRecentStore(server) {
-    return { v: RECENT_STORE_VERSION, server: server || '', account: '', accountFp: '', list: [], pending: [] };
+  function emptyRecentStore() {
+    return { v: RECENT_STORE_VERSION, list: [], listOwner: '', bindings: [], pending: [] };
   }
 
   function validRecentId(id) {
@@ -580,19 +583,35 @@ var SHL = (function () {
     return isFinite(n) && n >= 1 && n <= MAX_SAFE_MS ? Math.floor(n) : 0;
   }
 
-  // 读取本机缓存：兼容旧结构 { fp, list }（只存在本机），旧记录转为待上传的使用操作
+  function validOwner(owner) {
+    return typeof owner === 'string' && /^[af]:./.test(owner);
+  }
+
+  function copyRecentStore(store) {
+    return {
+      v: RECENT_STORE_VERSION, list: store.list.slice(), listOwner: store.listOwner,
+      bindings: store.bindings.slice(), pending: store.pending.slice(),
+    };
+  }
+
+  // 读取本机缓存：兼容旧结构 { fp, list }（只存在本机），旧记录转为待上传的使用操作（归属旧凭据）
   function migrateRecentStore(raw) {
+    var store = emptyRecentStore();
     if (raw && typeof raw === 'object' && raw.v === RECENT_STORE_VERSION) {
-      var store = emptyRecentStore(typeof raw.server === 'string' ? raw.server : '');
-      store.account = typeof raw.account === 'string' ? raw.account : '';
-      store.accountFp = typeof raw.accountFp === 'string' ? raw.accountFp : '';
+      store.listOwner = typeof raw.listOwner === 'string' ? raw.listOwner : '';
       (Array.isArray(raw.list) ? raw.list : []).forEach(function (x) {
         var r = x && recentRecord(x.entry);
         var at = x && validAt(x.at);
         if (r && at) store.list.push({ id: r.id, entry: r.entry, at: at });
       });
+      (Array.isArray(raw.bindings) ? raw.bindings : []).forEach(function (b) {
+        if (b && typeof b.fp === 'string' && b.fp && typeof b.account === 'string' && b.account) {
+          store.bindings.push({ fp: b.fp, account: b.account });
+        }
+      });
+      store.bindings = store.bindings.slice(-RECENT_BINDINGS_MAX);
       (Array.isArray(raw.pending) ? raw.pending : []).forEach(function (x) {
-        if (!x || typeof x.owner !== 'string' || !validAt(x.at)) return;
+        if (!x || !validOwner(x.owner) || !validAt(x.at)) return;
         if (x.op === 'use') {
           var r = recentRecord(x.entry);
           if (r) store.pending.push({ op: 'use', id: r.id, entry: r.entry, at: validAt(x.at), owner: x.owner });
@@ -600,45 +619,49 @@ var SHL = (function () {
           store.pending.push({ op: 'remove', id: x.id, entry: null, at: validAt(x.at), owner: x.owner });
         }
       });
+      store.pending = store.pending.slice(-RECENT_PENDING_MAX);
       return store;
     }
     if (raw && typeof raw === 'object' && typeof raw.fp === 'string' && raw.fp && Array.isArray(raw.list)) {
-      var legacy = emptyRecentStore(raw.fp.split('|')[0]);
       var n = 0;
       raw.list.forEach(function (entry) {
         var r = recentRecord(entry);
         if (!r || n >= RECENT_MAX) return;
-        legacy.pending.push({ op: 'use', id: r.id, entry: r.entry, at: RECENT_LEGACY_AT_BASE - n, owner: 'f:' + raw.fp });
+        store.pending.push({ op: 'use', id: r.id, entry: r.entry, at: RECENT_LEGACY_AT_BASE - n, owner: 'f:' + raw.fp });
         n++;
       });
-      return legacy;
     }
-    return emptyRecentStore('');
+    return store;
   }
 
-  function accountKnown(store, fp) {
-    return Boolean(store && store.account && fp && store.accountFp === fp);
+  // 该凭据已确认的账号（'<后端>|<账号>'），未确认时为空串
+  function recentAccountOf(store, fp) {
+    if (!store || !fp) return '';
+    for (var i = store.bindings.length - 1; i >= 0; i--) {
+      if (store.bindings[i].fp === fp) return store.bindings[i].account;
+    }
+    return '';
   }
 
-  // 可以用当前凭据上传的操作归属
-  function recentSendOwners(store, fp) {
-    var owners = ['f:' + fp];
-    if (accountKnown(store, fp)) owners.push('a:' + store.account);
-    return owners;
+  // 属于当前凭据的操作归属：凭据自己的操作，以及（已确认时）该账号名下的操作
+  function recentOwners(store, fp) {
+    if (!fp) return [];
+    var account = recentAccountOf(store, fp);
+    return account ? ['f:' + fp, 'a:' + account] : ['f:' + fp];
   }
 
   // 本机显示用的最近使用列表（记录数组：字符串 ID 或原生贴纸对象），按使用时间倒序。
-  // 刚重新登录、还不知道新凭据对应哪个账号时，先照常显示本机缓存，等后端返回后再校正。
-  function recentView(store, server, fp) {
-    if (!store || !fp || !server || store.server !== server) return [];
-    var owners = recentSendOwners(store, fp);
-    if (store.account && !accountKnown(store, fp)) owners.push('a:' + store.account);
+  // 只显示确认属于当前凭据的内容：凭据尚未确认账号（如刚换令牌、请求失败）时只显示该凭据自己的操作。
+  function recentView(store, fp) {
+    if (!store || !fp) return [];
+    var account = recentAccountOf(store, fp);
+    var owners = recentOwners(store, fp);
     var map = {};
     function touch(id) {
       if (!map[id]) map[id] = { id: id, entry: null, usedAt: 0, removedAt: 0 };
       return map[id];
     }
-    if (store.account) {
+    if (account && store.listOwner === account) {
       store.list.forEach(function (x) {
         var m = touch(x.id);
         if (x.at > m.usedAt) { m.usedAt = x.at; m.entry = x.entry; }
@@ -660,11 +683,25 @@ var SHL = (function () {
       .map(function (m) { return m.entry; });
   }
 
+  // 超出上限时优先丢弃不属于当前凭据的最早操作，仍超出时才丢弃当前凭据的最早操作
+  function capPending(pending, owners) {
+    var out = pending.slice();
+    while (out.length > RECENT_PENDING_MAX) {
+      var idx = -1;
+      for (var i = 0; i < out.length; i++) {
+        if (owners.indexOf(out[i].owner) === -1 && (idx === -1 || out[i].at < out[idx].at)) idx = i;
+      }
+      if (idx === -1) idx = 0;
+      out.splice(idx, 1);
+    }
+    return out;
+  }
+
   // 记录一次本机操作：op 为 { op: 'use', entry } 或 { op: 'remove', id }；返回新的缓存（不修改入参）。
   // 时间戳严格递增，保证同一毫秒内的多次操作仍按先后排序。
-  function recordRecentOp(store, op, server, fp, nowMs) {
-    if (!server || !fp || !op) return store;
-    var base = store && store.server === server ? store : emptyRecentStore(server);
+  function recordRecentOp(store, op, fp, nowMs) {
+    if (!fp || !op) return store;
+    var base = store && store.v === RECENT_STORE_VERSION ? store : emptyRecentStore();
     var id;
     var entry = null;
     if (op.op === 'use') {
@@ -681,14 +718,15 @@ var SHL = (function () {
     base.list.forEach(function (x) { if (x.at > last) last = x.at; });
     base.pending.forEach(function (x) { if (x.at > last) last = x.at; });
     var at = Math.min(Math.max(Math.floor(Number(nowMs) || 0), last + 1), MAX_SAFE_MS);
-    var owner = accountKnown(base, fp) ? 'a:' + base.account : 'f:' + fp;
-    var pending = base.pending.filter(function (x) { return x.id !== id; });
-    pending.push({ op: op.op, id: id, entry: entry, at: at, owner: owner });
-    if (pending.length > RECENT_PENDING_MAX) pending = pending.slice(pending.length - RECENT_PENDING_MAX);
-    return {
-      v: RECENT_STORE_VERSION, server: base.server, account: base.account, accountFp: base.accountFp,
-      list: base.list.slice(), pending: pending,
-    };
+    var account = recentAccountOf(base, fp);
+    var owner = account ? 'a:' + account : 'f:' + fp;
+    var owners = recentOwners(base, fp);
+    var next = copyRecentStore(base);
+    // 同一归属下同一条记录只保留最后一次操作
+    next.pending = base.pending.filter(function (x) { return !(x.id === id && owners.indexOf(x.owner) !== -1); });
+    next.pending.push({ op: op.op, id: id, entry: entry, at: at, owner: owner });
+    next.pending = capPending(next.pending, owners);
+    return next;
   }
 
   function utf8Length(text) {
@@ -698,9 +736,9 @@ var SHL = (function () {
 
   // 本次要上传的一批操作（按时间先后，最多 RECENT_SYNC_BATCH 条、请求体不超过 RECENT_SYNC_BYTES）；
   // 没有时返回空数组（改为只读取）。第一条总会带上：单条操作远小于字节预算。
-  function recentOpsToSend(store, server, fp) {
-    if (!store || !fp || store.server !== server) return [];
-    var owners = recentSendOwners(store, fp);
+  function recentOpsToSend(store, fp) {
+    if (!store || !fp) return [];
+    var owners = recentOwners(store, fp);
     var sorted = store.pending
       .filter(function (x) { return owners.indexOf(x.owner) !== -1; })
       .sort(function (a, b) { return a.at - b.at; });
@@ -713,6 +751,13 @@ var SHL = (function () {
       bytes += size + 1;
     }
     return batch;
+  }
+
+  // 不属于当前凭据、暂时无法上传的操作数（属于其他账号，或旧凭据失效前没能确认归属）
+  function recentHeldCount(store, fp) {
+    if (!store) return 0;
+    var owners = recentOwners(store, fp);
+    return store.pending.filter(function (x) { return owners.indexOf(x.owner) === -1; }).length;
   }
 
   function recentRequestBody(ops) {
@@ -753,47 +798,55 @@ var SHL = (function () {
   }
 
   /*
-   * 采用后端返回的列表：sent 为本次请求上传的操作（已被后端合并，从待上传中移除）。
-   * 账号与本机缓存不同（换账号登录或首次同步）时丢弃属于其他账号的缓存与操作；
-   * 属于当前凭据的操作改记到该账号名下，等下一轮上传。
+   * 采用后端用某个凭据（server + fp）返回的结果：
+   * - 记下「凭据 → 账号」的对应关系，该凭据自己的待上传操作改记到账号名下；
+   * - 本次请求上传的操作（sent）已被后端合并，从待上传中移除；其他归属的操作原样保留；
+   * - adoptList 为真时用返回结果替换本机列表（当前凭据的同步，或列表本就属于该账号）。
    */
-  function applyRecentResponse(store, parsed, server, fp, sent) {
-    var base = store && store.server === server ? store : emptyRecentStore(server);
-    var account = parsed.account;
-    var keep = ['f:' + fp, 'a:' + account];
+  function applyRecentResponse(store, parsed, server, fp, sent, adoptList) {
+    var base = store && store.v === RECENT_STORE_VERSION ? store : emptyRecentStore();
+    var account = server + '|' + parsed.account;
     var sentKeys = {};
-    (sent || []).forEach(function (x) { sentKeys[x.op + '|' + x.id + '|' + x.at] = true; });
-    var pending = base.pending.filter(function (x) {
-      return keep.indexOf(x.owner) !== -1 && !sentKeys[x.op + '|' + x.id + '|' + x.at];
+    (sent || []).forEach(function (x) { sentKeys[x.op + '|' + x.id + '|' + x.at + '|' + x.owner] = true; });
+    var next = copyRecentStore(base);
+    next.pending = base.pending.filter(function (x) {
+      return !sentKeys[x.op + '|' + x.id + '|' + x.at + '|' + x.owner];
     }).map(function (x) {
-      return { op: x.op, id: x.id, entry: x.entry, at: x.at, owner: 'a:' + account };
+      return x.owner === 'f:' + fp ? { op: x.op, id: x.id, entry: x.entry, at: x.at, owner: 'a:' + account } : x;
     });
-    return {
-      v: RECENT_STORE_VERSION, server: server, account: account, accountFp: fp,
-      list: parsed.list.slice(), pending: pending,
-    };
+    next.bindings = base.bindings.filter(function (b) { return b.fp !== fp; });
+    next.bindings.push({ fp: fp, account: account });
+    next.bindings = next.bindings.slice(-RECENT_BINDINGS_MAX);
+    if (adoptList || base.listOwner === account) {
+      next.list = parsed.list.slice();
+      next.listOwner = account;
+    }
+    return next;
+  }
+
+  // 退出登录：清除本机列表（记录仍在后端），待上传操作保留到同一账号再次登录
+  function dropRecentList(store) {
+    var next = copyRecentStore(store && store.v === RECENT_STORE_VERSION ? store : emptyRecentStore());
+    next.list = [];
+    next.listOwner = '';
+    return next;
   }
 
   var RECENT_MAX_ROUNDS = 5;
 
   /*
-   * 最近使用同步控制器：上传属于当前凭据的待同步操作（没有时只读取），采用后端返回的列表。
-   * 失败（网络、401、429、5xx、响应格式不符）时不改本机缓存，待上传操作保留到下次触发再试，不打扰用户；
+   * 最近使用同步控制器。deps：fetch(url, init)、now()、context() → { server, fp, token }、getStore()、
+   * setStore(store)、onApplied()。
+   * - sync()：用当前凭据上传属于它的待同步操作（没有时只读取），采用后端返回的列表；
+   * - flush(ctx)：凭据即将被替换或吊销前，用旧凭据补传属于它的操作并确认归属（不替换当前列表）。
+   * 失败（网络、401、429、5xx、响应格式不符）时不改本机缓存，待上传操作保留到下次再试，不打扰用户；
    * 后端返回 404（尚未升级到支持同步的版本）时本次会话对该凭据不再请求，照常只用本机缓存。
-   * deps：fetch(url, init)、now()、context() → { server, fp, token }、getStore()、setStore(store)、onApplied()。
-   * sync() 返回 Promise，结果为 'ok' / 'failed' / 'skipped' / 'stale' / 'queued'。
+   * 两者都返回 Promise，结果为 'ok' / 'failed' / 'skipped' / 'queued'。
    */
   function createRecentSync(deps) {
     var st = { inflight: false, again: false, seq: 0, lastAttemptAt: 0, lastOkAt: 0, error: '', unsupportedFp: '' };
 
-    function sync(round) {
-      var r = round || 0;
-      var ctx = deps.context();
-      var url = recentSyncUrl(ctx.server);
-      if (!ctx.fp || !url || !ctx.token || st.unsupportedFp === ctx.fp) return Promise.resolve('skipped');
-      if (st.inflight) { st.again = true; return Promise.resolve('queued'); }
-      var ops = recentOpsToSend(deps.getStore(), ctx.server, ctx.fp);
-      var seq = ++st.seq;
+    function post(ctx, ops) {
       var init = {
         method: ops.length ? 'POST' : 'GET',
         headers: { Authorization: 'Bearer ' + ctx.token },
@@ -805,11 +858,8 @@ var SHL = (function () {
         init.headers['Content-Type'] = 'application/json';
         init.body = JSON.stringify(recentRequestBody(ops));
       }
-      st.inflight = true;
-      st.again = false;
-      st.lastAttemptAt = deps.now();
       var request;
-      try { request = Promise.resolve(deps.fetch(url, init)); } catch (e) { request = Promise.reject(e); }
+      try { request = Promise.resolve(deps.fetch(recentSyncUrl(ctx.server), init)); } catch (e) { request = Promise.reject(e); }
       return request.then(function (resp) {
         if (resp.status === 404) {
           st.unsupportedFp = ctx.fp;
@@ -820,31 +870,65 @@ var SHL = (function () {
       }).then(function (json) {
         var parsed = parseRecentResponse(json);
         if (!parsed) throw new Error('响应格式不符');
-        if (seq !== st.seq || deps.context().fp !== ctx.fp) return 'stale';
-        deps.setStore(applyRecentResponse(deps.getStore(), parsed, ctx.server, ctx.fp, ops));
-        st.lastOkAt = deps.now();
-        st.error = '';
-        if (typeof deps.onApplied === 'function') deps.onApplied();
+        return parsed;
+      });
+    }
+
+    function usable(ctx) {
+      return Boolean(ctx && ctx.fp && ctx.token && recentSyncUrl(ctx.server) && st.unsupportedFp !== ctx.fp);
+    }
+
+    function sync(round) {
+      var r = round || 0;
+      var ctx = deps.context();
+      if (!usable(ctx)) return Promise.resolve('skipped');
+      if (st.inflight) { st.again = true; return Promise.resolve('queued'); }
+      var ops = recentOpsToSend(deps.getStore(), ctx.fp);
+      var seq = ++st.seq;
+      st.inflight = true;
+      st.again = false;
+      st.lastAttemptAt = deps.now();
+      return post(ctx, ops).then(function (parsed) {
+        // 后端已合并本次上传的操作：即使凭据已在请求途中切换也要记下结果，只是不替换当前列表
+        var current = deps.context().fp === ctx.fp;
+        deps.setStore(applyRecentResponse(deps.getStore(), parsed, ctx.server, ctx.fp, ops, current));
+        if (seq === st.seq) { st.lastOkAt = deps.now(); st.error = ''; }
+        if (current && typeof deps.onApplied === 'function') deps.onApplied();
         return 'ok';
-      }).catch(function (e) {
-        if (seq !== st.seq) return 'stale';
-        st.error = String((e && e.message) || e);
+      }, function (e) {
+        if (seq === st.seq) st.error = String((e && e.message) || e);
         return 'failed';
       }).then(function (result) {
-        if (seq !== st.seq) return 'stale';
+        if (seq !== st.seq) return result;
         st.inflight = false;
         var again = st.again;
         st.again = false;
         // 成功后还有待上传的操作（超过单批上限，或请求期间又有新操作）时接着同步，单次触发最多 RECENT_MAX_ROUNDS 轮
-        var more = result === 'ok' && (again || recentOpsToSend(deps.getStore(), ctx.server, ctx.fp).length > 0);
+        var more = result === 'ok' && (again || recentOpsToSend(deps.getStore(), ctx.fp).length > 0);
         if (more && r + 1 < RECENT_MAX_ROUNDS) return sync(r + 1).then(function () { return result; });
         return result;
       });
     }
 
+    function flush(ctx) {
+      if (!usable(ctx)) return Promise.resolve('skipped');
+      var rounds = 0;
+      function step() {
+        var ops = recentOpsToSend(deps.getStore(), ctx.fp);
+        if (!ops.length) return Promise.resolve(rounds ? 'ok' : 'skipped');
+        rounds++;
+        return post(ctx, ops).then(function (parsed) {
+          deps.setStore(applyRecentResponse(deps.getStore(), parsed, ctx.server, ctx.fp, ops, false));
+          return rounds < RECENT_MAX_ROUNDS ? step() : 'ok';
+        }, function () { return 'failed'; });
+      }
+      return step();
+    }
+
     return {
       sync: sync,
-      // 切换凭据时调用：作废进行中的请求（迟到的结果按代次丢弃），下次触发立即重新同步
+      flush: flush,
+      // 切换凭据时调用：放弃等待进行中的请求（其结果仍按所用凭据记录），下次触发立即重新同步
       reset: function () {
         st.seq++;
         st.inflight = false;
@@ -3215,6 +3299,8 @@ var SHL = (function () {
     recentRequestBody: recentRequestBody,
     parseRecentResponse: parseRecentResponse,
     applyRecentResponse: applyRecentResponse,
+    dropRecentList: dropRecentList,
+    recentHeldCount: recentHeldCount,
     recentSyncUrl: recentSyncUrl,
     RECENT_SYNC_BYTES: RECENT_SYNC_BYTES,
     createRecentSync: createRecentSync,
@@ -3983,7 +4069,7 @@ function stickerhubLarkBoot(win, doc, config) {
   }
 
   function recentList() {
-    return SHL.recentView(state.recentStore, SHL.normalizeServer(state.settings.server), currentFp());
+    return SHL.recentView(state.recentStore, currentFp());
   }
 
   // ---------------------------------------------------------------- 最近使用同步
@@ -4014,8 +4100,7 @@ function stickerhubLarkBoot(win, doc, config) {
 
   // 记录一次本机操作（使用 / 移除）：立即写入本机缓存，稍后合并上传
   function recordRecent(op) {
-    var server = SHL.normalizeServer(state.settings.server);
-    state.recentStore = SHL.recordRecentOp(state.recentStore, op, server, currentFp(), Date.now());
+    state.recentStore = SHL.recordRecentOp(state.recentStore, op, currentFp(), Date.now());
     save(LS_RECENT, state.recentStore);
     if (recentTimer !== null) clearTimeout(recentTimer);
     recentTimer = setTimeout(function () { recentTimer = null; recentSync.sync(); }, RECENT_PUSH_DELAY_MS);
@@ -4391,16 +4476,20 @@ function stickerhubLarkBoot(win, doc, config) {
       hot.status = '';
       toast('本地存储空间不足，已清除下载的热更新版本后保存设置', 4000);
     }
-    var prevFp = currentFp();
-    var prevServer = SHL.normalizeServer(state.settings.server);
+    var prev = {
+      server: SHL.normalizeServer(state.settings.server),
+      fp: currentFp(),
+      token: String(state.settings.token || '').trim(),
+    };
     state.settings = next;
-    if (currentFp() !== prevFp) {
+    if (currentFp() !== prev.fp) {
       dropCache();
-      // 最近使用按账号保存在后端：重新登录同一后端时保留本机缓存，首次同步按后端返回的账号决定合并还是丢弃；
-      // 退出登录或换后端时清除本机缓存（记录仍在后端）
-      if (!currentFp() || SHL.normalizeServer(next.server) !== prevServer) {
-        state.recentStore = SHL.migrateRecentStore(null);
-        try { win.localStorage.removeItem(LS_RECENT); } catch (e) { /* ignore */ }
+      // 最近使用的待上传操作不随凭据变化删除：先用旧凭据补传并确认归属（吊销旧令牌会等补传结束），
+      // 补传失败的留在本机，同一账号再次登录后补传；退出登录时只清除本机列表（记录仍在后端）
+      flushRecentFor(prev);
+      if (!currentFp()) {
+        state.recentStore = SHL.dropRecentList(state.recentStore);
+        save(LS_RECENT, state.recentStore);
       }
       resetRecentSync();
       state.syncSeq++;
@@ -4411,7 +4500,24 @@ function stickerhubLarkBoot(win, doc, config) {
     return stored;
   }
 
-  // 作废进行中的最近使用同步（迟到的结果按代次丢弃），下次触发立即重新同步
+  // 旧凭据的补传：按令牌记下进行中的补传，吊销该令牌前等待它结束（最多 RECENT_FLUSH_WAIT_MS）
+  var RECENT_FLUSH_WAIT_MS = 5000;
+  var recentFlushes = {};
+
+  function flushRecentFor(ctx) {
+    if (!ctx.fp || !ctx.token) return;
+    var done = recentSync.flush(ctx).catch(function () { return 'failed'; });
+    recentFlushes[ctx.token] = done;
+    done.then(function () { if (recentFlushes[ctx.token] === done) delete recentFlushes[ctx.token]; });
+  }
+
+  function waitRecentFlush(token) {
+    var pending = recentFlushes[token];
+    if (!pending) return Promise.resolve();
+    return Promise.race([pending, new Promise(function (resolve) { setTimeout(resolve, RECENT_FLUSH_WAIT_MS); })]);
+  }
+
+  // 放弃等待进行中的最近使用同步（其结果仍按所用凭据记录），下次触发立即重新同步
   function resetRecentSync() {
     recentSync.reset();
     if (recentTimer !== null) { clearTimeout(recentTimer); recentTimer = null; }
@@ -4484,16 +4590,19 @@ function stickerhubLarkBoot(win, doc, config) {
     render();
   }
 
-  // 尽力吊销本设备令牌；网络失败时本机仍然退出，令牌可在 Web 控制台「飞书设备」页吊销
+  // 尽力吊销本设备令牌；网络失败时本机仍然退出，令牌可在 Web 控制台「飞书设备」页吊销。
+  // 先等该令牌的最近使用补传结束，避免吊销抢在补传之前导致待上传操作无法确认归属
   function revokeOwnToken(server, token) {
     var urls = SHL.deviceUrls(server);
     if (!urls || !token) return;
-    try {
-      win.fetch(urls.logout, {
-        method: 'DELETE', headers: { Authorization: 'Bearer ' + token },
-        credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
-      }).catch(function () { /* ignore */ });
-    } catch (e) { /* ignore */ }
+    waitRecentFlush(token).then(function () {
+      try {
+        return win.fetch(urls.logout, {
+          method: 'DELETE', headers: { Authorization: 'Bearer ' + token },
+          credentials: 'omit', cache: 'no-store', referrerPolicy: 'no-referrer',
+        });
+      } catch (e) { return null; }
+    }).catch(function () { /* ignore */ });
   }
 
   function loggedIn() { return Boolean(String(state.settings.token || '').trim()); }
@@ -4543,12 +4652,15 @@ function stickerhubLarkBoot(win, doc, config) {
   function recentSyncHint() {
     var rs = recentSync.state();
     var fp = currentFp();
-    var pending = SHL.recentOpsToSend(state.recentStore, SHL.normalizeServer(state.settings.server), fp).length;
+    var store = state.recentStore;
+    var held = SHL.recentHeldCount(store, fp);
+    var pending = (store ? store.pending.length : 0) - held;
     if (rs.unsupportedFp && rs.unsupportedFp === fp) return '最近使用：后端版本不支持多设备同步，仅保存在本机';
     var text = '最近使用按账号同步到后端，多台设备共享';
     if (rs.error) text += '；上次同步失败（' + rs.error + '），稍后自动重试';
     else if (rs.lastOkAt) text += '；上次同步 ' + new Date(rs.lastOkAt).toLocaleTimeString();
     if (pending) text += '；待上传 ' + pending + ' 条';
+    if (held) text += '；另有 ' + held + ' 条属于其他账号或未能确认归属，保留在本机，不显示也不上传';
     return text;
   }
 

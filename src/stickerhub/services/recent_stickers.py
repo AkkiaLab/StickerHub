@@ -9,15 +9,19 @@
   旧的使用时间比不过墓碑，已移除的条目不会被加回来。
 - 客户端时间戳不得晚于服务端当前时间（超出的按当前时间截断），
   避免时钟超前的设备让某条记录永远置顶或永远无法移除。
+- 同一操作可能因响应丢失而重试：每条记录分别记住最近处理过的 ``SEEN_MAX`` 个原始时间戳，
+  已处理过的操作直接忽略，沿用首次生效时间，不会因为按更晚的接收时刻重新截断而盖过其他设备之后的操作。
 - 可见记录只保留最近 ``RECENT_MAX`` 条；墓碑保留 ``TOMBSTONE_TTL_MS`` 内最近的 ``TOMBSTONE_MAX`` 条，
   每个账号的行数因此有固定上限。
 """
 
 import asyncio
+import json
 import re
 import sqlite3
 import time
 from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from stickerhub.core.models import RecentRemoval, RecentSticker
@@ -32,6 +36,8 @@ NATIVE_PREFIX = "native:"
 URL_PREVIEW_MAX_LENGTH = 2048
 PREVIEW_MAX_LENGTH = 16384
 DIMENSION_MAX = 10000
+# 每条记录记住最近处理过的原始时间戳个数（分别针对使用与移除），用于识别重试
+SEEN_MAX = 8
 
 RECENT_ENTRY_ID_PATTERN = r"^(?:[0-9]{1,18}:[0-9]{1,18}|native:[A-Za-z0-9_-]{1,128})$"
 _ENTRY_ID_RE = re.compile(RECENT_ENTRY_ID_PATTERN)
@@ -56,6 +62,31 @@ def _safe_preview(url: str) -> str:
 
 def _dimension(value: int) -> int:
     return value if 0 < value <= DIMENSION_MAX else 0
+
+
+def _load_seen(raw: str) -> list[int]:
+    try:
+        values = json.loads(raw)
+    except ValueError:
+        return []
+    if not isinstance(values, list):
+        return []
+    return [v for v in values if isinstance(v, int) and not isinstance(v, bool)][-SEEN_MAX:]
+
+
+def _remember(seen: list[int], value: int) -> list[int]:
+    return [*seen, value][-SEEN_MAX:]
+
+
+@dataclass(slots=True)
+class _Row:
+    width: int = 0
+    height: int = 0
+    preview: str = ""
+    used_at: int = 0
+    removed_at: int = 0
+    used_seen: list[int] = field(default_factory=list)
+    removed_seen: list[int] = field(default_factory=list)
 
 
 class RecentStickerService:
@@ -112,49 +143,90 @@ class RecentStickerService:
                 return self._select(conn, user_id)
 
     @staticmethod
-    def _upsert_use(
-        conn: sqlite3.Connection, user_id: int, use: RecentSticker, now_ms: int
-    ) -> None:
-        used_at = max(0, min(use.used_at, now_ms))
-        native = use.entry_id.startswith(NATIVE_PREFIX)
-        width = _dimension(use.width) if native else 0
-        height = _dimension(use.height) if native else 0
-        preview = _safe_preview(use.preview) if native else ""
-        # ON CONFLICT 的 SET 右侧引用的是更新前的旧值：尺寸与预览只在本次使用更新、且有值时覆盖
-        conn.execute(
+    def _load_row(conn: sqlite3.Connection, user_id: int, entry_id: str) -> _Row | None:
+        row = conn.execute(
             """
-            INSERT INTO recent_stickers (
-                user_id, entry_key, width, height, preview, used_at, removed_at, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-            ON CONFLICT(user_id, entry_key) DO UPDATE SET
-                width = CASE WHEN excluded.used_at > used_at AND excluded.width > 0
-                    THEN excluded.width ELSE width END,
-                height = CASE WHEN excluded.used_at > used_at AND excluded.height > 0
-                    THEN excluded.height ELSE height END,
-                preview = CASE WHEN excluded.used_at > used_at AND excluded.preview != ''
-                    THEN excluded.preview ELSE preview END,
-                used_at = MAX(used_at, excluded.used_at),
-                updated_at = excluded.updated_at
+            SELECT width, height, preview, used_at, removed_at, used_seen, removed_seen
+            FROM recent_stickers WHERE user_id = ? AND entry_key = ?
             """,
-            (user_id, use.entry_id, width, height, preview, used_at, now_ms),
+            (user_id, entry_id),
+        ).fetchone()
+        if row is None:
+            return None
+        return _Row(
+            width=int(row["width"]),
+            height=int(row["height"]),
+            preview=str(row["preview"]),
+            used_at=int(row["used_at"]),
+            removed_at=int(row["removed_at"]),
+            used_seen=_load_seen(str(row["used_seen"])),
+            removed_seen=_load_seen(str(row["removed_seen"])),
         )
 
     @staticmethod
-    def _upsert_removal(
-        conn: sqlite3.Connection, user_id: int, removal: RecentRemoval, now_ms: int
+    def _save_row(
+        conn: sqlite3.Connection, user_id: int, entry_id: str, row: _Row, now_ms: int
     ) -> None:
-        removed_at = max(0, min(removal.removed_at, now_ms))
         conn.execute(
             """
-            INSERT INTO recent_stickers (user_id, entry_key, used_at, removed_at, updated_at)
-            VALUES (?, ?, 0, ?, ?)
+            INSERT INTO recent_stickers (
+                user_id, entry_key, width, height, preview, used_at, removed_at,
+                used_seen, removed_seen, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, entry_key) DO UPDATE SET
-                removed_at = MAX(removed_at, excluded.removed_at),
+                width = excluded.width,
+                height = excluded.height,
+                preview = excluded.preview,
+                used_at = excluded.used_at,
+                removed_at = excluded.removed_at,
+                used_seen = excluded.used_seen,
+                removed_seen = excluded.removed_seen,
                 updated_at = excluded.updated_at
             """,
-            (user_id, removal.entry_id, removed_at, now_ms),
+            (
+                user_id,
+                entry_id,
+                row.width,
+                row.height,
+                row.preview,
+                row.used_at,
+                row.removed_at,
+                json.dumps(row.used_seen),
+                json.dumps(row.removed_seen),
+                now_ms,
+            ),
         )
+
+    def _upsert_use(
+        self, conn: sqlite3.Connection, user_id: int, use: RecentSticker, now_ms: int
+    ) -> None:
+        row = self._load_row(conn, user_id, use.entry_id) or _Row()
+        raw = use.used_at
+        # 同一操作重试（原始时间戳已处理过）：沿用首次生效时间，不再按本次接收时刻重新截断
+        if raw in row.used_seen:
+            return
+        used_at = max(0, min(raw, now_ms))
+        if used_at > row.used_at:
+            row.used_at = used_at
+            if use.entry_id.startswith(NATIVE_PREFIX):
+                # 尺寸与预览只在本次使用更新、且有值时覆盖
+                row.width = _dimension(use.width) or row.width
+                row.height = _dimension(use.height) or row.height
+                row.preview = _safe_preview(use.preview) or row.preview
+        row.used_seen = _remember(row.used_seen, raw)
+        self._save_row(conn, user_id, use.entry_id, row, now_ms)
+
+    def _upsert_removal(
+        self, conn: sqlite3.Connection, user_id: int, removal: RecentRemoval, now_ms: int
+    ) -> None:
+        row = self._load_row(conn, user_id, removal.entry_id) or _Row()
+        raw = removal.removed_at
+        if raw in row.removed_seen:
+            return
+        row.removed_at = max(row.removed_at, max(0, min(raw, now_ms)))
+        row.removed_seen = _remember(row.removed_seen, raw)
+        self._save_row(conn, user_id, removal.entry_id, row, now_ms)
 
     def _prune(self, conn: sqlite3.Connection, user_id: int, now_ms: int) -> None:
         # 超出上限的旧可见记录直接删除：即使旧缓存再次上报，它也排不进前 RECENT_MAX 条

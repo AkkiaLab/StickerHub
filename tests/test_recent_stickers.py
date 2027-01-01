@@ -197,3 +197,61 @@ def test_users_are_isolated(tmp_path: Path) -> None:
     assert asyncio.run(service.list_recent(bob)) == []
     _merge(service, bob, removals=[RecentRemoval("1:10", NOW_MS - 10)])
     assert _ids(asyncio.run(service.list_recent(alice))) == ["1:10"]
+
+
+def test_retried_use_keeps_first_effective_time(tmp_path: Path) -> None:
+    """设备 A 时钟快 30 秒，首次使用已写入但响应丢失；B 之后移除，A 重试同一操作不应让记录复现。"""
+    clock = Clock()
+    service, alice, _ = _service(tmp_path, clock)
+    fast_use = _use("native:img_v3_fake", NOW_MS + 30_000)
+    assert _ids(_merge(service, alice, [fast_use])) == ["native:img_v3_fake"]  # T：生效时间截断为 T
+    clock.now = NOW_S + 5
+    assert (
+        _merge(service, alice, removals=[RecentRemoval("native:img_v3_fake", NOW_MS + 5000)]) == []
+    )
+    clock.now = NOW_S + 10
+    assert _merge(service, alice, [fast_use]) == []  # 重试同一操作：忽略
+    # 其他设备之后真实的再次使用仍然生效
+    clock.now = NOW_S + 20
+    result = _merge(service, alice, [_use("native:img_v3_fake", NOW_MS + 20_000)])
+    assert _ids(result) == ["native:img_v3_fake"] and result[0].used_at == NOW_MS + 20_000
+
+
+def test_retried_removal_keeps_first_effective_time(tmp_path: Path) -> None:
+    clock = Clock()
+    service, alice, _ = _service(tmp_path, clock)
+    _merge(service, alice, [_use("1:10", NOW_MS - 1000)])
+    fast_removal = RecentRemoval("1:10", NOW_MS + 30_000)
+    assert _merge(service, alice, removals=[fast_removal]) == []  # T：移除生效时间截断为 T
+    clock.now = NOW_S + 5
+    assert _ids(_merge(service, alice, [_use("1:10", NOW_MS + 5000)])) == ["1:10"]
+    clock.now = NOW_S + 10
+    # 重试同一移除：不会按 T+10 重新截断而盖过 B 在 T+5 的使用
+    assert _ids(_merge(service, alice, removals=[fast_removal])) == ["1:10"]
+
+
+def test_retry_is_recognized_after_interleaved_operations(tmp_path: Path) -> None:
+    clock = Clock()
+    service, alice, _ = _service(tmp_path, clock)
+    fast_use = _use("1:10", NOW_MS + 30_000)
+    _merge(service, alice, [fast_use])
+    clock.now = NOW_S + 2
+    _merge(service, alice, [_use("1:10", NOW_MS + 2000)])  # 设备 C 的使用改写了记录
+    clock.now = NOW_S + 5
+    _merge(service, alice, removals=[RecentRemoval("1:10", NOW_MS + 5000)])
+    clock.now = NOW_S + 10
+    assert _merge(service, alice, [fast_use]) == []
+    with sqlite3.connect(tmp_path / "stickerhub.db") as conn:
+        used_seen = conn.execute("SELECT used_seen FROM recent_stickers").fetchone()[0]
+    assert used_seen == f"[{NOW_MS + 30_000}, {NOW_MS + 2000}]"
+
+
+def test_seen_history_is_bounded_and_tolerates_corruption(tmp_path: Path) -> None:
+    service, alice, _ = _service(tmp_path)
+    _merge(service, alice, [_use("1:10", NOW_MS - 100 + i) for i in range(12)])
+    with sqlite3.connect(tmp_path / "stickerhub.db") as conn:
+        seen = conn.execute("SELECT used_seen FROM recent_stickers").fetchone()[0]
+        assert seen.count(",") == 7  # 只保留最近 8 个
+        conn.execute("UPDATE recent_stickers SET used_seen = 'not json'")
+    result = _merge(service, alice, [_use("1:10", NOW_MS - 1)])
+    assert result[0].used_at == NOW_MS - 1

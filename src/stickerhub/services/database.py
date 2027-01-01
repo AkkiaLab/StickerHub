@@ -176,6 +176,8 @@ CREATE TABLE IF NOT EXISTS device_auth_requests (
 # v4：entry_key 为 'packId:itemId'（StickerHub 贴纸）或 'native:<key>'（飞书原生贴纸）；
 # used_at / removed_at 为客户端上报的毫秒时间戳（不晚于服务端当前时间），
 # used_at > removed_at（或未移除）时记录可见，否则为墓碑，用于阻止其他设备的旧缓存把已移除的条目加回来
+# used_seen / removed_seen：最近处理过的客户端原始时间戳（JSON 数组），同一操作重试时据此去重，
+# 保证重试沿用首次生效时间，不会因为截断到更晚的接收时刻而盖过其他设备之后的操作
 _V4_RECENT_STICKERS = """
 CREATE TABLE IF NOT EXISTS recent_stickers (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -185,6 +187,8 @@ CREATE TABLE IF NOT EXISTS recent_stickers (
     preview TEXT NOT NULL DEFAULT '',
     used_at INTEGER NOT NULL DEFAULT 0,
     removed_at INTEGER NOT NULL DEFAULT 0,
+    used_seen TEXT NOT NULL DEFAULT '[]',
+    removed_seen TEXT NOT NULL DEFAULT '[]',
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (user_id, entry_key)
 );
