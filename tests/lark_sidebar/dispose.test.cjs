@@ -775,26 +775,16 @@ test('the unified sticker panel renders, jumps, opens the context menu, switches
   fire(content, 'scroll');
   assert.equal(activeNav(), 1);
 
-  // 右键飞书收藏：发送、复制为图片、从飞书收藏删除…
+  // 右键飞书收藏：发送、复制为图片、从飞书收藏删除
   const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
   fire(favRow.children[1], 'contextmenu');
   const [menu] = byClass(overlay, 'shl-menu');
-  assert.deepEqual(menu.children.map(textOf), ['发送', '复制为图片', '从飞书收藏删除…']);
-  // 删除收藏：先在我们的面板里二次确认，取消则什么都不做
+  assert.deepEqual(menu.children.map(textOf), ['发送', '复制为图片', '从飞书收藏删除']);
+  // 点「从飞书收藏删除」直接删除，不弹确认层（与飞书原生右键菜单一致）
   fire(menu.children[2], 'click');
   assert.equal(byClass(overlay, 'shl-menu').length, 0);
-  let [confirm] = byClass(overlay, 'shl-confirm');
-  assert.ok(confirm);
-  const confirmBtns = (c) => findAll(c, (n) => n.tagName === 'BUTTON');
-  assert.deepEqual(confirmBtns(confirm).map(textOf), ['删除', '取消']);
-  fire(confirmBtns(confirm)[1], 'click');
-  assert.equal(byClass(overlay, 'shl-confirm').length, 0);
-  assert.match(overlay.className, /\bopen\b/);
-  // 确认删除：假数据没有飞书贴纸编号、也没有原生 ❤️ 列表组件 → 不调用任何删除，退回切到飞书原生收藏由用户删除
-  fire(favRow.children[1], 'contextmenu');
-  fire(byClass(overlay, 'shl-menu')[0].children[2], 'click');
-  [confirm] = byClass(overlay, 'shl-confirm');
-  fire(confirmBtns(confirm)[0], 'click');
+  assert.equal(findAll(overlay, (n) => /shl-confirm/.test(String(n.attrs.class || ''))).length, 0);
+  // 假数据没有飞书贴纸编号、也没有原生 ❤️ 列表组件 → 不调用任何删除，退回切到飞书原生收藏由用户删除
   await drainTimeouts(env, 100, 30);
   assert.doesNotMatch(overlay.className, /\bopen\b/);
   assert.match(toastText(env), /。.*右键这张贴纸选择删除/);
@@ -973,9 +963,7 @@ test('deleting a favorite confirmed by the native list component updates the pan
   assert.equal(favCells(), 2);
 
   fire(favRow().children[2], 'contextmenu'); // 第二张收藏
-  fire(byClass(overlay, 'shl-menu')[0].children[2], 'click');
-  const [confirm] = byClass(overlay, 'shl-confirm');
-  fire(findAll(confirm, (n) => n.tagName === 'BUTTON')[0], 'click');
+  fire(byClass(overlay, 'shl-menu')[0].children[2], 'click'); // 直接删除，没有确认层
   await drainTimeouts(env, 200, 10);
   assert.deepEqual(calls, ['sid-1']);
   assert.match(toastText(env), /已从飞书收藏删除/);
@@ -1066,27 +1054,6 @@ test('switching to Emoji while waiting for the native ＋ cancels the add: no la
   assert.deepEqual(env.counts(), ZERO);
 });
 
-test('the delete confirmation shows the favorite with the same image chain as its cell', async () => {
-  const { env, panelRoot } = panelEnv();
-  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
-  const sidebar = exp.boot(env.win, env.doc, {});
-  env.runFrames();
-  const [overlay] = byClass(panelRoot, 'shl-overlay');
-  const favRow = byClass(overlay, 'shl-row-c').find((r) => r.children[0] && String(r.children[0].attrs.class).includes('shl-add'));
-  const cellImg = findAll(favRow.children[1], (n) => n.tagName === 'IMG')[0];
-  fire(favRow.children[1], 'contextmenu');
-  fire(byClass(overlay, 'shl-menu')[0].children[2], 'click');
-  const [box] = byClass(overlay, 'shl-confirm-img');
-  const img = findAll(box, (n) => n.tagName === 'IMG')[0];
-  assert.ok(img, '确认层有图片节点');
-  assert.ok(img.src, '确认层的图片有地址');
-  assert.equal(img.src, cellImg.src); // 与格子同一来源
-  assert.equal(img.attrs['data-shl-native-key'], 'img_v3_fav_a');
-  sidebar.dispose();
-  env.body.removeChild(panelRoot);
-  assert.deepEqual(env.counts(), ZERO);
-});
-
 test('native images are borrowed from rendered native cells and native tabs are recognised inside the scroller', async () => {
   const { env, panelRoot, clicks, cellImg, cellFiber, tick } = nativeFixture();
   const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
@@ -1135,8 +1102,6 @@ test('native images are borrowed from rendered native cells and native tabs are 
   clicks.length = 0;
   fire(favRow.children[1], 'contextmenu');
   fire(byClass(overlay, 'shl-menu')[0].children[2], 'click');
-  const [confirm] = byClass(overlay, 'shl-confirm');
-  fire(findAll(confirm, (n) => n.tagName === 'BUTTON')[0], 'click');
   await drainTimeouts(env, 100, 30);
   // 先在面板下面切到 ❤️ 找列表组件，找不到时退路再切一次 ❤️；从不点别的页签
   assert.ok(clicks.length >= 1 && clicks.every((c) => c === 't-fav'));

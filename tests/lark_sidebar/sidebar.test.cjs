@@ -4503,7 +4503,7 @@ test('context menu: send and copy for every sticker, remove for recent, delete (
   assert.deepEqual(ids(SHL.contextMenuItems('favorites', nat)), ['send', 'copy', 'delete-favorite']);
   assert.deepEqual(ids(SHL.contextMenuItems('lark', noImage)), ['send', 'copy(off)']);
   const del = SHL.contextMenuItems('favorites', nat).at(-1);
-  assert.equal(del.label, '从飞书收藏删除…');
+  assert.equal(del.label, '从飞书收藏删除');
   assert.equal(del.danger, true);
   assert.equal(SHL.panelTabOf('emoji'), 'emoji');
   assert.equal(SHL.panelTabOf('x'), 'stickers');
