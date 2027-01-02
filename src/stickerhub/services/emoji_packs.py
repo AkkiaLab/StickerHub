@@ -10,6 +10,9 @@
 - 可重跑：包按来源标识 upsert，管理员调整过的启用状态与排序不被覆盖；条目按 (包, key) upsert，
   来源里已不存在的条目标记移除；图片以内容哈希命名，已下载且图片 key 未变的条目不重复下载，
   下载失败的条目不下发，下次同步重试。
+- 可观测：单条图片下载失败记录原因（HTTP 状态、超时、网络错误、超限、格式无法识别、地址不合法），
+  逐条写入日志（每包有上限）并按原因汇总；同步汇总按逐包状态统计，任一包失败或缺图时不报 ``ok``，
+  并给出缺图包数与缺图条目数。
 - 可增删：管理员删除的包留墓碑（``is_deleted``），全量同步跳过；同步时显式指定该包即恢复。
 - 侧边栏只访问本后端：图片经 ``/api/emoji-media`` 签名地址下发，客户端不直接访问第三方 CDN 或 GitHub。
   同步得到的清单与图片只存在运行时数据目录，不进入代码仓库。
@@ -49,6 +52,8 @@ MAX_ITEMS_PER_PACK = 2000
 NAME_MAX_LENGTH = 64
 DESCRIPTION_MAX_LENGTH = 300
 DOWNLOAD_CONCURRENCY = 8
+# 每个包逐条记录下载失败原因的日志行数上限，超出部分只进按原因汇总的那一行
+MAX_FAILURE_LOG_LINES_PER_PACK = 20
 FETCH_TIMEOUT_SECONDS = 20.0
 
 PACK_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"
@@ -131,6 +136,8 @@ class EmojiPackSyncReport:
     failed_images: int = 0
     removed: int = 0
     error: str = ""
+    # 下载失败原因 → 条目数
+    failure_reasons: dict[str, int] = field(default_factory=dict)
 
 
 @dataclass(slots=True)
@@ -140,6 +147,9 @@ class EmojiSyncResult:
     status: str = "running"
     error: str = ""
     packs: list[EmojiPackSyncReport] = field(default_factory=list)
+    # 有条目缺图（partial）的包数与缺图条目总数
+    incomplete_packs: int = 0
+    missing_items: int = 0
 
 
 # ---- 解析（纯函数，便于单测） ----
@@ -357,7 +367,7 @@ class EmojiPackService:
                 market = parse_registry(raw, self._registry_url)
             except Exception as exc:  # noqa: BLE001
                 result.status = "failed"
-                result.error = f"读取 registry 失败: {_short(exc)}"
+                result.error = f"读取 registry 失败: {_failure_reason(exc)}"
                 result.finished_at = int(self._clock())
                 logger.warning("Emoji 市场同步失败: %s", result.error)
                 return result
@@ -375,13 +385,20 @@ class EmojiPackService:
                 for missing in sorted(wanted - found):
                     result.packs.append(EmojiPackSyncReport(missing, "not_in_market"))
             failed = [p for p in result.packs if p.status == "failed"]
-            result.status = "partial" if failed else "ok"
+            incomplete = [p for p in result.packs if p.status == "partial" or p.failed_images]
+            result.incomplete_packs = len(incomplete)
+            result.missing_items = sum(p.failed_images for p in incomplete)
+            result.status = "partial" if failed or incomplete else "ok"
             result.finished_at = int(self._clock())
-            logger.info(
-                "Emoji 市场同步完成: status=%s packs=%s failed=%s",
+            log = logger.warning if result.status != "ok" else logger.info
+            log(
+                "Emoji 市场同步完成: status=%s packs=%s failed=%s incomplete_packs=%s "
+                "missing_items=%s",
                 result.status,
                 len(result.packs),
                 len(failed),
+                result.incomplete_packs,
+                result.missing_items,
             )
             return result
 
@@ -394,7 +411,8 @@ class EmojiPackService:
             parsed = parse_pack(raw)
         except Exception as exc:  # noqa: BLE001
             report.status = "failed"
-            report.error = _short(exc)
+            report.error = _failure_reason(exc)
+            logger.warning("Emoji 包同步失败: pack=%s reason=%s", pack.id, report.error)
             await self._mark_pack_failed(pack, report.error)
             return report
 
@@ -402,17 +420,22 @@ class EmojiPackService:
         report.items = len(parsed.entries)
         semaphore = asyncio.Semaphore(self._concurrency)
 
+        failures: list[tuple[EmojiEntry, str]] = []
+
         async def _download(entry: EmojiEntry) -> tuple[EmojiEntry, str, str, int] | None:
             url = image_url_for(entry.image_key, parsed.static_base, parsed.reaction_base)
             if url is None:
+                failures.append((entry, "图片地址不合法"))
                 return None
             async with semaphore:
                 try:
                     data = await self._fetch(url, MAX_IMAGE_BYTES)
-                except Exception:  # noqa: BLE001
+                except Exception as exc:  # noqa: BLE001
+                    failures.append((entry, _failure_reason(exc)))
                     return None
             mime = sniff_image(data)
             if mime is None:
+                failures.append((entry, "图片格式无法识别"))
                 return None
             digest = hashlib.sha256(data).hexdigest()
             relative = f"{digest[:2]}/{digest}.{_EXTENSIONS[mime]}"
@@ -429,6 +452,7 @@ class EmojiPackService:
         saved = [r for r in results if r is not None]
         report.downloaded = len(saved)
         report.failed_images = len(todo) - len(saved)
+        _log_image_failures(pack.id, failures, report)
         report.removed = await self._finish_pack(pack, parsed, saved, report)
         return report
 
@@ -717,5 +741,56 @@ def _pack_view(row: sqlite3.Row) -> EmojiPackView:
     )
 
 
-def _short(exc: BaseException) -> str:
-    return (str(exc) or type(exc).__name__)[:160]
+# 本模块自己抛出的受控失败原因；只有这些原文会进入日志与管理接口
+_CONTROLLED_REASONS = frozenset(
+    {"内容超过大小上限", "包文件校验和不符", "包文件格式不正确", "registry 格式不正确"}
+)
+_HTTP_STATUS_REASON_RE = re.compile(r"^HTTP \d{3}$")
+
+
+def _failure_reason(exc: BaseException) -> str:
+    """失败原因只保留受控文本：HTTP 状态、超限与校验类原因用原文；超时、网络与其他异常只记类别与类型，
+    不带异常原文（代理等中间环节返回的说明可能含内部主机名）。"""
+    name = type(exc).__name__
+    if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
+        return f"超时({name})"
+    if isinstance(exc, httpx.HTTPError):
+        return f"网络错误({name})"
+    if isinstance(exc, json.JSONDecodeError):
+        return "JSON 解析失败"
+    if isinstance(exc, ValueError):
+        message = str(exc)
+        if message in _CONTROLLED_REASONS or _HTTP_STATUS_REASON_RE.fullmatch(message):
+            return message
+    return f"其他错误({name})"
+
+
+def _log_image_failures(
+    pack_id: str, failures: list[tuple[EmojiEntry, str]], report: EmojiPackSyncReport
+) -> None:
+    """逐条记录下载失败的条目与原因（每包最多 MAX_FAILURE_LOG_LINES_PER_PACK 行），再按原因汇总一行。"""
+    if not failures:
+        return
+    reasons: dict[str, int] = {}
+    for index, (entry, reason) in enumerate(failures):
+        reasons[reason] = reasons.get(reason, 0) + 1
+        if index < MAX_FAILURE_LOG_LINES_PER_PACK:
+            logger.warning(
+                "Emoji 图片下载失败: pack=%s key=%s image_key=%s reason=%s",
+                pack_id,
+                entry.key,
+                entry.image_key,
+                reason,
+            )
+    report.failure_reasons = reasons
+    logger.warning(
+        "Emoji 包缺图: pack=%s missing=%s reasons=%s%s",
+        pack_id,
+        len(failures),
+        json.dumps(reasons, ensure_ascii=False),
+        (
+            f" (仅逐条记录前 {MAX_FAILURE_LOG_LINES_PER_PACK} 条)"
+            if len(failures) > MAX_FAILURE_LOG_LINES_PER_PACK
+            else ""
+        ),
+    )

@@ -1,11 +1,15 @@
 import asyncio
 import hashlib
 import json
+import logging
 import struct
 from pathlib import Path
 
+import httpx
 import pytest
 
+from stickerhub.adapters.web_app import _emoji_sync_json
+from stickerhub.services import emoji_packs
 from stickerhub.services.database import connect
 from stickerhub.services.emoji_packs import (
     DEFAULT_REACTION_CDN_BASE,
@@ -235,6 +239,78 @@ def test_failed_images_are_hidden_and_retried(tmp_path: Path) -> None:
     market.files[STATIC + "v3_fake_cat_shake"] = _png(11)
     assert _sync(service).packs[1].status == "ok"
     assert len(_ready(service)["fake-tenant"]) == 2
+
+
+def test_missing_images_make_summary_partial_and_log_reasons(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    market = FakeMarket()
+    del market.files[STATIC + "v3_fake_cat_shake"]
+    market.files[STATIC + "v3_fake_cat_nod"] = b"<html>not an image</html>"
+    service = _service(tmp_path, market)
+    with caplog.at_level(logging.INFO, logger="stickerhub.services.emoji_packs"):
+        result = _sync(service)
+    # 没有包整体失败，但有包缺图：汇总不得报 ok
+    assert [p.status for p in result.packs] == ["ok", "partial"]
+    assert result.status == "partial"
+    assert (result.incomplete_packs, result.missing_items) == (1, 2)
+    assert result.packs[1].failure_reasons == {"HTTP 404": 1, "图片格式无法识别": 1}
+    messages = [r.getMessage() for r in caplog.records]
+    assert any(
+        "key=7000000000000000002" in m and "image_key=v3_fake_cat_shake" in m and "HTTP 404" in m
+        for m in messages
+    )
+    assert any("key=7000000000000000001" in m and "图片格式无法识别" in m for m in messages)
+    summary = next(r for r in caplog.records if "同步完成" in r.getMessage())
+    assert summary.levelno == logging.WARNING
+    assert "status=partial" in summary.getMessage()
+    assert "incomplete_packs=1 missing_items=2" in summary.getMessage()
+
+    # 下一轮同步补齐缺失条目后汇总恢复 ok
+    market.files[STATIC + "v3_fake_cat_nod"] = _png(10)
+    market.files[STATIC + "v3_fake_cat_shake"] = _png(11)
+    again = _sync(service)
+    assert (again.status, again.incomplete_packs, again.missing_items) == ("ok", 0, 0)
+    assert again.packs[1].failure_reasons == {}
+
+
+def test_download_failure_reasons_keep_only_category_for_network_and_unknown_errors(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    market = FakeMarket()
+    original = market.fetch
+    # 虚构的内部主机名标记：异常原文不得进入日志、原因汇总或管理接口
+    marker = "fake-internal-marker.example.invalid"
+
+    async def flaky_fetch(url: str, max_bytes: int) -> bytes:
+        if url.endswith("v3_fake_cat_nod"):
+            raise httpx.ReadTimeout("")
+        if url.endswith("v3_fake_cat_shake"):
+            raise httpx.ProxyError(f"proxy says: {marker}")
+        if url.endswith("emoji_fake_laugh.png"):
+            raise RuntimeError(f"unexpected: {marker}")
+        return await original(url, max_bytes)
+
+    monkeypatch.setattr(emoji_packs, "MAX_FAILURE_LOG_LINES_PER_PACK", 1)
+    service = _service(tmp_path, market)
+    service._fetch = flaky_fetch  # pylint: disable=protected-access
+    with caplog.at_level(logging.WARNING, logger="stickerhub.services.emoji_packs"):
+        result = _sync(service)
+    assert result.status == "partial" and result.missing_items == 3
+    assert result.packs[0].failure_reasons == {"其他错误(RuntimeError)": 1}
+    assert result.packs[1].failure_reasons == {
+        "超时(ReadTimeout)": 1,
+        "网络错误(ProxyError)": 1,
+    }
+    messages = [r.getMessage() for r in caplog.records]
+    # 逐条日志受每包上限约束，按原因汇总的一行仍给出全部原因
+    assert sum("Emoji 图片下载失败" in m for m in messages) == 2
+    assert any(
+        "Emoji 包缺图: pack=fake-tenant missing=2" in m and "仅逐条记录前 1 条" in m
+        for m in messages
+    )
+    assert not any(marker in m for m in messages)
+    assert marker not in json.dumps(_emoji_sync_json(result), ensure_ascii=False)
 
 
 def test_checksum_mismatch_and_registry_failure(tmp_path: Path) -> None:
