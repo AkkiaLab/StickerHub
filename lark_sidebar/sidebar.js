@@ -40,7 +40,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.11';
+var STICKERHUB_LARK_VERSION = '1.8.12';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -770,6 +770,39 @@ var SHL = (function () {
       if (node.sibling) stack.push(node.sibling);
       if (node.child) stack.push(node.child);
     }
+    return out;
+  }
+
+  /*
+   * 诊断：输入框里（或任意节点下）Emoji 节点的呈现状态，用于排查「插入后显示空白方块」。
+   * 只看 img 与类名含 emoji 的元素（不读文本内容），取最后 max 个：类名、属性、图片的 src / complete /
+   * naturalWidth，以及计算样式里的尺寸与背景图（原样记录，诊断只进自己的后端）。
+   */
+  function describeEmojiNodes(scope, getStyle, max) {
+    var out = [];
+    if (!scope || typeof scope.querySelectorAll !== 'function') return out;
+    var nodes;
+    try { nodes = Array.prototype.slice.call(scope.querySelectorAll('img, [class*="emoji"]')); } catch (e) { return out; }
+    nodes.slice(-(max || 4)).forEach(function (n) {
+      var row = { tag: tagOf(n), cls: classOf(n).slice(0, 200), attrs: {} };
+      try {
+        Array.prototype.slice.call(n.attributes || [], 0, 20).forEach(function (a) {
+          if (a.name !== 'class') row.attrs[a.name] = String(a.value).slice(0, 300);
+        });
+      } catch (e) { /* ignore */ }
+      if (row.tag === 'img') {
+        row.src = String(n.currentSrc || n.src || '').slice(0, 300);
+        row.complete = Boolean(n.complete);
+        row.natural = [toInt(n.naturalWidth, 0), toInt(n.naturalHeight, 0)];
+      }
+      try {
+        var cs = getStyle ? getStyle(n) : null;
+        if (cs) {
+          row.style = { w: cs.width, h: cs.height, bg: String(cs.backgroundImage || '').slice(0, 300), bgPos: cs.backgroundPosition, display: cs.display };
+        }
+      } catch (e) { /* ignore */ }
+      out.push(row);
+    });
     return out;
   }
 
@@ -5234,11 +5267,13 @@ var SHL = (function () {
       '.shl-overlay .shl-row-h .shl-sec-count{flex:0 0 auto}',
       '.shl-overlay .shl-row-c{position:absolute;left:0;right:0;display:grid;box-sizing:border-box;',
       'grid-template-columns:repeat(' + GRID_COLUMNS + ',1fr);gap:4px;padding:2px 8px}',
+      // Emoji 页每行 EMOJI_COLUMNS 格（与 layoutRows 的列数一致），否则一行 8 格会在 5 列网格里折成 5 + 3 两行
+      '.shl-overlay .shl-row-c.shl-row-emoji{grid-template-columns:repeat(' + EMOJI_COLUMNS + ',1fr);gap:2px}',
       '.shl-overlay .shl-row-e{position:absolute;left:0;right:0;box-sizing:border-box;padding:6px 12px;',
       'white-space:pre-wrap;color:var(--text-caption,#646a73);font-size:12px}',
       '.shl-overlay .shl-cell{padding:4px;position:relative;min-width:0;min-height:0}',
       '.shl-overlay .shl-cell img{width:100%;height:100%;object-fit:contain}',
-      '.shl-overlay .shl-cell.shl-emoji{padding:6px}',
+      '.shl-overlay .shl-cell.shl-emoji{padding:4px}',
       '.shl-overlay .shl-add{font-size:24px;color:var(--text-caption,#646a73);',
       'box-shadow:inset 0 0 0 1px var(--line-border-card,rgba(31,35,41,.15))}',
       '.shl-overlay .shl-cell .shl-ph{display:flex;flex-direction:column;align-items:center;justify-content:center;',
@@ -5870,6 +5905,7 @@ var SHL = (function () {
     parseEmojiPacks: parseEmojiPacks,
     buildEmojiSections: buildEmojiSections,
     insertEmoji: insertEmoji,
+    describeEmojiNodes: describeEmojiNodes,
     recentId: recentId,
     recentEntryId: recentEntryId,
     nativeRecent: nativeRecent,
@@ -6633,10 +6669,43 @@ function stickerhubLarkBoot(win, doc, config) {
     }
     if (how) {
       recordEmojiRecent(e.key);
+      noteEmojiInsert(e, how);
       return;
     }
     toast('没能把 Emoji 插入输入框，已切回飞书原生 Emoji 页', 3500);
     showNativeEmoji();
+  }
+
+  /*
+   * 诊断：最近几次插入后输入框里 Emoji 节点的呈现状态（插入后立即、0.8 秒、3 秒各采一次，只在内存），
+   * 用于排查首次插入显示空白方块。
+   */
+  var emojiInsertLog = [];
+  function noteEmojiInsert(e, how) {
+    var rec = { at: Date.now(), how: how, key: e.key, source: e.source, first: emojiInsertLog.length === 0, samples: [] };
+    var ed = (root.att && root.att.editor) || currentEditor();
+    var image = state.emoji.native && state.emoji.native.emojis[e.key];
+    rec.imageKey = image ? image.imageKey : '';
+    emojiInsertLog.push(rec);
+    if (emojiInsertLog.length > 5) emojiInsertLog.shift();
+    [0, 800, 3000].forEach(function (ms) {
+      fx.timeout(function () {
+        rec.samples.push({ after: ms, nodes: SHL.describeEmojiNodes(ed, getStyle, 3) });
+      }, ms);
+    });
+  }
+
+  // Emoji 页诊断摘要：数据来源、分组与包数量、插入入口、当前渲染的 Emoji 格子图片状态、最近几次插入
+  function emojiDiagnostics() {
+    var nat = state.emoji.native;
+    var ins = state.emoji.inserter;
+    return {
+      source: nat ? nat.source : '', groups: nat ? nat.groups.map(function (g) { return g.keys.length; }) : [],
+      packs: state.emoji.packs.map(function (p) { return p.items.length; }),
+      inserter: { addEmoji: Boolean(ins && ins.addEmoji), editor: Boolean(ins && ins.editor), onEmojiClick: Boolean(ins && ins.onEmojiClick) },
+      cells: SHL.describeEmojiNodes(root.content, getStyle, 12),
+      inserts: emojiInsertLog.slice(),
+    };
   }
 
   // 露出飞书原生 Emoji 页（收起覆盖层并切到原生小黄脸页签）；点顶栏任一页签回到 StickerHub 面板
@@ -9075,6 +9144,7 @@ function stickerhubLarkBoot(win, doc, config) {
         cells: Object.keys(cellLog).map(function (k) { return cellLog[k]; }),
         gif: gifProbe(),
       });
+      try { report.stickerPanel.emoji = emojiDiagnostics(); } catch (e) { report.stickerPanel.emoji = { error: 'section_failed' }; }
     } catch (e) { report.stickerPanel = { error: 'section_failed' }; }
     return report;
   }
