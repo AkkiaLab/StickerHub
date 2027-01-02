@@ -367,7 +367,7 @@ class EmojiPackService:
                 market = parse_registry(raw, self._registry_url)
             except Exception as exc:  # noqa: BLE001
                 result.status = "failed"
-                result.error = f"读取 registry 失败: {_short(exc)}"
+                result.error = f"读取 registry 失败: {_failure_reason(exc)}"
                 result.finished_at = int(self._clock())
                 logger.warning("Emoji 市场同步失败: %s", result.error)
                 return result
@@ -741,18 +741,28 @@ def _pack_view(row: sqlite3.Row) -> EmojiPackView:
     )
 
 
-def _short(exc: BaseException) -> str:
-    return (str(exc) or type(exc).__name__)[:160]
+# 本模块自己抛出的受控失败原因；只有这些原文会进入日志与管理接口
+_CONTROLLED_REASONS = frozenset(
+    {"内容超过大小上限", "包文件校验和不符", "包文件格式不正确", "registry 格式不正确"}
+)
+_HTTP_STATUS_REASON_RE = re.compile(r"^HTTP \d{3}$")
 
 
 def _failure_reason(exc: BaseException) -> str:
-    """下载失败原因：超时与网络错误带上异常类型，其余（HTTP 状态、超限、校验失败）用异常信息。"""
+    """失败原因只保留受控文本：HTTP 状态、超限与校验类原因用原文；超时、网络与其他异常只记类别与类型，
+    不带异常原文（代理等中间环节返回的说明可能含内部主机名）。"""
+    name = type(exc).__name__
     if isinstance(exc, (httpx.TimeoutException, asyncio.TimeoutError)):
-        return f"超时({type(exc).__name__})"
+        return f"超时({name})"
     if isinstance(exc, httpx.HTTPError):
-        detail = str(exc)
-        return f"网络错误({type(exc).__name__}){': ' + detail if detail else ''}"[:160]
-    return _short(exc)
+        return f"网络错误({name})"
+    if isinstance(exc, json.JSONDecodeError):
+        return "JSON 解析失败"
+    if isinstance(exc, ValueError):
+        message = str(exc)
+        if message in _CONTROLLED_REASONS or _HTTP_STATUS_REASON_RE.fullmatch(message):
+            return message
+    return f"其他错误({name})"
 
 
 def _log_image_failures(
