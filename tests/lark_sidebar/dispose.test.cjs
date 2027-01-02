@@ -1385,3 +1385,66 @@ test('the Emoji tab offers the native Emoji page when no emoji data can be read'
   env.body.removeChild(panelRoot);
   assert.deepEqual(env.counts(), ZERO);
 });
+
+// AKKIA-868：企业自定义 Emoji 插入前先经 GET_EMOJIS 让客户端加载资源（否则输入框里是空白方块）；查询卡住时超时照常插入
+async function customEmojiRun(hangSdk) {
+  const { env, panelRoot } = panelEnv();
+  const host = panelRoot['__reactFiber$test'];
+  const current = host.return;
+  const inserted = [];
+  const owner = { props: { editor: { execCommand() {} } }, addEmoji(t, k) { inserted.push(k); } };
+  const popup = { tag: 1, stateNode: owner, memoizedProps: owner.props, memoizedState: null, child: host, sibling: null, return: current };
+  current.child = popup;
+  host.return = popup;
+  const emojis = { OK: { key: 'OK', text: 'OK', imageKey: 'emoji_ok_v2.png', isDeleted: false, skinKeys: [] } };
+  host.child = {
+    tag: 0, memoizedProps: {}, child: null, sibling: null, return: host,
+    memoizedState: { memoizedState: [{ type: 1, title: '默认表情', keys: ['OK'], emojis }], next: null },
+  };
+  const url = (i) => HOT_SERVER + '/api/emoji-media/' + i + '?u=1&exp=9&sig=ab';
+  env.routes[HOT_SERVER + '/api/sync/emoji-packs'] = () => ({
+    ok: true, status: 200,
+    json: async () => ({ version: 1, packs: [{ id: 'fake-cats', name: '猫猫', items: [
+      { key: '7000000000000000001', label: '猫猫点头', url: url(1) },
+      { key: '7000000000000000002', label: '猫猫摇头', url: url(2) },
+      { key: 'OK', label: 'OK', url: url(3) },
+    ] }] }),
+  });
+  env.routes[HOT_SERVER + '/api/sync/recent-emoji'] = () => ({ ok: true, status: 200, json: async () => ({ account: '1', items: [] }) });
+  const sdk = [];
+  const hang = hangSdk;
+  env.win.LarkAPI = { transport: { callSdkApi: (cmd, payload) => {
+    sdk.push(payload.triggerKeys.slice());
+    if (hang) return new Promise(() => {});
+    const map = {};
+    payload.triggerKeys.forEach((k) => { map[k] = { key: k, imageKey: 'v3_fake_' + k }; });
+    return Promise.resolve({ data: { emojis: map } });
+  } } };
+  const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
+  const inst = exp.boot(env.win, env.doc, {});
+  env.runFrames();
+  const [overlay] = byClass(panelRoot, 'shl-overlay');
+  const [bar] = byClass(panelRoot, 'shl-bar');
+  clampScroll(byClass(overlay, 'shl-content')[0]);
+  fire(byClass(bar, 'shl-mode')[0], 'click');
+  await drainTimeouts(env, 200, 10);
+  // 进入 Emoji 页后预取后端包里不在原生 Emoji 里的 key（原生 OK 不查）
+  assert.ok(sdk.some((keys) => keys.includes('7000000000000000001') && keys.includes('7000000000000000002') && !keys.includes('OK')));
+  const cell = (k) => byClass(overlay, 'shl-emoji').find((c) => c.attrs.title && c.attrs.title.indexOf(k) === 0);
+  fire(cell('猫猫点头'), 'click');
+  if (hangSdk) {
+    // 查询卡住：超时前不插入，超时后照常插入
+    await drainTimeouts(env, 500, 2);
+    assert.deepEqual(inserted, []);
+    await drainTimeouts(env, 2000, 3);
+  } else {
+    await drainTimeouts(env, 50, 5);
+  }
+  assert.deepEqual(inserted, ['7000000000000000001']);
+  inst.dispose();
+  env.body.removeChild(panelRoot);
+  assert.deepEqual(env.counts(), ZERO);
+}
+
+test('custom emojis are loaded through GET_EMOJIS before insertion', () => customEmojiRun(false));
+test('custom emoji insertion falls back to inserting after a timeout when GET_EMOJIS hangs', () => customEmojiRun(true));

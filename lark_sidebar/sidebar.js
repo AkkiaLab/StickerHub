@@ -40,7 +40,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.12';
+var STICKERHUB_LARK_VERSION = '1.8.13';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -606,7 +606,11 @@ var SHL = (function () {
    */
   var EMOJI_IMAGE_KEY_RE = /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,159}$/;
   var EMOJI_TEXT_MAX = 64;
-  var EMOJI_COLUMNS = 8;
+  // 尺寸对齐飞书原生 Emoji 面板（实机诊断：默认表情每行 9 个、图标 24px、行距约 36px）
+  var EMOJI_COLUMNS = 9;
+  var EMOJI_ICON_PX = 24;
+  var EMOJI_ROW_PX = 36;
+  var EMOJI_RESOURCE_BATCH = 50;
   var EMOJI_RECENT_SHOW = 24;
   var EMOJI_NATIVE_MAX = 1000;
   var EMOJI_COMMAND = 'emoji';
@@ -803,6 +807,31 @@ var SHL = (function () {
       } catch (e) { /* ignore */ }
       out.push(row);
     });
+    return out;
+  }
+
+  /*
+   * GET_EMOJIS 响应里有记录（未删除）的 key：用于确认企业自定义 Emoji 的资源已被飞书客户端加载。
+   * 实机诊断：输入框里的 Emoji 节点按客户端本机的 Emoji 资源渲染，资源里还没有的 key（其他租户的自定义 Emoji）
+   * 会渲染成没有图片的空白方块，且之后不会自动刷新；发送后由服务端解析，显示正常。
+   */
+  function emojiResourceKeys(resp, keys) {
+    var data = resp && typeof resp === 'object' ? dataProp(resp, 'data') : null;
+    var payload = data && typeof data === 'object' ? data : resp;
+    var map = payload && typeof payload === 'object' ? (dataProp(payload, 'emojis') || dataProp(payload, 'emojiResources')) : null;
+    if (!map || typeof map !== 'object') return [];
+    return (keys || []).filter(function (k) {
+      var e = dataProp(map, k);
+      return Boolean(e && typeof e === 'object' && dataProp(e, 'isDeleted') !== true);
+    });
+  }
+
+  // 把 key 列表按 n 个一批切分（去重，保持顺序）
+  function batchKeys(keys, n) {
+    var seen = {};
+    var flat = (keys || []).filter(function (k) { if (typeof k !== 'string' || seen[k]) return false; seen[k] = true; return true; });
+    var out = [];
+    for (var i = 0; i < flat.length; i += n) out.push(flat.slice(i, i + n));
     return out;
   }
 
@@ -5268,12 +5297,13 @@ var SHL = (function () {
       '.shl-overlay .shl-row-c{position:absolute;left:0;right:0;display:grid;box-sizing:border-box;',
       'grid-template-columns:repeat(' + GRID_COLUMNS + ',1fr);gap:4px;padding:2px 8px}',
       // Emoji 页每行 EMOJI_COLUMNS 格（与 layoutRows 的列数一致），否则一行 8 格会在 5 列网格里折成 5 + 3 两行
-      '.shl-overlay .shl-row-c.shl-row-emoji{grid-template-columns:repeat(' + EMOJI_COLUMNS + ',1fr);gap:2px}',
+      '.shl-overlay .shl-row-c.shl-row-emoji{grid-template-columns:repeat(' + EMOJI_COLUMNS + ',1fr);gap:0}',
       '.shl-overlay .shl-row-e{position:absolute;left:0;right:0;box-sizing:border-box;padding:6px 12px;',
       'white-space:pre-wrap;color:var(--text-caption,#646a73);font-size:12px}',
       '.shl-overlay .shl-cell{padding:4px;position:relative;min-width:0;min-height:0}',
       '.shl-overlay .shl-cell img{width:100%;height:100%;object-fit:contain}',
-      '.shl-overlay .shl-cell.shl-emoji{padding:4px}',
+      '.shl-overlay .shl-cell.shl-emoji{padding:0;display:flex;align-items:center;justify-content:center}',
+      '.shl-overlay .shl-cell.shl-emoji img{width:' + EMOJI_ICON_PX + 'px;height:' + EMOJI_ICON_PX + 'px}',
       '.shl-overlay .shl-add{font-size:24px;color:var(--text-caption,#646a73);',
       'box-shadow:inset 0 0 0 1px var(--line-border-card,rgba(31,35,41,.15))}',
       '.shl-overlay .shl-cell .shl-ph{display:flex;flex-direction:column;align-items:center;justify-content:center;',
@@ -5893,6 +5923,11 @@ var SHL = (function () {
     emojiMatchRank: emojiMatchRank,
     searchEmojis: searchEmojis,
     EMOJI_COLUMNS: EMOJI_COLUMNS,
+    EMOJI_ICON_PX: EMOJI_ICON_PX,
+    EMOJI_ROW_PX: EMOJI_ROW_PX,
+    EMOJI_RESOURCE_BATCH: EMOJI_RESOURCE_BATCH,
+    emojiResourceKeys: emojiResourceKeys,
+    batchKeys: batchKeys,
     EMOJI_RECENT_CODEC: EMOJI_RECENT_CODEC,
     GET_EMOJIS_CMD: GET_EMOJIS_CMD,
     emojiRecord: emojiRecord,
@@ -6531,6 +6566,7 @@ function stickerhubLarkBoot(win, doc, config) {
     fx.timeout(function () { if (refreshNativeEmoji(true) && state.panelTab === 'emoji') renderContent(); }, 150);
     loadEmojiPacks(false);
     maybeSyncEmojiRecent();
+    prefetchEmojiResources();
   }
 
   /*
@@ -6613,6 +6649,7 @@ function stickerhubLarkBoot(win, doc, config) {
       em.packs = packsNow;
       em.packsAt = Date.now();
       save(LS_EMOJI_PACKS, { fp: fp, at: em.packsAt, json: json });
+      if (state.panelTab === 'emoji' && root.att) prefetchEmojiResources();
       if (state.overlayOpen && state.panelTab === 'emoji' && state.view === 'grid') renderContent();
     }, function () { em.packsLoading = false; });
   }
@@ -6660,7 +6697,60 @@ function stickerhubLarkBoot(win, doc, config) {
    * 点选 Emoji：插入输入框（不发送，面板保持打开，可以连续点），见 SHL.insertEmoji 的回退顺序。
    * 全部入口都不可用时提示，并切回飞书原生 Emoji 页由用户在原生面板里点选。
    */
+  /*
+   * 企业自定义 Emoji（后端 Emoji 包里不在原生 Emoji 里的 key）：插入前先经 GET_EMOJIS（只读）让飞书客户端加载
+   * 它的资源，否则输入框里显示为空白方块。进入 Emoji 页时按批预取，点选时还没确认的单独查询一次（最多等
+   * EMOJI_RESOURCE_WAIT_MS，超时照常插入）。结果按会话记在内存。
+   */
+  var EMOJI_RESOURCE_WAIT_MS = 1500;
+  var emojiResources = { known: {}, requested: {}, calls: 0, returned: 0, failed: 0 };
+
+  function queryEmojiResources(keys) {
+    var call = sdkUploader();
+    var todo = keys.filter(function (k) { return !emojiResources.known[k]; });
+    if (!call || !todo.length) return Promise.resolve([]);
+    todo.forEach(function (k) { emojiResources.requested[k] = true; });
+    emojiResources.calls++;
+    var pending;
+    try {
+      pending = Promise.resolve(call(SHL.GET_EMOJIS_CMD, { triggerKeys: todo }, { parentContextId: '', collectTrace: false }));
+    } catch (e) { pending = Promise.reject(e); }
+    return pending.then(function (resp) {
+      var got = SHL.emojiResourceKeys(resp, todo);
+      got.forEach(function (k) { emojiResources.known[k] = true; });
+      emojiResources.returned += got.length;
+      return got;
+    }, function () { emojiResources.failed++; return []; });
+  }
+
+  function customEmojiKeys() {
+    var nat = state.emoji.native;
+    var keys = [];
+    state.emoji.packs.forEach(function (p) {
+      p.items.forEach(function (it) { if (!(nat && nat.emojis[it.key])) keys.push(it.key); });
+    });
+    return keys;
+  }
+
+  // 按批顺序预取（一次会话每个 key 只请求一次），不阻塞界面
+  function prefetchEmojiResources() {
+    var batches = SHL.batchKeys(customEmojiKeys().filter(function (k) { return !emojiResources.requested[k]; }),
+      SHL.EMOJI_RESOURCE_BATCH);
+    batches.reduce(function (chain, batch) {
+      return chain.then(function () { return fx.isDisposed() ? null : queryEmojiResources(batch); });
+    }, Promise.resolve());
+  }
+
   function useEmoji(e) {
+    var custom = !(state.emoji.native && state.emoji.native.emojis[e.key]);
+    if (!custom || emojiResources.known[e.key] || !sdkUploader()) { insertNow(e); return; }
+    var done = false;
+    var go = function () { if (!done) { done = true; if (!fx.isDisposed() && root.att) insertNow(e); } };
+    queryEmojiResources([e.key]).then(go, go);
+    fx.timeout(go, EMOJI_RESOURCE_WAIT_MS);
+  }
+
+  function insertNow(e) {
     var how = SHL.insertEmoji(state.emoji.inserter, e);
     if (!how) {
       refreshNativeData();
@@ -6682,7 +6772,10 @@ function stickerhubLarkBoot(win, doc, config) {
    */
   var emojiInsertLog = [];
   function noteEmojiInsert(e, how) {
-    var rec = { at: Date.now(), how: how, key: e.key, source: e.source, first: emojiInsertLog.length === 0, samples: [] };
+    var rec = {
+      at: Date.now(), how: how, key: e.key, source: e.source, first: emojiInsertLog.length === 0, samples: [],
+      resourceKnown: Boolean(emojiResources.known[e.key]),
+    };
     var ed = (root.att && root.att.editor) || currentEditor();
     var image = state.emoji.native && state.emoji.native.emojis[e.key];
     rec.imageKey = image ? image.imageKey : '';
@@ -6705,6 +6798,10 @@ function stickerhubLarkBoot(win, doc, config) {
       inserter: { addEmoji: Boolean(ins && ins.addEmoji), editor: Boolean(ins && ins.editor), onEmojiClick: Boolean(ins && ins.onEmojiClick) },
       cells: SHL.describeEmojiNodes(root.content, getStyle, 12),
       inserts: emojiInsertLog.slice(),
+      resources: {
+        known: Object.keys(emojiResources.known).length, requested: Object.keys(emojiResources.requested).length,
+        calls: emojiResources.calls, returned: emojiResources.returned, failed: emojiResources.failed,
+      },
     };
   }
 
@@ -8194,8 +8291,10 @@ function stickerhubLarkBoot(win, doc, config) {
     }
     flow.sections = currentSections(state.query);
     var width = content.clientWidth || (SHL.rectOf(root.overlay) || {}).w || 420;
-    var columns = state.panelTab === 'emoji' ? SHL.EMOJI_COLUMNS : SHL.GRID_COLUMNS;
-    var cellSize = Math.max(columns > SHL.GRID_COLUMNS ? 32 : 40, Math.floor((width - CELL_GAP_PX) / columns));
+    var emojiTab = state.panelTab === 'emoji';
+    var columns = emojiTab ? SHL.EMOJI_COLUMNS : SHL.GRID_COLUMNS;
+    // Emoji 行高固定为原生面板的行距；贴纸格子按宽度均分
+    var cellSize = emojiTab ? SHL.EMOJI_ROW_PX : Math.max(40, Math.floor((width - CELL_GAP_PX) / columns));
     flow.layout = SHL.layoutRows(flow.sections, { cellSize: cellSize, columns: columns });
     flow.list = el('div', { class: 'shl-vlist' });
     flow.list.style.height = px(SHL.flowHeight(flow.layout, content.clientHeight));
