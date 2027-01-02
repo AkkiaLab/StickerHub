@@ -40,7 +40,7 @@
  *
  * 文件末尾：在 Node（单测）中导出纯逻辑函数；在飞书渲染层中由 Loader 选择运行版本并启动 UI。
  */
-var STICKERHUB_LARK_VERSION = '1.8.10';
+var STICKERHUB_LARK_VERSION = '1.8.11';
 // 热更新协议：内置 Loader 与远程 sidebar.js 之间的约定（见文件末尾 stickerhubLarkMain），不兼容变更时递增
 var STICKERHUB_LARK_HOT_PROTOCOL = 1;
 var STICKERHUB_LARK_CONFIG = /*__STICKERHUB_LARK_CONFIG__*/null;
@@ -1853,7 +1853,7 @@ var SHL = (function () {
    *   原生面板外层组件 hooks 里缓存的 customizedStickers 会落后一拍（删除后仍是删除前的列表），所以刷新以这个 action 为准。
    * - 删除入口是原生 ❤️ 页列表组件实例上的 deleteSticker(sticker, lock)：sticker 为收藏列表里的原对象，lock 为
    *   { lock, unlock }（原生右键菜单用来锁定列表），函数内部捕获错误并自行提示，返回的 Promise 总是成功，
-   *   因此删除结果以收藏列表里这张贴纸是否消失为准。它不带二次确认（原生右键菜单点「删除」即删），确认由我们的面板负责。
+   *   因此删除结果以收藏列表里这张贴纸是否消失为准。它不带二次确认（原生右键菜单点「删除」即删），我们的面板与之一致。
    */
   var FAVORITES_CHANGE_ACTION = 'CUSTOMIZED_STICKERS_CHANGE';
   var FAVORITE_OWNER_SCAN = 20000;
@@ -2479,13 +2479,13 @@ var SHL = (function () {
   /*
    * 右键菜单项（整个面板的删除操作统一走右键）：所有贴纸都有「发送」与「复制为图片」
    * （飞书原生贴纸没有可读取的图片地址时不可复制）；最近使用外加「从最近使用移除」；
-   * 飞书收藏外加「从飞书收藏删除…」（在我们的面板里二次确认后直接调用飞书的删除，见 SHL.deleteNativeFavorite）。
+   * 飞书收藏外加「从飞书收藏删除」（点了直接调用飞书的删除，与原生右键菜单一致，见 SHL.deleteNativeFavorite）。
    */
   function contextMenuItems(kind, entry) {
     var canCopy = Boolean(entry && (!entry.native || (entry.item && isHttpUrl(entry.item.url))));
     var items = [{ id: 'send', label: '发送' }, { id: 'copy', label: '复制为图片', disabled: !canCopy }];
     if (kind === 'recent') items.push({ id: 'remove-recent', label: '从最近使用移除' });
-    if (kind === 'favorites') items.push({ id: 'delete-favorite', label: '从飞书收藏删除…', danger: true });
+    if (kind === 'favorites') items.push({ id: 'delete-favorite', label: '从飞书收藏删除', danger: true });
     return items;
   }
 
@@ -5263,14 +5263,6 @@ var SHL = (function () {
       'border:1px solid var(--line-border-card,rgba(31,35,41,.15))}',
       '.shl-overlay .shl-menu button{display:block;width:100%;text-align:left;padding:5px 10px}',
       '.shl-overlay .shl-menu .danger{color:var(--function-danger-500,#f54a45)}',
-      '.shl-overlay .shl-confirm{position:absolute;inset:0;z-index:40;display:flex;align-items:center;justify-content:center;',
-      'background:rgba(0,0,0,.28)}',
-      '.shl-overlay .shl-confirm-body{display:flex;flex-direction:column;align-items:center;gap:10px;max-width:260px;padding:14px;',
-      'border-radius:10px;background:var(--bg-float,#fff);box-shadow:0 6px 24px rgba(0,0,0,.18)}',
-      '.shl-overlay .shl-confirm-img{display:flex;align-items:center;justify-content:center;width:72px;height:72px}',
-      '.shl-overlay .shl-confirm-img img{max-width:72px;max-height:72px;object-fit:contain}',
-      '.shl-overlay .shl-confirm-text{font-size:13px;line-height:1.5;text-align:center}',
-      '.shl-overlay .shl-danger{background:var(--function-danger-500,#f54a45)!important;color:#fff!important}',
       '.shl-overlay .shl-back{align-self:flex-start;padding:2px 8px!important}',
       '.shl-overlay .shl-msg{padding:8px 12px;grid-column:1/-1;white-space:pre-wrap;color:var(--text-caption,#646a73)}',
       '.shl-overlay .shl-update{display:flex;gap:6px;align-items:center;flex:0 0 auto;padding:4px 8px;',
@@ -6435,7 +6427,6 @@ function stickerhubLarkBoot(win, doc, config) {
     state.emoji.inserter = null;
     state.emojiUsedThisOpen = false;
     closeMenu();
-    closeConfirm();
     SHL.detachFromPanel(root.att);
     root.att = null;
     root.scroller = null;
@@ -6991,29 +6982,10 @@ function stickerhubLarkBoot(win, doc, config) {
     if (ok) fx.timeout(function () { revealNativeSticker(entry.item.key); }, 250);
   }
 
-  // 右键「从飞书收藏删除…」：先在我们的面板里二次确认
+  // 右键「从飞书收藏删除」：与飞书原生右键菜单一致，点了就删（右键 → 删除已是两步），不再弹确认层
   function deleteFavorite(entry) {
     if (state.favDeleting || !entry || !entry.item || !root.overlay) return;
-    closeConfirm();
-    // 与收藏格子同一条取图链路（原图缓存 / 借用原生地址 / 原图地址），都没有时显示占位
-    var img = el('span', { class: 'shl-confirm-img' }, [nativeStickerImg(SHL.nativeImageInput(entry.item), {})]);
-    var box = el('div', { class: 'shl-confirm', 'data-stickerhub': 'confirm' }, [
-      el('div', { class: 'shl-confirm-body' }, [
-        img,
-        el('div', { class: 'shl-confirm-text', text: '从飞书收藏删除这张贴纸？删除后所有设备的飞书收藏里都不再有它。' }),
-        el('div', { class: 'shl-row' }, [
-          el('button', { class: 'shl-danger', text: '删除', onclick: function () { closeConfirm(); runDeleteFavorite(entry); } }),
-          el('button', { text: '取消', onclick: closeConfirm }),
-        ]),
-      ]),
-    ]);
-    root.overlay.appendChild(box);
-    root.confirm = box;
-  }
-
-  function closeConfirm() {
-    if (root.confirm && root.confirm.parentNode) root.confirm.parentNode.removeChild(root.confirm);
-    root.confirm = null;
+    runDeleteFavorite(entry);
   }
 
   function runDeleteFavorite(entry) {
@@ -8390,7 +8362,6 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function onOverlayKey(e) {
     if (e.key === 'Escape' && root.menu) closeMenu();
-    if (e.key === 'Escape' && root.confirm) closeConfirm();
   }
 
   function openMenu(ev, section, e) {
