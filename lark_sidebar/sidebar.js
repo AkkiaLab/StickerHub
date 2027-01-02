@@ -6495,6 +6495,7 @@ function stickerhubLarkBoot(win, doc, config) {
 
   function dropAttachment() {
     cancelFavAdd();
+    cancelEmojiQueue();
     state.emoji.inserter = null;
     state.emojiUsedThisOpen = false;
     closeMenu();
@@ -6741,17 +6742,53 @@ function stickerhubLarkBoot(win, doc, config) {
     }, Promise.resolve());
   }
 
-  function useEmoji(e) {
-    var custom = !(state.emoji.native && state.emoji.native.emojis[e.key]);
-    if (!custom || emojiResources.known[e.key] || !sdkUploader()) { insertNow(e); return; }
-    var done = false;
-    var go = function () { if (!done) { done = true; if (!fx.isDisposed() && root.att) insertNow(e); } };
-    queryEmojiResources([e.key]).then(go, go);
-    fx.timeout(go, EMOJI_RESOURCE_WAIT_MS);
+  /*
+   * 点选队列：同一次挂载（同一面板、同一绑定输入框）内按点击顺序逐个插入。排在前面的自定义 Emoji 等待资源确认时，
+   * 后面的点选（原生或已确认的）也排队，不会越过它。每个操作绑定点击时的挂载与插入入口：面板关闭或换了挂载 /
+   * 输入框后整条队列作废，迟到的查询结果和超时都不会写入新的输入框，也不记最近使用。
+   * 每个等待只完成一次：超时插入后，迟到的查询结果不会再插入一次。
+   */
+  var emojiQueue = { att: null, editor: null, jobs: [], busy: false };
+
+  function emojiQueueLive(q) {
+    return q === emojiQueue && !fx.isDisposed() && root.att === q.att && root.att.editor === q.editor;
   }
 
-  function insertNow(e) {
-    var how = SHL.insertEmoji(state.emoji.inserter, e);
+  function cancelEmojiQueue() {
+    emojiQueue.jobs = [];
+    emojiQueue = { att: null, editor: null, jobs: [], busy: false };
+  }
+
+  function useEmoji(e) {
+    if (!root.att) return;
+    if (!emojiQueueLive(emojiQueue)) emojiQueue = { att: root.att, editor: root.att.editor, jobs: [], busy: false };
+    emojiQueue.jobs.push({ e: e, inserter: state.emoji.inserter, done: false });
+    pumpEmojiQueue(emojiQueue);
+  }
+
+  function pumpEmojiQueue(q) {
+    if (q.busy || !q.jobs.length) return;
+    if (!emojiQueueLive(q)) { q.jobs = []; return; }
+    var job = q.jobs[0];
+    q.busy = true;
+    var finish = function () {
+      if (job.done) return;
+      job.done = true;
+      q.busy = false;
+      q.jobs.shift();
+      if (!emojiQueueLive(q)) { q.jobs = []; return; }
+      insertNow(job.e, job.inserter);
+      pumpEmojiQueue(q);
+    };
+    var custom = !(state.emoji.native && state.emoji.native.emojis[job.e.key]);
+    if (!custom || emojiResources.known[job.e.key] || !sdkUploader()) { finish(); return; }
+    queryEmojiResources([job.e.key]).then(finish, finish);
+    fx.timeout(finish, EMOJI_RESOURCE_WAIT_MS);
+  }
+
+  // 用点击时的插入入口插入；失败时（同一挂载内）刷新入口再试一次
+  function insertNow(e, inserter) {
+    var how = SHL.insertEmoji(inserter || state.emoji.inserter, e);
     if (!how) {
       refreshNativeData();
       refreshNativeEmoji(true);

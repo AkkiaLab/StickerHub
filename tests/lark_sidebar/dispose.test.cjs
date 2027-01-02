@@ -1387,12 +1387,15 @@ test('the Emoji tab offers the native Emoji page when no emoji data can be read'
 });
 
 // AKKIA-868：企业自定义 Emoji 插入前先经 GET_EMOJIS 让客户端加载资源（否则输入框里是空白方块）；查询卡住时超时照常插入
-async function customEmojiRun(hangSdk) {
+async function customEmojiRun(scenario) {
+  const hangSdk = scenario !== 'ok';
   const { env, panelRoot } = panelEnv();
   const host = panelRoot['__reactFiber$test'];
   const current = host.return;
   const inserted = [];
   const owner = { props: { editor: { execCommand() {} } }, addEmoji(t, k) { inserted.push(k); } };
+  const inserted2 = [];
+  const owner2 = { props: { editor: { execCommand() {} } }, addEmoji(t, k) { inserted2.push(k); } };
   const popup = { tag: 1, stateNode: owner, memoizedProps: owner.props, memoizedState: null, child: host, sibling: null, return: current };
   current.child = popup;
   host.return = popup;
@@ -1412,14 +1415,23 @@ async function customEmojiRun(hangSdk) {
   });
   env.routes[HOT_SERVER + '/api/sync/recent-emoji'] = () => ({ ok: true, status: 200, json: async () => ({ account: '1', items: [] }) });
   const sdk = [];
-  const hang = hangSdk;
+  const pending = [];
+  const answer = (keys) => {
+    const map = {};
+    keys.forEach((k) => { map[k] = { key: k, imageKey: 'v3_fake_' + k }; });
+    return { data: { emojis: map } };
+  };
+  // 查询卡住时先挂起，之后可以让迟到的响应返回
+  const lateResolve = () => { pending.splice(0).forEach((p) => p.resolve(answer(p.keys))); };
   env.win.LarkAPI = { transport: { callSdkApi: (cmd, payload) => {
     sdk.push(payload.triggerKeys.slice());
-    if (hang) return new Promise(() => {});
-    const map = {};
-    payload.triggerKeys.forEach((k) => { map[k] = { key: k, imageKey: 'v3_fake_' + k }; });
-    return Promise.resolve({ data: { emojis: map } });
+    if (hangSdk) return new Promise((resolve) => { pending.push({ resolve, keys: payload.triggerKeys.slice() }); });
+    return Promise.resolve(answer(payload.triggerKeys));
   } } };
+  const runTicks = () => {
+    for (const [, t] of [...env.timers]) if (t.kind === 'interval' && t.ms === 400) t.fn();
+    env.runFrames();
+  };
   const exp = SHL.evaluateHotScript(sidebarAs(BUNDLED_VERSION, PANEL_PRELUDE), env.win, env.doc);
   const inst = exp.boot(env.win, env.doc, {});
   env.runFrames();
@@ -1432,19 +1444,63 @@ async function customEmojiRun(hangSdk) {
   assert.ok(sdk.some((keys) => keys.includes('7000000000000000001') && keys.includes('7000000000000000002') && !keys.includes('OK')));
   const cell = (k) => byClass(overlay, 'shl-emoji').find((c) => c.attrs.title && c.attrs.title.indexOf(k) === 0);
   fire(cell('猫猫点头'), 'click');
-  if (hangSdk) {
-    // 查询卡住：超时前不插入，超时后照常插入
+  if (scenario === 'ok') {
+    await drainTimeouts(env, 50, 5);
+    assert.deepEqual(inserted, ['7000000000000000001']);
+  } else if (scenario === 'hang') {
+    // 查询卡住：超时前不插入，超时后照常插入；迟到的响应不会再插入一次
     await drainTimeouts(env, 500, 2);
     assert.deepEqual(inserted, []);
     await drainTimeouts(env, 2000, 3);
-  } else {
-    await drainTimeouts(env, 50, 5);
+    assert.deepEqual(inserted, ['7000000000000000001']);
+    lateResolve();
+    await drainTimeouts(env, 2000, 3);
+    assert.deepEqual(inserted, ['7000000000000000001']);
+  } else if (scenario === 'order') {
+    // 连续点选：等待中的自定义 Emoji 之后点原生 OK，按点击顺序插入，OK 不越过前面的等待
+    fire(cell('OK'), 'click');
+    fire(cell('猫猫摇头'), 'click');
+    await drainTimeouts(env, 500, 2);
+    assert.deepEqual(inserted, []);
+    // 查询返回（含进入页面时的批量预取）：按点击顺序依次插入
+    lateResolve();
+    await drainTimeouts(env, 500, 3);
+    assert.deepEqual(inserted, ['7000000000000000001', 'OK', '7000000000000000002']);
+    // 之后的超时与迟到响应都不会重复插入
+    await drainTimeouts(env, 2000, 3);
+    lateResolve();
+    await drainTimeouts(env, 2000, 3);
+    assert.deepEqual(inserted, ['7000000000000000001', 'OK', '7000000000000000002']);
+  } else if (scenario === 'stale') {
+    // 等待期间关闭面板、换一个输入框实例重开：迟到的响应与超时都不写入新输入框，也不记最近使用
+    const panels = env.doc.__testPanels;
+    env.doc.__testPanels = [];
+    runTicks();
+    popup.stateNode = owner2;
+    popup.memoizedProps = owner2.props;
+    env.doc.__testPanels = panels;
+    runTicks();
+    await drainTimeouts(env, 2000, 3);
+    lateResolve();
+    await drainTimeouts(env, 2000, 3);
+    assert.deepEqual(inserted, []);
+    assert.deepEqual(inserted2, []);
+    const stored = JSON.parse(env.win.localStorage.getItem('stickerhub_lark_emoji_recent') || 'null');
+    assert.ok(!stored || !JSON.stringify(stored).includes('7000000000000000001'));
+    // 新面板里的点选照常插入到新输入框
+    fire(byClass(byClass(panelRoot, 'shl-bar')[0], 'shl-mode')[0], 'click');
+    await drainTimeouts(env, 200, 5);
+    const cell2 = byClass(byClass(panelRoot, 'shl-overlay')[0], 'shl-emoji').find((c) => c.attrs.title && c.attrs.title.indexOf('OK') === 0);
+    fire(cell2, 'click');
+    assert.deepEqual(inserted2, ['OK']);
+    assert.deepEqual(inserted, []);
   }
-  assert.deepEqual(inserted, ['7000000000000000001']);
   inst.dispose();
   env.body.removeChild(panelRoot);
   assert.deepEqual(env.counts(), ZERO);
 }
 
-test('custom emojis are loaded through GET_EMOJIS before insertion', () => customEmojiRun(false));
-test('custom emoji insertion falls back to inserting after a timeout when GET_EMOJIS hangs', () => customEmojiRun(true));
+test('custom emojis are loaded through GET_EMOJIS before insertion', () => customEmojiRun('ok'));
+test('custom emoji insertion falls back to inserting after a timeout when GET_EMOJIS hangs', () => customEmojiRun('hang'));
+test('emoji taps are inserted in click order while an earlier custom emoji waits', () => customEmojiRun('order'));
+test('a pending emoji tap never reaches a reopened panel or another editor', () => customEmojiRun('stale'));
