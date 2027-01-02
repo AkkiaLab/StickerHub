@@ -5457,3 +5457,21 @@ test('emoji recent sync posts to the emoji endpoint and adopts the server list',
   assert.deepEqual(requests[0], ['https://sticker.example.com/api/sync/recent-emoji', 'POST', { used: [{ id: 'FACEPALM', used_at: 1000 }], removed: [] }]);
   assert.deepEqual(SHL.recentView(store, 'fp1'), ['FACEPALM', 'OK']);
 });
+
+test('describeEmojiNodes records how emoji nodes render without reading text', () => {
+  const node = (tag, cls, extra) => Object.assign({ nodeType: 1, tagName: tag.toUpperCase(), className: cls, attributes: [{ name: 'class', value: cls }, { name: 'data-key', value: 'FACEPALM' }] }, extra || {});
+  const img = node('img', 'larkw-emoji__img', { src: 'native-resource://x', complete: true, naturalWidth: 0, naturalHeight: 0 });
+  const span = node('span', 'lark-emoji-wrapper');
+  const scope = { querySelectorAll: (sel) => { assert.equal(sel, 'img, [class*="emoji"]'); return [span, img]; } };
+  const rows = SHL.describeEmojiNodes(scope, () => ({ width: '20px', height: '20px', backgroundImage: 'none', display: 'inline-block' }), 4);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows[1].natural, [0, 0]);
+  assert.equal(rows[1].complete, true);
+  assert.equal(rows[1].attrs['data-key'], 'FACEPALM');
+  assert.equal(rows[0].style.w, '20px');
+  assert.deepEqual(SHL.describeEmojiNodes(null), []);
+});
+
+test('emoji rows use their own grid column count', () => {
+  assert.match(SHL.panelCss(), new RegExp('\\.shl-row-emoji\\{grid-template-columns:repeat\\(' + SHL.EMOJI_COLUMNS + ',1fr\\)'));
+});

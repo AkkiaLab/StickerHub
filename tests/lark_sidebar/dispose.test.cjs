@@ -1336,6 +1336,12 @@ test('the Emoji tab shows native emojis and backend packs, inserts via addEmoji 
   assert.equal(cells.length, 3);
   assert.equal(cells[0].children[0].src, 'native-resource://sdk/image?key=emoji_ok_v2.png');
   assert.equal(cells[2].children[0].src, HOT_SERVER + '/api/emoji-media/1?u=1&exp=9&sig=ab');
+  // 每个 Emoji 行都按 Emoji 列数排（CSS 与布局一致），不会在 5 列贴纸网格里折行
+  const css = findAll(env.head, (n) => n.tagName === 'STYLE' || n.tag === 'style' || n.nodeName === 'STYLE').map(textOf).join('') || SHL.panelCss();
+  assert.match(css, new RegExp('\\.shl-row-emoji\\{grid-template-columns:repeat\\(' + SHL.EMOJI_COLUMNS + ',1fr\\)'));
+  const emojiRows = byClass(overlay, 'shl-row-emoji');
+  assert.ok(emojiRows.length >= 2);
+  emojiRows.forEach((r) => assert.ok(r.children.length <= SHL.EMOJI_COLUMNS));
   fire(cells[1], 'click');
   fire(cells[2], 'click');
   assert.deepEqual(inserted, [['[捂脸]', 'FACEPALM', 'FACEPALM'], ['[猫猫点头]', '7000000000000000001', '7000000000000000001']]);
