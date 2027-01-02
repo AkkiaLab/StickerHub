@@ -73,7 +73,7 @@ StickerHub 是一个 Telegram 表情素材（Sticker/Image/GIF/Video）转换与
 | `GET /api/sync/emoji-packs` | `Authorization: Bearer <Sync Token>` | 侧边栏读取启用的 Emoji 包：`{"version": 1, "revision": 版本号, "packs": [{"id", "name", "scope", "groups": [{"id", "name"}], "items": [{"key", "label", "group", "url"}]}]}`，只含图片已就绪的条目，`url` 为短期签名地址 |
 | `GET`/`POST /api/sync/recent-emoji` | `Authorization: Bearer <Sync Token>` | 侧边栏 Emoji「最近使用」按账号同步：请求体 `{"used": [{"id": "<Emoji key>", "used_at": 毫秒}], "removed": [{"id", "removed_at"}]}`，`id` 为飞书 Emoji key（字母、数字、`_`、`-`，最长 64）；合并、截断、重试与墓碑规则与贴纸「最近使用」相同，每个账号保留最近 40 条，响应不含 `packs` |
 | `GET /api/emoji-media/{item_id}` | 签名 URL | 读取 Emoji 图片；签名只绑定账号与过期时间，与贴纸素材签名不能互换；所在包停用或删除后返回 404 |
-| `GET /api/admin/emoji-packs` | 会话（管理员） | 列出全部 Emoji 包（含停用与已删除）、同步状态与上次同步结果 |
+| `GET /api/admin/emoji-packs` | 会话（管理员） | 列出全部 Emoji 包（含停用与已删除）、同步状态与上次同步结果；上次同步结果中任一包失败或缺图时 `status` 为 `partial`，并给出缺图包数 `incomplete_packs`、缺图条目数 `missing_items`，以及每包按原因汇总的下载失败数 `failure_reasons`（逐条失败的条目与原因写在服务日志里） |
 | `POST /api/admin/emoji-packs/sync` | 会话（管理员） | 后台同步（返回 202，正在同步时 409）：`{}` 同步市场里全部未删除的包；`{"pack_ids": [...]}` 只同步这些包，并恢复其中已删除的 |
 | `PATCH`/`DELETE /api/admin/emoji-packs/{id}` | 会话（管理员） | 停用 / 启用与排序（`{"is_enabled": false, "sort_order": 3}`）；删除包（删掉条目并留下标记，全量同步不再加回） |
 | `POST`/`GET /api/sync/diagnostics`、`DELETE /api/sync/diagnostics/{code}` | `Authorization: Bearer <Sync Token>` | 侧边栏上传诊断（`{"diagnostics": {...}, "console": {"lines": 0, "dropped": 0, "input": 0, "result": 0, "info": 0, "log": 0, "warn": 0, "error": 0, "csp_blocked": false}, "sidebar_version": "x.y.z"}`，`console` 只接受这些计数字段，返回 `code` 与 `expires_at`；超过大小上限 413、达到条数上限 409）、列出本账号的诊断（不含内容）、删除自己的诊断 |

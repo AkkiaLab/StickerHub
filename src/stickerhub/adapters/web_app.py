@@ -1318,6 +1318,8 @@ def _emoji_sync_json(result: EmojiSyncResult | None) -> dict[str, Any] | None:
         "error": result.error,
         "started_at": result.started_at,
         "finished_at": result.finished_at,
+        "incomplete_packs": result.incomplete_packs,
+        "missing_items": result.missing_items,
         "packs": [
             {
                 "id": p.pack_id,
@@ -1325,6 +1327,7 @@ def _emoji_sync_json(result: EmojiSyncResult | None) -> dict[str, Any] | None:
                 "items": p.items,
                 "downloaded": p.downloaded,
                 "failed_images": p.failed_images,
+                "failure_reasons": p.failure_reasons,
                 "removed": p.removed,
                 "error": p.error,
             }
