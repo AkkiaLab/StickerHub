@@ -5475,3 +5475,18 @@ test('describeEmojiNodes records how emoji nodes render without reading text', (
 test('emoji rows use their own grid column count', () => {
   assert.match(SHL.panelCss(), new RegExp('\\.shl-row-emoji\\{grid-template-columns:repeat\\(' + SHL.EMOJI_COLUMNS + ',1fr\\)'));
 });
+
+test('emoji grid matches the native panel: 9 columns, 24px icons, 36px rows', () => {
+  assert.equal(SHL.EMOJI_COLUMNS, 9);
+  assert.equal(SHL.EMOJI_ROW_PX, 36);
+  assert.match(SHL.panelCss(), /\.shl-cell\.shl-emoji img\{width:24px;height:24px\}/);
+});
+
+test('emojiResourceKeys returns keys the client knows, batchKeys splits without duplicates', () => {
+  const resp = { data: { emojis: { '7000000000000000001': { key: '7000000000000000001', imageKey: 'v3_fake' }, GONE: { isDeleted: true } } } };
+  assert.deepEqual(SHL.emojiResourceKeys(resp, ['7000000000000000001', 'GONE', 'MISSING']), ['7000000000000000001']);
+  assert.deepEqual(SHL.emojiResourceKeys({ emojiResources: { A: {} } }, ['A']), ['A']);
+  assert.deepEqual(SHL.emojiResourceKeys(null, ['A']), []);
+  assert.deepEqual(SHL.batchKeys(['a', 'b', 'a', 'c', 'd'], 2), [['a', 'b'], ['c', 'd']]);
+  assert.deepEqual(SHL.batchKeys([], 2), []);
+});
